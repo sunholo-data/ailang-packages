@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+`specstore guide` prints a "What the requirements hold" section (the project context and each
+requirement) when the standard defines `fields.context` and `fields.requirement`; a standard without
+them renders exactly as before. Guide only: `check` does not read requirements yet. Tests unchanged:
+107 passed. Not needed in the tag-check image, so no release yet.
+
 ## 0.4.1
 
 Fix: the implementation guide's tables were unreadable in Apple Pages (every column one character
