@@ -10,6 +10,18 @@ Extracted and generalized from the AILANG frontier-benchmark campaign
 (wave 5, `legal_obligation_engine`), whose output is cross-validated
 byte-for-byte against an independent Python implementation.
 
+## 0.3.1 — interest is never negative
+
+`interestDue` handed its inputs straight to the Z3-contracted settle functions,
+which require a non-negative principal, rate and lateness. It is exported, so a
+caller passing a raw `payDay - dueDay` for an early payment got **negative
+interest** (−136 per-diem, −2000 period-model on 100000), and a negative price
+or `ratePct` reached through `report` came back as negative interest that
+flipped the net settlement (`net: Vendor pays Client`). A payment that is not
+late, a non-positive principal, or a non-positive period rate now accrues `0`.
+Found by `ailang verify`'s call-site `requires` check. All published figures are
+unchanged; three regression tests added.
+
 ## 0.3.0 — signed days, and obligations that owe no money
 
 Two defects, both from the same habit: **reading a negative integer as "absent"**.
