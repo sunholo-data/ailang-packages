@@ -54,7 +54,7 @@ Copying the wrong one is the commonest way to get a wrong answer.
 | engine | `applyEvent` | `(Policy, State, Event) -> State` | single step |
 | engine | `isCured` | `(Policy, State, breachId, noticeDay) -> bool` | |
 | engine | `report` | `(Policy, State, [id]) -> [string]` | full settlement report |
-| engine | `interestDue` | `(Policy, price, daysLate) -> int` | picks the policy's interest model |
+| engine | `interestDue` | `(Policy, price, daysLate) -> int` | picks the policy's interest model; 0 when `daysLate <= 0`, `price <= 0`, or the period rate is `<= 0` — never negative |
 | engine | `openSuspFrom` | `([SuspWindow]) -> int` | day an open suspension began, else -1 |
 | settle | `capAt`, `floorPeriods`, `interestFor`, `interestPerDiem`, `penaltyFor`, `daysLateAt`, `netOf` | Z3-VERIFIED arithmetic | run `ailang verify` yourself |
 
