@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # incrementFields is atomic under concurrent writers, proven on the Firestore
-# emulator (no GCP project, no credentials).
+# emulator (no GCP project, no credentials). Also checks billing-store's
+# incrementUsage/incrementDailyUsage write where getUsage reads.
 #
 #   K processes each increment one counter N times at once. Pass iff
 #     - the final count is exactly K*N (no update lost), and
@@ -47,6 +48,7 @@ distinct=$(cat "$WORK"/a* | sed -n 's/^VALUE //p' | sort -n | uniq | tr '\n' ' '
 expect=$(seq "$want" | tr '\n' ' ')
 rmw=$(probe read rmw 0 | sed -n 's/^COUNT //p')
 qdocs=$(probe query - 0)
+usage=$(probe usage - 0)
 
 [ "$errs" = 0 ] && echo "ok   no request errors" || { echo "FAIL $errs request errors:"; grep -h '^ERROR' "$WORK"/a* "$WORK"/r* | head -3; FAIL=1; }
 [ "$final" = "$want" ] && echo "ok   atomic: final count $final = ${K}x${N}" || { echo "FAIL atomic: final count $final, want $want"; FAIL=1; }
@@ -55,4 +57,5 @@ qdocs=$(probe query - 0)
 [ -n "$rmw" ] && [ "$rmw" -gt 0 ] && [ "$rmw" -lt "$want" ] && echo "ok   control: read-then-set lost $((want - rmw)) of $want updates (the race is real here)" \
   || { echo "FAIL control: read-then-set reached ${rmw:-?}/$want; load was not concurrent, the atomic result proves nothing"; FAIL=1; }
 [ "$qdocs" = "DOCS 2" ] && echo "ok   runQuery reaches the emulator too (2 probe docs)" || { echo "FAIL runQuery: ${qdocs:-no output}"; FAIL=1; }
+[ "$usage" = "USAGE 2 2 2 2" ] && echo "ok   billing-store: period counter 3-1=2 seen by getUsage; day counter 2 in its own doc" || { echo "FAIL billing-store usage: ${usage:-no output} (want USAGE 2 2 2 2)"; FAIL=1; }
 exit $FAIL

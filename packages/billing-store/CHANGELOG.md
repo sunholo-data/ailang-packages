@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.0
+
+Atomic usage counters. Depends on sunholo/firestore 0.8.0.
+
+- `usage_repo.incrementUsage(principalId, period, [{field, by}])` and
+  `incrementDailyUsage(principalId, day, ...)` (`usage/{pid}/days/{day}`, new):
+  atomic adds that return each counter's value after the add, for enforcing
+  limits without the read-then-write race (DocParse's AI cap reached 502 of 500
+  that way). Negative `by` refunds.
+- `putUsage` is unchanged but now documented for what it does: it overwrites
+  the whole period document, erasing fields Usage does not carry and losing
+  concurrent updates. Counters must not go through it.
+
 ## 0.9.5
 
 All six repositories import `length` from `std/string` for their `requires` clauses. Depends on billing_entitlements 0.4.3 and billing_proposals 0.3.3. The storage code is unchanged.

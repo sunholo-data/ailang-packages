@@ -1,17 +1,23 @@
 -- Usage repository: per-period usage tracking
 --
 -- Usage documents live in a subcollection pattern:
--- usage/{principalId}/periods/{yyyy_mm}
+-- usage/{principalId}/periods/{yyyy_mm}   monthly counters
+-- usage/{principalId}/days/{yyyy_mm_dd}    daily counters (incrementDailyUsage)
+--
+-- Counters that enforce a limit must move with incrementUsage /
+-- incrementDailyUsage only: they are atomic and return the value after the
+-- add. putUsage overwrites the whole period document, so a getUsage-then-
+-- putUsage loses concurrent updates and erases fields it does not carry.
 --
 -- Usage:
---   import pkg/sunholo/billing_store/usage_repo (getUsage, putUsage)
+--   import pkg/sunholo/billing_store/usage_repo (getUsage, incrementUsage, incrementDailyUsage)
 
 module sunholo/billing_store/usage_repo
 
 import std/json (jo, kv, get)
 import std/result (Ok, Err)
 import std/string (length)
-import pkg/sunholo/firestore/client (getSubDoc, setSubDoc)
+import pkg/sunholo/firestore/client (getSubDoc, setSubDoc, incrementSubFields, FieldIncrement, FieldValue)
 import pkg/sunholo/firestore/fields (intVal, asInt)
 import pkg/sunholo/billing_entitlements/usage_policy (Usage, emptyUsage)
 
@@ -30,7 +36,11 @@ export func getUsage(principalId: string, period: string) -> Result[Usage, strin
       })
   }
 
--- Write usage for a principal in a specific period
+-- Write usage for a principal in a specific period.
+--
+-- Overwrites the whole document: any field not in Usage (e.g. a counter kept
+-- with incrementUsage) is erased, and a concurrent writer's update is lost.
+-- For counters, use incrementUsage.
 export func putUsage(principalId: string, period: string, usage: Usage) -> Result[(), string] ! {Net, FS, Env}
   requires { length(principalId) > 0 && length(period) > 0 }
 =
@@ -41,3 +51,25 @@ export func putUsage(principalId: string, period: string, usage: Usage) -> Resul
     kv("subUnits", intVal(usage.subUnits))
   ])
   in setSubDoc("usage", principalId, "periods", period, fields)
+
+-- Atomically add to counters of a principal's period document and return
+-- their values after the add (see sunholo/firestore incrementFields). A
+-- negative `by` subtracts (a refund). Fields may be any integer counter,
+-- including ones Usage does not carry. Missing document or field counts from 0.
+--
+-- Quota pattern: increment, then refuse and refund if a returned value is
+-- over its limit; concurrent callers each see a distinct value, so exactly
+-- `limit` of them get through.
+export func incrementUsage(principalId: string, period: string, increments: [FieldIncrement])
+  -> Result[[FieldValue], string] ! {Net, FS, Env}
+  requires { length(principalId) > 0 && length(period) > 0 }
+=
+  incrementSubFields("usage", principalId, "periods", period, increments)
+
+-- incrementUsage for the principal's day document, usage/{pid}/days/{day}
+-- (day e.g. "2026_12_02"), for per-day limits.
+export func incrementDailyUsage(principalId: string, day: string, increments: [FieldIncrement])
+  -> Result[[FieldValue], string] ! {Net, FS, Env}
+  requires { length(principalId) > 0 && length(day) > 0 }
+=
+  incrementSubFields("usage", principalId, "days", day, increments)
