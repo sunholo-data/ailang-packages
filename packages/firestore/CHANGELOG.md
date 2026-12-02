@@ -24,6 +24,8 @@ Atomic counters, and the emulator.
   are exactly 1..K*N once each, and only if the same load done as
   read-then-set LOSES updates (proving the run was concurrent at all).
   16x20: 320/320 atomic; read-then-set kept 33-37 of 320.
+- `firestoreZipValues`' recursion base carries `@allow_empty_ok` (the registry's
+  STRICT_FALLBACK_001 refused the first upload; the empty Ok never escapes).
 
 ## 0.7.3
 
