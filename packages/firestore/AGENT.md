@@ -63,7 +63,10 @@ match deleteDoc("users", "uid_123") {
 | `getSubDoc` | `(parent, parentId, sub, docId) -> Result[Json, string] ! {Net, FS, Env}` | Get from subcollection |
 | `setSubDoc` | `(parent, parentId, sub, docId, fields) -> Result[(), string] ! {Net, FS, Env}` | Write to subcollection |
 | `deleteSubDoc` | `(parent, parentId, sub, docId) -> Result[(), string] ! {Net, FS, Env}` | Delete from subcollection |
-| `baseUrl` | `() -> Result[string, string] ! {Env}` | Get Firestore REST API base URL |
+| `incrementFields` | `(collection, docId, [{field, by}]) -> Result[[{field, value}], string] ! {Net, FS, Env}` | Atomically add to integer fields; returns the values after the add |
+| `incrementSubFields` | `(parent, parentId, sub, docId, [{field, by}]) -> Result[[{field, value}], string] ! {Net, FS, Env}` | `incrementFields` in a subcollection |
+| `baseUrl` | `() -> Result[string, string] ! {Env}` | Get Firestore REST API base URL (emulator-aware) |
+| `authHeaders` | `() -> Result[{headers}, string] ! {Net, FS, Env}` | ADC bearer headers, or the emulator's `owner` token |
 
 ### fields module
 | Function | Signature | Description |
@@ -95,8 +98,20 @@ match deleteDoc("users", "uid_123") {
 ## Environment variables
 - `GOOGLE_CLOUD_PROJECT` — GCP project ID (required)
 - `FIRESTORE_DATABASE` — Database name (optional, defaults to `(default)`)
+- `FIRESTORE_EMULATOR_HOST` — e.g. `127.0.0.1:8080`: every call (CRUD, increments, queries) goes to that emulator over http with no ADC. Run with `--net-allow-http --net-allow-localhost`.
 
 ## Common patterns
+- **Counters and quotas: never read-then-`setDoc`.** Two concurrent callers read the same value and one update is lost (the emulator test loses ~85% of 320 concurrent updates that way). Use `incrementFields`, and to enforce a limit, increment first and judge the value it returns:
+  ```ailang
+  match incrementFields("usage", "${principal}_${month}", [{field: "requests", by: 1}]) {
+    Ok([v]) => if v.value > limit
+               then { let _ = incrementFields("usage", "${principal}_${month}", [{field: "requests", by: -1}]); Err("quota") }
+               else Ok(()),
+    Ok(_) => Err("unexpected result"),
+    Err(e) => Err(e)   -- fail closed
+  }
+  ```
+  Each caller sees a distinct post-increment value, so exactly `limit` callers get through however many race.
 - Build fields with `buildFields` + encode helpers, read with `asStr`/`asInt`/`asBoolField`
 - Use `getSubDoc`/`setSubDoc` for subcollection patterns like `users/{uid}/sessions/{sid}`
 - Query operators: `EQUAL`, `NOT_EQUAL`, `LESS_THAN`, `GREATER_THAN`, `IN`, `ARRAY_CONTAINS`

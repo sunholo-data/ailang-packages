@@ -12,10 +12,11 @@
 module sunholo/firestore/client
 
 import std/net (httpRequest)
-import std/json (encode, decode, jo, js, kv, get, getArray, asString, has)
+import std/json (encode, decode, jo, ja, js, kv, get, getArray, getString, asString, has)
 import std/result (Ok, Err)
 import std/option (Some, None, getOrElse)
-import std/string (contains, intToStr)
+import std/string (contains, intToStr, find, substring, length, stringToInt)
+import std/list (map, zip, length as listLength)
 import pkg/sunholo/gcp_auth/token (getAccessToken)
 import pkg/sunholo/config/loader (requireEnv, optionalEnv)
 
@@ -25,18 +26,30 @@ import pkg/sunholo/config/loader (requireEnv, optionalEnv)
 
 -- Build the Firestore REST API base URL
 --
--- Uses GOOGLE_CLOUD_PROJECT (required) and FIRESTORE_DATABASE (optional, defaults to "(default)")
+-- Uses GOOGLE_CLOUD_PROJECT (required) and FIRESTORE_DATABASE (optional, defaults to "(default)").
+-- With FIRESTORE_EMULATOR_HOST set (e.g. "localhost:8080", the variable the
+-- Google client libraries read) requests go to that emulator over http
+-- instead; run with --net-allow-http --net-allow-localhost.
 export func baseUrl() -> Result[string, string] ! {Env} =
   match requireEnv("GOOGLE_CLOUD_PROJECT") {
     Err(e) => Err(e),
     Ok(project) =>
       let db = optionalEnv("FIRESTORE_DATABASE", "(default)")
-      in Ok("https://firestore.googleapis.com/v1/projects/${project}/databases/${db}/documents")
+      in let emu = optionalEnv("FIRESTORE_EMULATOR_HOST", "")
+      in if length(emu) > 0
+         then Ok("http://${emu}/v1/projects/${project}/databases/${db}/documents")
+         else Ok("https://firestore.googleapis.com/v1/projects/${project}/databases/${db}/documents")
   }
 
--- Build auth headers with ADC bearer token
-func authHeaders() -> Result[{headers: [{name: string, value: string}]}, string] ! {Net, FS, Env} =
-  match getAccessToken() {
+-- Auth headers for every Firestore call (client and query): the ADC bearer
+-- token, or the emulator's fixed "owner" token (full access, no ADC to ask).
+export func authHeaders() -> Result[{headers: [{name: string, value: string}]}, string] ! {Net, FS, Env} =
+  if length(optionalEnv("FIRESTORE_EMULATOR_HOST", "")) > 0
+  then Ok({ headers: [
+    { name: "Authorization", value: "Bearer owner" },
+    { name: "Content-Type", value: "application/json" }
+  ]})
+  else match getAccessToken() {
     Err(e) => Err("Firestore auth error: ${e}"),
     Ok(token) =>
       Ok({ headers: [
@@ -232,3 +245,136 @@ export func deleteSubDoc(
 ) -> Result[(), string] ! {Net, FS, Env} =
   let path = "${parentCollection}/${parentId}/${subCollection}"
   in deleteDoc(path, docId)
+
+-- ══════════════════════════════════════════════════════════════
+-- ATOMIC INCREMENT
+-- ══════════════════════════════════════════════════════════════
+
+-- One counter change: add `by` (negative to subtract) to an integer field.
+export type FieldIncrement = { field: string, by: int }
+
+-- A counter's value AFTER the increment, as Firestore reports it.
+export type FieldValue = { field: string, value: int }
+
+-- Atomically add to integer fields of one document and return their new values.
+--
+-- One `:commit` with server-side `increment` field transforms: Firestore
+-- applies the adds atomically, so concurrent callers never overwrite each
+-- other (a read-then-setDoc loses updates under concurrency), and the
+-- post-increment values come back in the same response, so a caller can
+-- enforce a limit by incrementing first and judging the returned value
+-- (refund with a negative `by` when it is over). A missing document or field
+-- counts from 0, and the document is created. Other fields are untouched.
+--
+-- Example: reserve one request, refuse past 1000:
+--   match incrementFields("usage", "pid_2026-12", [{field: "requests", by: 1}]) {
+--     Ok([{field: _, value: v}]) => if v > 1000 then refund else allow,
+--     ...
+--   }
+export func incrementFields(collection: string, docId: string, increments: [FieldIncrement])
+  -> Result[[FieldValue], string] ! {Net, FS, Env} =
+  if listLength(increments) == 0 then Err("incrementFields: no fields to increment")
+  else match baseUrl() {
+    Err(e) => Err(e),
+    Ok(base) =>
+      match authHeaders() {
+        Err(e) => Err(e),
+        Ok(auth) =>
+          let docName = firestoreDocName(base, "${collection}/${docId}")
+          in match httpRequest("POST", "${base}:commit", auth.headers, firestoreIncrementBody(docName, increments)) {
+            Err(e) => Err("Firestore INCREMENT error: ${show(e)}"),
+            Ok(resp) =>
+              if resp.ok then firestoreParseIncrement(resp.body, increments)
+              else Err("Firestore INCREMENT ${show(resp.status)}: ${resp.body}")
+          }
+      }
+  }
+
+-- incrementFields on a document in a subcollection:
+-- incrementSubFields("usage", "pid", "periods", "2026-12", ...) -> usage/pid/periods/2026-12
+export func incrementSubFields(
+  parentCollection: string,
+  parentId: string,
+  subCollection: string,
+  docId: string,
+  increments: [FieldIncrement]
+) -> Result[[FieldValue], string] ! {Net, FS, Env} =
+  incrementFields("${parentCollection}/${parentId}/${subCollection}", docId, increments)
+
+-- The document's resource name relative to the API root, which is what a
+-- :commit write names: "projects/p/databases/d/documents/coll/id".
+export pure func firestoreDocName(base: string, path: string) -> string {
+  let i = find(base, "/v1/");
+  let rel = if i >= 0 then substring(base, i + 4, length(base)) else base;
+  "${rel}/${path}"
+}
+
+-- The :commit request body: one transform write, one increment per field.
+export pure func firestoreIncrementBody(docName: string, increments: [FieldIncrement]) -> string =
+  encode(jo([kv("writes", ja([jo([kv("transform", jo([
+    kv("document", js(docName)),
+    kv("fieldTransforms", ja(map(\inc. jo([
+      kv("fieldPath", js(inc.field)),
+      kv("increment", jo([kv("integerValue", js(intToStr(inc.by)))]))
+    ]), increments)))
+  ]))])]))]))
+
+-- writeResults[0].transformResults holds one value per field transform, in
+-- request order. Anything else is an error, never a guessed value.
+export pure func firestoreParseIncrement(body: string, increments: [FieldIncrement]) -> Result[[FieldValue], string]
+ensures { firestoreIncrementOk(result, increments) }
+{
+  match decode(body) {
+    Err(e) => Err("Firestore INCREMENT: unreadable response: ${e}"),
+    Ok(j) =>
+      match getArray(j, "writeResults") {
+        None => Err("Firestore INCREMENT: no writeResults in response"),
+        Some(writes) => match writes {
+          [] => Err("Firestore INCREMENT: empty writeResults"),
+          w :: _ => match getArray(w, "transformResults") {
+            None => Err("Firestore INCREMENT: no transformResults in response"),
+            Some(vals) =>
+              if listLength(vals) != listLength(increments)
+              then Err("Firestore INCREMENT: ${show(listLength(vals))} results for ${show(listLength(increments))} fields")
+              else firestoreZipValues(increments, vals)
+          }
+        }
+      }
+  }
+}
+
+-- The parse either fails or returns one value per requested field, named as
+-- requested and in request order: a caller judging values[i] against a limit
+-- is judging increments[i]'s field.
+export pure func firestoreIncrementOk(r: Result[[FieldValue], string], increments: [FieldIncrement]) -> bool =
+  match r {
+    Err(_) => true,
+    Ok(vs) => firestoreSameFields(vs, increments)
+  }
+
+pure func firestoreSameFields(vs: [FieldValue], incs: [FieldIncrement]) -> bool =
+  match vs {
+    [] => match incs { [] => true, _ => false },
+    v :: vr => match incs {
+      [] => false,
+      i :: ir => v.field == i.field && firestoreSameFields(vr, ir)
+    }
+  }
+
+pure func firestoreZipValues(increments: [FieldIncrement], vals: [Json]) -> Result[[FieldValue], string] =
+  match increments {
+    [] => Ok([]),
+    inc :: restInc => match vals {
+      [] => Err("Firestore INCREMENT: missing result for ${inc.field}"),
+      v :: restVals => match getString(v, "integerValue") {
+        None => Err("Firestore INCREMENT: ${inc.field} is not an integer"),
+        Some(str) => match stringToInt(str) {
+          None => Err("Firestore INCREMENT: ${inc.field} = ${str} is not an integer"),
+          Some(n) => match firestoreZipValues(restInc, restVals) {
+            Err(e) => Err(e),
+            Ok(rest) => Ok({field: inc.field, value: n} :: rest)
+          }
+        }
+      }
+    }
+  }
