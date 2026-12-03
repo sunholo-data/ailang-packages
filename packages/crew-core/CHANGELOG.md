@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+Use social_dynamics 0.4.1 for canonical JSON sorting. Read cohort list
+elements with std/list.nth and preserve the zero default for missing indices.
+The minimum supported AILANG version for this release is 0.56.1.
+
+Correct contracts for trait deltas, resource withdrawals, duty labels and
+scenario getters. The functions still return the same values. Add tests
+for the verifier's counterexamples.
+
 ## 0.6.0
 
 Feature: **stand down at the check-in.** Mark's ruling (attended 2026-10-16,
