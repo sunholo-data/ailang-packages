@@ -12,11 +12,11 @@
 module sunholo/filecrm/merge
 
 import std/list (map, filter, foldl, length, nth, contains)
-import std/string (join, trim, split)
+import std/string (join, trim, split, substring)
 import std/result (Ok, Err)
 import ./rules (mergeCode)
 import ./record (normNumber, normDate)
-import ./config (Config, View, Column, specKind, specBody, editable, fieldKind)
+import ./config (Config, View, Column, specKind, specBody, editable, fieldKind, label, unlabel)
 import ./table (Table)
 
 export type Change = {
@@ -39,11 +39,17 @@ func rowFor(t: Table, key: string) -> Option[[string]] = {
 func fieldPath(v: View, spec: string) -> string =
   if specKind(spec) == 1 then "${v.rows}.${specBody(spec)}" else specBody(spec)
 
--- A cell as the files would hold it: "5.0" -> "5", date serials -> ISO.
+-- A cell in canonical sheet form: "5.0" -> "5", date serials -> ISO, and a stored value
+-- typed where a label is expected ("dialogue") shown as its label ("Existing dialogue").
 export func norm(c: Config, v: View, spec: string, s: string) -> string = {
-  let kind = fieldKind(c, fieldPath(v, spec));
-  if kind == "date" then normDate(s) else normNumber(trim(s))
+  let fp = fieldPath(v, spec);
+  let kind = fieldKind(c, fp);
+  let raw = if kind == "date" then normDate(s) else normNumber(trim(s));
+  if specKind(spec) <= 1 then label(c, fp, unlabel(c, fp, raw)) else raw
 }
+
+-- The stored value for a sheet cell.
+func stored(c: Config, v: View, spec: string, shown: string) -> string = unlabel(c, fieldPath(v, spec), shown)
 
 -- Keys of the sheet's rows, from its key columns (by header).
 func theirKeys(c: Config, v: View, t: Table) -> Result[[string], string] = {
@@ -74,7 +80,9 @@ export func planView(c: Config, v: View, base: Table, ours: Table, theirs: Table
     Ok(tkeys) => {
       let cols = filter(\col. editable(col.spec) && indexOf(theirs.header, col.header) >= 0, v.columns);
       let missingCols = filter(\col. indexOf(theirs.header, col.header) < 0, v.columns);
-      let notes = map(\col. "sheet '${v.sheet}': column '${col.header}' not in the sheet, left unchanged", missingCols);
+      let ro = filter(\col. not editable(col.spec) && indexOf(theirs.header, col.header) >= 0, v.columns);
+      let notes = map(\col. "sheet '${v.sheet}': column '${col.header}' not in the sheet, left unchanged", missingCols)
+        ++ readOnlyEdits(c, v, ro, base, theirs, tkeys);
       let perRow = map(\i. {
         let key = cellOf(tkeys, i);
         let trow = match nth(theirs.rows, i) { Some(r) => r, None => [] };
@@ -86,7 +94,7 @@ export func planView(c: Config, v: View, base: Table, ours: Table, theirs: Table
                 -- new row: every non-empty editable cell, marked fresh
                 (filter(\ch. ch.value != "",
                    map(\col. { sheet: v.sheet, recKey: rk, itemKey: ik, spec: col.spec,
-                               value: norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header))),
+                               value: stored(c, v, col.spec, norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header)))),
                                fresh: match rowFor(ours, key) { Some(_) => false, None => true } }, cols)), []),
               Some(brow) => {
                 let orow = match rowFor(ours, key) { Some(r) => r, None => brow };
@@ -96,7 +104,7 @@ export func planView(c: Config, v: View, base: Table, ours: Table, theirs: Table
                     let o = norm(c, v, col.spec, cellOf(orow, indexOf(ours.header, col.header)));
                     let t = norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header)));
                     let code = mergeCode(o != b, t != b, o == t);
-                    if code == 1 then (chs ++ [{ sheet: v.sheet, recKey: rk, itemKey: ik, spec: col.spec, value: t, fresh: false }], cfs)
+                    if code == 1 then (chs ++ [{ sheet: v.sheet, recKey: rk, itemKey: ik, spec: col.spec, value: stored(c, v, col.spec, t), fresh: false }], cfs)
                     else if code == 2 then (chs, cfs ++ ["${v.sheet} / ${key} / ${col.header}: files say '${o}', sheet says '${t}' (was '${b}')"])
                     else (chs, cfs)
                   }
@@ -115,6 +123,19 @@ export func planView(c: Config, v: View, base: Table, ours: Table, theirs: Table
 
 func range0(n: int) -> [int] = if n <= 0 then [] else range0(n - 1) ++ [n - 1]
 
+-- Edits in read-only columns (computed scores, "last:" summaries) are never applied; say so.
+func readOnlyEdits(c: Config, v: View, ro: [Column], base: Table, theirs: Table, tkeys: [string]) -> [string] =
+  foldl(\acc. \i. {
+    let key = cellOf(tkeys, i);
+    let trow = match nth(theirs.rows, i) { Some(r) => r, None => [] };
+    match rowFor(base, key) {
+      None => acc,
+      Some(brow) => acc ++ map(\col. "${v.sheet} / ${key} / ${col.header}: edited in the sheet, but it is read-only here; not applied",
+        filter(\col. norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header)))
+                      != norm(c, v, col.spec, cellOf(brow, indexOf(base.header, col.header))), ro))
+    }
+  }, [], range0(length(theirs.rows)))
+
 -- Plan every view; a sheet missing from the import is noted and skipped.
 export func plan(c: Config, base: [Table], ours: [Table], theirs: [Table]) -> Plan =
   foldl(\acc. \v. {
@@ -131,3 +152,73 @@ export func plan(c: Config, base: [Table], ours: [Table], theirs: [Table]) -> Pl
              removed: acc.removed, notes: acc.notes }
     }
   }, { changes: [], conflicts: [], removed: [], notes: [] }, c.views)
+
+-- ── patch: what the sheet needs so it matches the files ────────────────────
+--
+-- desired = the tables built from the records after the merge; theirs = the sheet as read.
+-- A row present in both gets one update per editable cell that differs (A1 reference into
+-- the sheet as read: header in row 1, data from row 2, columns by header). A desired row
+-- with no sheet row is appended in the sheet's column order; read-only columns are left
+-- empty and named, so the caller can fill formulas. Nothing is ever deleted.
+
+export type CellUpdate = { sheet: string, a1: string, key: string, column: string, value: string }
+export type RowAppend = { sheet: string, key: string, values: [string], formulaColumns: [string] }
+export type Patch = { updates: [CellUpdate], appends: [RowAppend] }
+
+-- 0 -> "A", 25 -> "Z", 26 -> "AA", 701 -> "ZZ".
+export pure func colName(i: int) -> string ! {}
+tests [(0, "A"), (16, "Q"), (25, "Z"), (26, "AA"), (27, "AB"), (701, "ZZ")]
+{
+  let letter = \k. substring("ABCDEFGHIJKLMNOPQRSTUVWXYZ", k, k + 1);
+  if i < 26 then letter(i) else "${letter(i / 26 - 1)}${letter(i - (i / 26) * 26)}"
+}
+
+-- Quote a sheet name for an A1 range: 'Prospect register'!Q5
+export pure func a1(sheet: string, col: int, row: int) -> string ! {}
+tests [(("Contact map", 1, 2), "'Contact map'!B2"), (("It's", 0, 3), "'It''s'!A3")]
+{ "'${replaceQuote(sheet)}'!${colName(col)}${show(row)}" }
+
+pure func replaceQuote(s: string) -> string ! {} = join("''", split(s, "'"))
+
+func patchView(c: Config, v: View, desired: Table, theirs: Table) -> Patch =
+  match theirKeys(c, v, theirs) {
+    Err(_) => { updates: [], appends: [] },
+    Ok(tkeys) => {
+      let cols = filter(\col. editable(col.spec) && indexOf(theirs.header, col.header) >= 0, v.columns);
+      foldl(\acc. \i. {
+        let key = cellOf(desired.keys, i);
+        let drow = match nth(desired.rows, i) { Some(r) => r, None => [] };
+        let dval = \col. cellOf(drow, indexOf(desired.header, col.header));
+        let ti = indexOf(tkeys, key);
+        if ti < 0 then {
+          let values = map(\h. {
+            let m = filter(\col. col.header == h && editable(col.spec), v.columns);
+            match m { col :: _ => dval(col), [] => "" }
+          }, theirs.header);
+          let formulas = map(\j. colName(j), filter(\j. {
+            let h = cellOf(theirs.header, j);
+            foldl(\a. \col. a || (col.header == h && not editable(col.spec)), false, v.columns)
+          }, range0(length(theirs.header))));
+          { updates: acc.updates, appends: acc.appends ++ [{ sheet: v.sheet, key: key, values: values, formulaColumns: formulas }] }
+        } else {
+          let trow = match nth(theirs.rows, ti) { Some(r) => r, None => [] };
+          let ups = map(\col. { sheet: v.sheet, a1: a1(v.sheet, indexOf(theirs.header, col.header), ti + 2),
+                                key: key, column: col.header, value: dval(col) },
+            filter(\col. norm(c, v, col.spec, dval(col)) != norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header))), cols));
+          { updates: acc.updates ++ ups, appends: acc.appends }
+        }
+      }, { updates: [], appends: [] }, range0(length(desired.rows)))
+    }
+  }
+
+export func patch(c: Config, desired: [Table], theirs: [Table]) -> Patch =
+  foldl(\acc. \v. {
+    let find = \ts. foldl(\a. \t. if t.sheet == v.sheet then Some(t) else a, None, ts);
+    match (find(desired), find(theirs)) {
+      (Some(d), Some(t)) => {
+        let p = patchView(c, v, d, t);
+        { updates: acc.updates ++ p.updates, appends: acc.appends ++ p.appends }
+      },
+      _ => acc
+    }
+  }, { updates: [], appends: [] }, c.views)
