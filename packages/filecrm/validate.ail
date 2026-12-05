@@ -1,0 +1,112 @@
+-- Checking a record against crm.yaml, and computing its scores.
+
+module sunholo/filecrm/validate
+
+import std/json (Json, JInt, JNumber, JArray, JString, JNull)
+import std/list (map, filter, foldl, length, contains, nth)
+import std/string (join, trim)
+import std/datetime (parseISODate)
+import ./rules (inRange, term, scaled, gateOk)
+import ./record (Record, at, cellAt, pathOf)
+import ./config (Config, FieldRule, Score, Gate, stageRank)
+
+-- An integer at a path, if the value is a whole number.
+export func intAt(j: Json, p: string) -> Option[int] =
+  match at(j, p) {
+    Some(JInt(n)) => Some(n),
+    Some(JNumber(f)) => if intToFloat(floatToInt(f)) == f then Some(floatToInt(f)) else None,
+    _ => None
+  }
+
+func isEmpty(j: Json, p: string) -> bool = trim(cellAt(j, p)) == ""
+
+-- A score, or None if any input is missing or outside 0..max_input.
+export func scoreOf(s: Score, j: Json) -> Option[int] = {
+  let wsum = foldl(\acc. \w. acc + w.weight, 0, s.weights);
+  let parts = map(\w. match intAt(j, w.path) {
+    Some(x) => if s.maxInput > 0 && w.weight >= 0 && inRange(x, 0, s.maxInput) then Some(term(w.weight, x, s.maxInput)) else None,
+    None => None
+  }, s.weights);
+  let ok = foldl(\acc. \p. acc && (match p { Some(_) => true, None => false }), true, parts);
+  if not ok || s.maxInput <= 0 || wsum < 0 then None
+  else {
+    let total = foldl(\acc. \p. acc + (match p { Some(v) => v, None => 0 }), 0, parts);
+    Some(scaled(total, s.maxInput, wsum))
+  }
+}
+
+export func scoreNamed(c: Config, name: string, j: Json) -> Option[int] =
+  foldl(\acc. \s. if s.name == name then scoreOf(s, j) else acc, None, c.scores)
+
+-- ── field rules ────────────────────────────────────────────────────────────
+
+-- "contacts.network" where contacts is a list: the rule applies to each item's "network",
+-- and errors name the item by position (1-based).
+func ruleOrItems(f: FieldRule, j: Json) -> [string] =
+  match pathOf(f.path) {
+    first :: rest => match (at(j, first), rest) {
+      (Some(JArray(items)), _ :: _) => {
+        let inner = { path: join(".", rest), kind: f.kind, required: f.required, ranged: f.ranged,
+                      lo: f.lo, hi: f.hi, options: f.options, minItems: f.minItems };
+        foldl(\acc. \i. match nth(items, i) {
+          Some(it) => acc ++ map(\e. "${first}[${show(i + 1)}].${e}", ruleErrors(inner, it)),
+          None => acc
+        }, [], range0(length(items)))
+      },
+      _ => ruleErrors(f, j)
+    },
+    [] => ruleErrors(f, j)
+  }
+
+func range0(n: int) -> [int] = if n <= 0 then [] else range0(n - 1) ++ [n - 1]
+
+func ruleErrors(f: FieldRule, j: Json) -> [string] = {
+  let present = not isEmpty(j, f.path);
+  let req = if f.required && not present then ["${f.path} is required"] else [];
+  let typ =
+    if not present then []
+    else if f.kind == "int" then (match intAt(j, f.path) {
+      Some(n) => if f.ranged && not inRange(n, f.lo, f.hi) then ["${f.path} must be ${show(f.lo)}-${show(f.hi)}, not ${show(n)}"] else [],
+      None => ["${f.path} must be a whole number"]
+    })
+    else if f.kind == "date" then (match parseISODate(cellAt(j, f.path)) {
+      Some(_) => [], None => ["${f.path} must be a date YYYY-MM-DD"]
+    })
+    else [];
+  let opts =
+    if present && length(f.options) > 0 && not contains(f.options, cellAt(j, f.path))
+    then ["${f.path} must be one of ${join("/", f.options)}, not '${cellAt(j, f.path)}'"] else [];
+  let items =
+    if f.kind == "list" || f.minItems > 0 then (match at(j, f.path) {
+      Some(JArray(xs)) => if length(xs) < f.minItems then ["${f.path} needs at least ${show(f.minItems)} item(s)"] else [],
+      Some(JNull) => if f.minItems > 0 then ["${f.path} needs at least ${show(f.minItems)} item(s)"] else [],
+      None => if f.minItems > 0 then ["${f.path} needs at least ${show(f.minItems)} item(s)"] else [],
+      _ => ["${f.path} must be a list"]
+    }) else [];
+  req ++ typ ++ opts ++ items
+}
+
+func gateErrors(c: Config, g: Gate, j: Json) -> [string] = {
+  let stage = cellAt(j, c.stageField);
+  let rank = stageRank(c, stage);
+  let fromRank = stageRank(c, g.from);
+  let missing = filter(\p. isEmpty(j, p), g.require);
+  if fromRank < 0 then ["gate refers to unknown stage '${g.from}'"]
+  else if gateOk(rank, fromRank, length(missing)) then []
+  else ["stage '${stage}' needs ${join(", ", missing)}"]
+}
+
+-- Every problem with one record, each prefixed with its file name.
+export func errors(c: Config, r: Record) -> [string] = {
+  let j = r.data;
+  let stage = cellAt(j, c.stageField);
+  let keyErr = if isEmpty(j, c.key) then ["${c.key} is required"] else [];
+  let stageErr =
+    if length(c.order) == 0 then []
+    else if stage == "" then ["${c.stageField} is required"]
+    else if stageRank(c, stage) == -2 then ["unknown ${c.stageField} '${stage}'"] else [];
+  let all = keyErr ++ stageErr
+    ++ foldl(\acc. \f. acc ++ ruleOrItems(f, j), [], c.fields)
+    ++ foldl(\acc. \g. acc ++ gateErrors(c, g, j), [], c.gates);
+  map(\e. "${r.file}: ${e}", all)
+}

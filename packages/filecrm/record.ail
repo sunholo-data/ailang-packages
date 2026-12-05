@@ -1,0 +1,143 @@
+-- A record is one markdown file: YAML front matter between "---" lines, free notes below.
+-- Fields are addressed by dotted paths ("scores.fit", "qualification.problem").
+
+module sunholo/filecrm/record
+
+import std/json (Json, JNull, JBool, JNumber, JString, JArray, JObject, JInt, get, asArray, encode)
+import std/string (split, join, trim, startsWith, endsWith, substring, length as slen, stringToInt, find)
+import std/list (map, filter, foldl, length, reverse)
+import std/datetime (makeDate, addDays, formatISODate)
+import ./rules (isDateSerial)
+
+export type Record = { file: string, data: Json, body: string }
+
+-- ── front matter ───────────────────────────────────────────────────────────
+
+-- The YAML block of a file that opens with "---" and closes with a line "---".
+export pure func frontMatter(text: string) -> string ! {}
+tests [("---\na: 1\n---\nnotes", "a: 1"), ("no header", ""), ("---\na: 1", "")]
+{
+  if not startsWith(text, "---\n") then ""
+  else match split(substring(text, 4, slen(text)), "\n---") {
+    fm :: _ :: _ => fm,
+    _ => ""
+  }
+}
+
+-- Everything after the closing "---" line.
+export pure func bodyOf(text: string) -> string ! {}
+tests [("---\na: 1\n---\n\n# Notes\n", "\n# Notes\n"), ("plain", "plain")]
+{
+  if not startsWith(text, "---\n") then text
+  else match split(substring(text, 4, slen(text)), "\n---") {
+    _ :: rest => match rest {
+      [] => "",
+      _ => {
+        let after = join("\n---", rest);
+        if startsWith(after, "\n") then substring(after, 1, slen(after)) else after
+      }
+    },
+    [] => ""
+  }
+}
+
+-- Reassemble a file from encoded YAML and the notes.
+export pure func render(yaml: string, body: string) -> string ! {} {
+  let y = if endsWith(yaml, "\n") then yaml else "${yaml}\n";
+  "---\n${y}---\n${body}"
+}
+
+-- ── dotted paths ───────────────────────────────────────────────────────────
+
+export pure func pathOf(p: string) -> [string] ! {} = filter(\s. s != "", split(p, "."))
+
+export func at(j: Json, p: string) -> Option[Json] =
+  foldl(\acc. \k. match acc { Some(v) => get(v, k), None => None }, Some(j), pathOf(p))
+
+-- Set a value at a dotted path, creating objects on the way; replaces in place, keeping
+-- key order (new keys go last).
+export func setAt(j: Json, p: string, v: Json) -> Json = setPath(j, pathOf(p), v)
+
+func setPath(j: Json, ks: [string], v: Json) -> Json =
+  match ks {
+    [] => v,
+    k :: rest => {
+      let kvs = match j { JObject(xs) => xs, _ => [] };
+      let child = match get(j, k) { Some(c) => c, None => JObject([]) };
+      let nv = setPath(child, rest, v);
+      let present = foldl(\acc. \e. acc || e.key == k, false, kvs);
+      if present then JObject(map(\e. if e.key == k then { key: k, value: nv } else e, kvs))
+      else JObject(kvs ++ [{ key: k, value: nv }])
+    }
+  }
+
+-- ── cells ──────────────────────────────────────────────────────────────────
+
+-- A value as one spreadsheet cell / table cell.
+export func cell(j: Json) -> string =
+  match j {
+    JNull => "",
+    JBool(b) => if b then "true" else "false",
+    JInt(n) => show(n),
+    JNumber(f) => numText(f),
+    JString(s) => dateOnly(trim(s)),
+    JArray(xs) => join("; ", map(cell, xs)),
+    JObject(_) => encode(j)
+  }
+
+func numText(f: float) -> string = {
+  let n = floatToInt(f);
+  if intToFloat(n) == f then show(n) else show(f)
+}
+
+export func cellAt(j: Json, p: string) -> string =
+  match at(j, p) { Some(v) => cell(v), None => "" }
+
+-- Spreadsheets hand integers back as "5.0"; read them as "5".
+export pure func normNumber(s: string) -> string ! {}
+tests [("5.0", "5"), ("87.00", "87"), ("5.5", "5.5"), ("abc", "abc"), ("", "")]
+{
+  let t = trim(s);
+  match split(t, ".") {
+    [whole, frac] =>
+      if allZeros(frac) && isIntText(whole) then whole else t,
+    _ => t
+  }
+}
+
+pure func allZeros(s: string) -> bool ! {} =
+  slen(s) > 0 && foldl(\acc. \c. acc && c == "0", true, split(s, ""))
+
+pure func isIntText(s: string) -> bool ! {} =
+  match stringToInt(s) { Some(_) => true, None => false }
+
+-- An Excel date serial ("46360" or "46360.0") as ISO; anything else unchanged.
+export func normDate(s: string) -> string =
+  match stringToInt(normNumber(s)) {
+    Some(n) => if isDateSerial(n) then formatISODate(addDays(makeDate(1899, 12, 30), n)) else trim(s),
+    None => trim(s)
+  }
+
+-- A cell read back as a typed value for the field kind ("int" or anything else).
+export func typed(kind: string, s: string) -> Json =
+  if kind == "int" then (match stringToInt(normNumber(s)) { Some(n) => JInt(n), None => JString(trim(s)) })
+  else if kind == "date" then JString(normDate(s))
+  else JString(trim(s))
+
+-- std/yaml reads an unquoted date (2026-12-03) as a timestamp and hands it back as
+-- "2026-12-03T00:00:00Z". A midnight-UTC stamp is read as the date it was written as.
+export pure func dateOnly(s: string) -> string ! {}
+tests [("2026-12-03T00:00:00Z", "2026-12-03"), ("2026-12-03", "2026-12-03"), ("2026-12-03T10:00:00Z", "2026-12-03T10:00:00Z"), ("x", "x")]
+{
+  if slen(s) == 20 && substring(s, 10, 20) == "T00:00:00Z" && substring(s, 4, 5) == "-" && substring(s, 7, 8) == "-"
+  then substring(s, 0, 10) else s
+}
+
+-- The same, everywhere in a document, before it is written back.
+export func tidy(j: Json) -> Json =
+  match j {
+    JString(s) => JString(dateOnly(s)),
+    JArray(xs) => JArray(map(tidy, xs)),
+    JObject(kvs) => JObject(map(\e. { key: e.key, value: tidy(e.value) }, kvs)),
+    other => other
+  }

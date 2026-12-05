@@ -1,0 +1,162 @@
+-- crm.yaml: everything that makes one CRM different from another. The package has no
+-- built-in fields, stages or scores; they all come from here.
+--
+--   records: accounts                 # directory of record files
+--   log: log.md                       # append-only touch log
+--   key: account                      # field that names a record (sheet key column)
+--   stage: {field: stage, order: [lead, qualified, won], side: [lost]}
+--   fields:
+--     account: {required: true}
+--     owner:   {enum: [ann, bob]}
+--     scores.fit: {type: int, min: 0, max: 5}
+--     evidence: {type: list, min_items: 1}
+--     due: {type: date}
+--   scores:
+--     priority: {max_input: 5, weights: {scores.fit: 60, scores.access: 40}}
+--   gates:
+--     - {from: qualified, require: [problem, sponsor]}
+--   sort: [lane, -priority]           # field or score names; "-" = descending
+--   list: [priority, account, stage, owner]
+--   views:                            # spreadsheet tabs
+--     - sheet: Accounts
+--       columns: {Account: account, Stage: stage, Priority: "=priority", Latest: "last:evidence.signal"}
+--     - sheet: Contacts
+--       rows: contacts                # one row per item of this list
+--       item_key: name
+--       columns: {Account: account, Contact: .name, Title: .title}
+--
+-- Column specs: "a.b" a record field (editable), ".x" a field of the row's list item
+-- (editable), "=name" a computed score (read-only), "last:list.x" field x of the list's
+-- last item (read-only).
+
+module sunholo/filecrm/config
+
+import std/json (Json, JObject, JArray, JString, JInt, JNumber, get, getString, getArray, asString, asNumber, keys)
+import std/yaml (decode as yamlDecode)
+import std/result (Ok, Err)
+import std/list (map, filter, foldl, length)
+import std/string (startsWith, substring, length as slen, trim)
+
+export type FieldRule = {
+  path: string, kind: string, required: bool,
+  ranged: bool, lo: int, hi: int, options: [string], minItems: int
+}
+export type Weight = { path: string, weight: int }
+export type Score = { name: string, maxInput: int, weights: [Weight] }
+export type Gate = { from: string, require: [string] }
+export type Column = { header: string, spec: string }
+export type View = { sheet: string, rows: string, itemKey: string, columns: [Column] }
+export type Config = {
+  records: string, log: string, key: string,
+  stageField: string, order: [string], side: [string],
+  fields: [FieldRule], scores: [Score], gates: [Gate],
+  sort: [string], listCols: [string], views: [View]
+}
+
+-- ── column specs (pure) ────────────────────────────────────────────────────
+
+-- 0 record field · 1 item field · 2 computed score · 3 last item of a list
+export pure func specKind(spec: string) -> int ! {}
+ensures { result >= 0 && result <= 3 }
+tests [("stage", 0), (".name", 1), ("=priority", 2), ("last:evidence.signal", 3)]
+{
+  if startsWith(spec, ".") then 1
+  else if startsWith(spec, "=") then 2
+  else if startsWith(spec, "last:") then 3
+  else 0
+}
+
+export pure func specBody(spec: string) -> string ! {}
+tests [("stage", "stage"), (".name", "name"), ("=priority", "priority"), ("last:evidence.signal", "evidence.signal")]
+{
+  let k = specKind(spec);
+  if k == 1 || k == 2 then substring(spec, 1, slen(spec))
+  else if k == 3 then substring(spec, 5, slen(spec))
+  else spec
+}
+
+export pure func editable(spec: string) -> bool ! {}
+tests [("stage", true), (".name", true), ("=priority", false), ("last:evidence.signal", false)]
+{ specKind(spec) <= 1 }
+
+-- ── reading crm.yaml ───────────────────────────────────────────────────────
+
+func str(j: Json, k: string, d: string) -> string = match getString(j, k) { Some(s) => trim(s), None => d }
+
+func int(j: Json, k: string, d: int) -> int =
+  match get(j, k) { Some(v) => match asNumber(v) { Some(f) => floatToInt(f), None => d }, None => d }
+
+func strs(j: Json, k: string) -> [string] =
+  match getArray(j, k) {
+    Some(xs) => foldl(\acc. \x. match asString(x) { Some(s) => acc ++ [s], None => acc }, [], xs),
+    None => []
+  }
+
+func obj(j: Json, k: string) -> Json = match get(j, k) { Some(o) => o, None => JObject([]) }
+
+func entries(j: Json) -> [{ key: string, value: Json }] = match j { JObject(xs) => xs, _ => [] }
+
+func fieldRule(path: string, r: Json) -> FieldRule = {
+  path: path,
+  kind: str(r, "type", "string"),
+  required: match get(r, "required") { Some(_) => str(r, "required", "true") != "false", None => false },
+  ranged: match (get(r, "min"), get(r, "max")) { (Some(_), Some(_)) => true, _ => false },
+  lo: int(r, "min", 0), hi: int(r, "max", 0),
+  options: strs(r, "enum"),
+  minItems: int(r, "min_items", 0)
+}
+
+func score(name: string, s: Json) -> Score = {
+  name: name,
+  maxInput: int(s, "max_input", 1),
+  weights: map(\e. { path: e.key, weight: match asNumber(e.value) { Some(f) => floatToInt(f), None => 0 } },
+               entries(obj(s, "weights")))
+}
+
+func gate(g: Json) -> Gate = { from: str(g, "from", ""), require: strs(g, "require") }
+
+func column(e: { key: string, value: Json }) -> Column =
+  { header: e.key, spec: match asString(e.value) { Some(s) => trim(s), None => "" } }
+
+func view(v: Json) -> View = {
+  sheet: str(v, "sheet", "Sheet"),
+  rows: str(v, "rows", ""),
+  itemKey: str(v, "item_key", ""),
+  columns: map(column, entries(obj(v, "columns")))
+}
+
+export func fromJson(j: Json) -> Config = {
+  let st = obj(j, "stage");
+  {
+    records: str(j, "records", "records"),
+    log: str(j, "log", "log.md"),
+    key: str(j, "key", "name"),
+    stageField: str(st, "field", "stage"),
+    order: strs(st, "order"),
+    side: strs(st, "side"),
+    fields: map(\e. fieldRule(e.key, e.value), entries(obj(j, "fields"))),
+    scores: map(\e. score(e.key, e.value), entries(obj(j, "scores"))),
+    gates: map(gate, match getArray(j, "gates") { Some(xs) => xs, None => [] }),
+    sort: strs(j, "sort"),
+    listCols: strs(j, "list"),
+    views: map(view, match getArray(j, "views") { Some(xs) => xs, None => [] })
+  }
+}
+
+export func parse(yaml: string) -> Result[Config, string] =
+  match yamlDecode(yaml) {
+    Ok(j) => Ok(fromJson(j)),
+    Err(e) => Err("crm.yaml: ${e}")
+  }
+
+-- Position of a stage in the order; -1 for a side state; -2 if unknown.
+export func stageRank(c: Config, s: string) -> int = rankIn(c.order, s, 0, c.side)
+
+func rankIn(xs: [string], s: string, i: int, side: [string]) -> int =
+  match xs {
+    [] => if foldl(\acc. \x. acc || x == s, false, side) then -1 else -2,
+    h :: t => if h == s then i else rankIn(t, s, i + 1, side)
+  }
+
+export func fieldKind(c: Config, path: string) -> string =
+  foldl(\acc. \f. if f.path == path then f.kind else acc, "string", c.fields)

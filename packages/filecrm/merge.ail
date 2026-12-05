@@ -1,0 +1,133 @@
+-- Three-way merge of an edited spreadsheet back into the records.
+--
+-- base   = the tables as last exported (the snapshot export saves)
+-- ours   = the tables built from the record files now
+-- theirs = the tables read back from the edited sheet
+--
+-- Per editable cell, rules.mergeCode decides: keep ours, take theirs, or conflict. A row
+-- in the sheet with no base row is new (a new record, or a new list item). A base row
+-- missing from the sheet is reported, never deleted. Columns are matched by header, so
+-- columns can be reordered or added in the sheet; read-only columns are never written.
+
+module sunholo/filecrm/merge
+
+import std/list (map, filter, foldl, length, nth, contains)
+import std/string (join, trim, split)
+import std/result (Ok, Err)
+import ./rules (mergeCode)
+import ./record (normNumber, normDate)
+import ./config (Config, View, Column, specKind, specBody, editable, fieldKind)
+import ./table (Table)
+
+export type Change = {
+  sheet: string, recKey: string, itemKey: string, spec: string, value: string, fresh: bool
+}
+export type Plan = { changes: [Change], conflicts: [string], removed: [string], notes: [string] }
+
+func cellOf(r: [string], i: int) -> string = match nth(r, i) { Some(s) => s, None => "" }
+
+func indexOf(xs: [string], x: string) -> int = idx(xs, x, 0)
+func idx(xs: [string], x: string, i: int) -> int =
+  match xs { [] => -1, h :: t => if h == x then i else idx(t, x, i + 1) }
+
+func rowFor(t: Table, key: string) -> Option[[string]] = {
+  let i = indexOf(t.keys, key);
+  if i < 0 then None else nth(t.rows, i)
+}
+
+-- The field a column writes, for typing: "stage", or "contacts.title" for an item column.
+func fieldPath(v: View, spec: string) -> string =
+  if specKind(spec) == 1 then "${v.rows}.${specBody(spec)}" else specBody(spec)
+
+-- A cell as the files would hold it: "5.0" -> "5", date serials -> ISO.
+export func norm(c: Config, v: View, spec: string, s: string) -> string = {
+  let kind = fieldKind(c, fieldPath(v, spec));
+  if kind == "date" then normDate(s) else normNumber(trim(s))
+}
+
+-- Keys of the sheet's rows, from its key columns (by header).
+func theirKeys(c: Config, v: View, t: Table) -> Result[[string], string] = {
+  let recCol = foldl(\acc. \col. if col.spec == c.key then col.header else acc, "", v.columns);
+  let itemCol = foldl(\acc. \col. if col.spec == ".${v.itemKey}" then col.header else acc, "", v.columns);
+  let ri = indexOf(t.header, recCol);
+  let ii = indexOf(t.header, itemCol);
+  if ri < 0 then Err("sheet '${v.sheet}' has no '${recCol}' key column")
+  else if v.rows != "" && ii < 0 then Err("sheet '${v.sheet}' has no '${itemCol}' key column")
+  else Ok(map(\r. if v.rows == "" then trim(cellOf(r, ri)) else "${trim(cellOf(r, ri))}|${trim(cellOf(r, ii))}", t.rows))
+}
+
+func splitKey(v: View, k: string) -> (string, string) =
+  if v.rows == "" then (k, "")
+  else match strSplit2(k) { (a, b) => (a, b) }
+
+func strSplit2(k: string) -> (string, string) =
+  match std_split(k) { [a, b] => (a, b), _ => (k, "") }
+
+func std_split(k: string) -> [string] = splitOn(k, "|")
+
+func splitOn(s: string, sep: string) -> [string] = split(s, sep)
+
+-- Plan one view.
+export func planView(c: Config, v: View, base: Table, ours: Table, theirs: Table) -> Plan =
+  match theirKeys(c, v, theirs) {
+    Err(e) => { changes: [], conflicts: [e], removed: [], notes: [] },
+    Ok(tkeys) => {
+      let cols = filter(\col. editable(col.spec) && indexOf(theirs.header, col.header) >= 0, v.columns);
+      let missingCols = filter(\col. indexOf(theirs.header, col.header) < 0, v.columns);
+      let notes = map(\col. "sheet '${v.sheet}': column '${col.header}' not in the sheet, left unchanged", missingCols);
+      let perRow = map(\i. {
+        let key = cellOf(tkeys, i);
+        let trow = match nth(theirs.rows, i) { Some(r) => r, None => [] };
+        match splitKey(v, key) {
+          (rk, ik) =>
+            if trim(rk) == "" then ([], [])
+            else match rowFor(base, key) {
+              None =>
+                -- new row: every non-empty editable cell, marked fresh
+                (filter(\ch. ch.value != "",
+                   map(\col. { sheet: v.sheet, recKey: rk, itemKey: ik, spec: col.spec,
+                               value: norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header))),
+                               fresh: match rowFor(ours, key) { Some(_) => false, None => true } }, cols)), []),
+              Some(brow) => {
+                let orow = match rowFor(ours, key) { Some(r) => r, None => brow };
+                foldl(\acc. \col. match acc {
+                  (chs, cfs) => {
+                    let b = norm(c, v, col.spec, cellOf(brow, indexOf(base.header, col.header)));
+                    let o = norm(c, v, col.spec, cellOf(orow, indexOf(ours.header, col.header)));
+                    let t = norm(c, v, col.spec, cellOf(trow, indexOf(theirs.header, col.header)));
+                    let code = mergeCode(o != b, t != b, o == t);
+                    if code == 1 then (chs ++ [{ sheet: v.sheet, recKey: rk, itemKey: ik, spec: col.spec, value: t, fresh: false }], cfs)
+                    else if code == 2 then (chs, cfs ++ ["${v.sheet} / ${key} / ${col.header}: files say '${o}', sheet says '${t}' (was '${b}')"])
+                    else (chs, cfs)
+                  }
+                }, ([], []), cols)
+              }
+            }
+        }
+      }, range0(length(theirs.rows)));
+      let changes = foldl(\acc. \p. match p { (chs, _) => acc ++ chs }, [], perRow);
+      let conflicts = foldl(\acc. \p. match p { (_, cfs) => acc ++ cfs }, [], perRow);
+      let removed = map(\k. "${v.sheet} / ${k}: in the last export, not in the sheet (not deleted)",
+                        filter(\k. not contains(tkeys, k), base.keys));
+      { changes: changes, conflicts: conflicts, removed: removed, notes: notes }
+    }
+  }
+
+func range0(n: int) -> [int] = if n <= 0 then [] else range0(n - 1) ++ [n - 1]
+
+-- Plan every view; a sheet missing from the import is noted and skipped.
+export func plan(c: Config, base: [Table], ours: [Table], theirs: [Table]) -> Plan =
+  foldl(\acc. \v. {
+    let find = \ts. foldl(\a. \t. if t.sheet == v.sheet then Some(t) else a, None, ts);
+    match (find(theirs), find(base), find(ours)) {
+      (Some(t), Some(b), Some(o)) => {
+        let p = planView(c, v, b, o, t);
+        { changes: acc.changes ++ p.changes, conflicts: acc.conflicts ++ p.conflicts,
+          removed: acc.removed ++ p.removed, notes: acc.notes ++ p.notes }
+      },
+      (None, _, _) => { changes: acc.changes, conflicts: acc.conflicts, removed: acc.removed,
+                        notes: acc.notes ++ ["sheet '${v.sheet}' not found in the import, skipped"] },
+      _ => { changes: acc.changes, conflicts: acc.conflicts ++ ["sheet '${v.sheet}': no base export to merge against — run export first"],
+             removed: acc.removed, notes: acc.notes }
+    }
+  }, { changes: [], conflicts: [], removed: [], notes: [] }, c.views)
