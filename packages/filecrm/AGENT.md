@@ -13,8 +13,9 @@ are scored, which stages exist and what each stage requires, and how the records
 spreadsheet tabs. Git is the history. Any agent that can read files and run a command can
 work with it; nothing runs as a server.
 
-People who prefer a spreadsheet keep one: `export` writes the views as `.xlsx` (via
-[AILANG Parse](https://github.com/sunholo-data/ailang-parse)), and `import` merges an edited
+People who prefer a spreadsheet keep one: `export` writes the views as `.xlsx` and `import`
+reads one back, both through the `sunholo/ailang_parse` package (no external program), and
+`import` merges an edited
 sheet back cell by cell against the last export, so edits made in the files and in the sheet
 since then both survive, and a cell changed on both sides is reported instead of overwritten.
 
@@ -33,24 +34,24 @@ my-crm/
 ```ailang
 module mycrm/crm
 import pkg/sunholo/filecrm/cli (main as filecrm)
-export func main() -> () ! {IO, FS, Env, Process, Clock} = filecrm()
+export func main() -> () ! {IO, FS, Env, Clock} = filecrm()
 ```
 
 ```
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- check
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- list --where owner=ann
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- export --xlsx out/register.xlsx
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- import edited.xlsx            # dry run
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- import edited.xlsx --apply
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- sync edited.xlsx --xlsx out/register.xlsx
-ailang run --caps IO,FS,Env,Process,Clock crm.ail -- touch acme "Call with Kim" --by ann
+ailang run --caps IO,FS,Env,Clock crm.ail -- check
+ailang run --caps IO,FS,Env,Clock crm.ail -- list --where owner=ann
+ailang run --caps IO,FS,Env,Clock crm.ail -- export --xlsx out/register.xlsx
+ailang run --caps IO,FS,Env,Clock crm.ail -- import edited.xlsx            # dry run
+ailang run --caps IO,FS,Env,Clock crm.ail -- import edited.xlsx --apply
+ailang run --caps IO,FS,Env,Clock crm.ail -- sync edited.xlsx --xlsx out/register.xlsx
+ailang run --caps IO,FS,Env,Clock crm.ail -- touch acme "Call with Kim" --by ann
 ```
 
 | Command | Does | Exit |
 |---|---|---|
 | `check` | validates every record against `crm.yaml` | 1 on any error |
 | `list [--where path=value]...` | sorted table of the `list` columns | 0 |
-| `export [--md f] [--xlsx f]` | views as markdown tables (default `.filecrm/export.md`), `.xlsx` via docparse; saves `.filecrm/base.json` as the merge base | 0 |
+| `export [--md f] [--xlsx f]` | views as markdown tables (default `.filecrm/export.md`) and `.xlsx`, one named tab per view; saves `.filecrm/base.json` as the merge base | 0 |
 | `import <xlsx> [--apply]` | three-way merge of an edited sheet; dry run unless `--apply` | 1 on conflicts |
 | `sync <xlsx>` | `import --apply`, then `export` | 1 on conflicts |
 | `touch <key> <text> [--by who]` | appends `date · key · who · text` to the log | 0 |
@@ -139,13 +140,21 @@ and date serials are normalised before comparing.
   kept, but keys come out quoted and the first write of a hand-written file shows as a
   whole-file diff.
 - **Item views** match items by `item_key`; renaming an item in the sheet creates a new one.
-- **Requirements:** `docparse` on `PATH` for `.xlsx`. Without it, export still writes markdown.
+- **Cell types:** `.xlsx` cells are written as text (numbers and dates included), as
+  `ailang_parse`'s generator does today; they read back correctly, but a spreadsheet will
+  not sort them numerically until typed cells land there.
 - **Deletions** are never applied from a sheet.
-- **Tab names:** until docparse names `.xlsx` tabs after headings, imported tabs are matched
-  to views by position.
+- **Tab names:** tabs are named after the views. A workbook whose tabs carry none of those
+  names is matched to the views by position.
+
+## Dependencies and licence
+
+filecrm is Apache-2.0. It depends on `sunholo/ailang_parse` (FSL-1.1-ALv2) for reading and
+writing `.xlsx`, and imports only its document types and its xlsx generator and parser
+(file access only). Using filecrm as a CRM is not a competing use under the FSL.
 
 ## Verification
 
 `ailang verify rules.ail`: range, score-term and scaling bounds, the stage gate, the merge
 decision and the exit code are proved by Z3. `merge_test.ail` covers scoring, validation
-and every merge case; `_smoke.ail` is the publish probe.
+and every merge case, `sheets_test.ail` the workbook round trip; `_smoke.ail` is the publish probe.

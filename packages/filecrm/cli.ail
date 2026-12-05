@@ -1,26 +1,24 @@
 -- filecrm command line. Run from the directory holding crm.yaml:
 --
---   ailang run --caps IO,FS,Env,Process,Clock pkg/sunholo/filecrm/cli.ail -- <command> ...
+--   ailang run --caps IO,FS,Env,Clock pkg/sunholo/filecrm/cli.ail -- <command> ...
 --
 --   check                               validate every record; exit 1 on any error
 --   list [--where path=value]...        sorted listing of the configured list columns
 --   export [--md out.md] [--xlsx out.xlsx]
 --                                       write the views as markdown tables (and .xlsx via
---                                       docparse); save them as the merge base
+--                                       sunholo/ailang_parse); save them as the merge base
 --   import <sheet.xlsx> [--apply]       three-way merge an edited sheet into the records;
 --                                       dry run unless --apply; exit 1 on conflicts
 --   sync <sheet.xlsx> [--xlsx out.xlsx] import --apply, then export (stops on conflicts)
 --   touch <key> <text> [--by who]       append a dated line to the log
 --
--- Global: --config path (default crm.yaml). Process is used only to run docparse.
+-- Global: --config path (default crm.yaml).
 
 module sunholo/filecrm/cli
 
 import std/io (println, exit)
 import std/env (getArgs)
 import std/fs (readFile, writeFile, listDir, fileExists, mkdirAll, readFileResult)
-import std/process (exec)
-import std/bytes (toString)
 import std/clock (now)
 import std/datetime (formatISODate)
 import std/json (Json, JArray, JObject, JString, JInt, JNull, encode as jsonEncode, decode as jsonDecode, getArray, getString, get, asString, asArray)
@@ -34,6 +32,7 @@ import ./config (Config, View, parse as parseConfig, specKind, specBody, fieldKi
 import ./validate (errors)
 import ./table (Table, tables, markdown, listing)
 import ./merge (Change, Plan, plan)
+import ./sheets (writeXlsx, readXlsx)
 
 -- ── arguments ──────────────────────────────────────────────────────────────
 
@@ -140,48 +139,10 @@ func loadBase() -> [Table] ! {FS} =
     Err(_) => []
   }
 
--- ── docparse ───────────────────────────────────────────────────────────────
+-- ── workbooks ─────────────────────────────────────────────────────────────
 
-func dirOf(p: string) -> string = {
-  let parts = split(p, "/");
-  if length(parts) <= 1 then "." else join("/", take(length(parts) - 1, parts))
-}
-
-func baseName(p: string) -> string = foldl(\acc. \s. s, p, split(p, "/"))
-
-func take(n: int, xs: [string]) -> [string] =
-  if n <= 0 then [] else match xs { [] => [], h :: t => h :: take(n - 1, t) }
-
-func docparse(args: [string]) -> Result[string, string] ! {Process} =
-  match exec("docparse", args) {
-    Ok(out) => if out.exitCode == 0 then Ok(toString(out.stdout)) else Err("docparse exited ${show(out.exitCode)}: ${toString(out.stderr)}"),
-    Err(e) => Err("cannot run docparse: ${show(e)}")
-  }
-
--- Cells in docparse's JSON are strings or {text: ...}.
-func cellText(j: Json) -> string =
-  match asString(j) { Some(s) => s, None => match getString(j, "text") { Some(s) => s, None => "" } }
-
--- The tables of a parsed workbook: one per sheet that holds a table.
-func sheetTables(doc: Json) -> [Table] = {
-  let blocks = match at(doc, "document.blocks") { Some(JArray(bs)) => bs, _ => [] };
-  foldl(\acc. \sec. {
-    let name = match getString(sec, "name") { Some(n) => n, None => "" };
-    let inner = match getArray(sec, "blocks") { Some(bs) => bs, None => [] };
-    let tbl = foldl(\a. \b. match (getString(b, "type"), a) { (Some("table"), None) => Some(b), _ => a }, None, inner);
-    match tbl {
-      Some(t) => acc ++ [{
-        sheet: name,
-        header: match getArray(t, "headers") { Some(hs) => map(cellText, hs), None => [] },
-        rows: match getArray(t, "rows") { Some(rs) => map(\r. match asArray(r) { Some(cs) => map(cellText, cs), None => [] }, rs), None => [] },
-        keys: []
-      }],
-      None => acc
-    }
-  }, [], blocks)
-}
-
--- Until docparse names tabs after their headings, a workbook may come back with tabs
+-- A workbook whose tabs carry none of the view names (an older export, or a tool that
+-- renamed them) may come back with tabs
 -- "Sheet1", "Sheet2"...: match those to the views by position.
 func renameByPosition(c: Config, ts: [Table]) -> [Table] = {
   let names = map(\v. v.sheet, c.views);
@@ -195,26 +156,13 @@ func renameByPosition(c: Config, ts: [Table]) -> [Table] = {
 
 func range0(n: int) -> [int] = if n <= 0 then [] else range0(n - 1) ++ [n - 1]
 
-func readSheet(c: Config, xlsx: string) -> Result[[Table], string] ! {FS, Process} = {
-  mkdirAll(".filecrm/import");
-  match docparse([xlsx, "--output-dir", ".filecrm/import"]) {
-    Err(e) => Err(e),
-    Ok(_) => {
-      let jp = ".filecrm/import/${baseName(xlsx)}.json";
-      match readFileResult(jp) {
-        Err(e) => Err("docparse wrote no ${jp}: ${e}"),
-        Ok(t) => match jsonDecode(t) {
-          Ok(doc) => Ok(renameByPosition(c, filter(\t. t.sheet != "Content", sheetTables(doc)))),
-          Err(e) => Err("${jp}: ${e}")
-        }
-      }
-    }
-  }
-}
+func readSheet(c: Config, xlsx: string) -> Result[[Table], string] ! {FS} =
+  if not fileExists(xlsx) then Err("no such file: ${xlsx}")
+  else Ok(renameByPosition(c, filter(\t. t.sheet != "Content", readXlsx(xlsx))))
 
 -- ── export ─────────────────────────────────────────────────────────────────
 
-func exportViews(c: Config, args: [string]) -> () ! {IO, FS, Process} =
+func exportViews(c: Config, args: [string]) -> () ! {IO, FS} =
   match loadAll(c) {
     (rs, _) => {
       let ts = tables(c, rs);
@@ -225,9 +173,9 @@ func exportViews(c: Config, args: [string]) -> () ! {IO, FS, Process} =
       println("wrote ${md} (${show(length(ts))} sheet(s)); merge base saved");
       let xl = flag(args, "--xlsx", "");
       if xl == "" then ()
-      else match docparse([md, "--convert", xl, "--output-dir", dirOf(xl)]) {
+      else match writeXlsx(ts, xl) {
         Ok(_) => println("wrote ${xl}"),
-        Err(e) => die(e)
+        Err(e) => die("cannot write ${xl}: ${e}")
       }
     }
   }
@@ -275,7 +223,7 @@ func describe(ch: Change) -> string = {
 }
 
 -- Returns the number of conflicts (0 = clean).
-func importSheet(c: Config, xlsx: string, apply: bool) -> int ! {IO, FS, Process} =
+func importSheet(c: Config, xlsx: string, apply: bool) -> int ! {IO, FS} =
   match readSheet(c, xlsx) {
     Err(e) => { println("ERROR ${e}"); 1 },
     Ok(theirs) => match loadAll(c) {
@@ -322,7 +270,7 @@ func touch(c: Config, args: [string]) -> () ! {IO, FS, Clock} =
 
 -- ── main ───────────────────────────────────────────────────────────────────
 
-export func main() -> () ! {IO, FS, Env, Process, Clock} {
+export func main() -> () ! {IO, FS, Env, Clock} {
   let args = getArgs(());
   let cfgPath = flag(args, "--config", "crm.yaml");
   match args {
