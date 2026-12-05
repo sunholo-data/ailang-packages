@@ -10,5 +10,6 @@
   `import` (three-way cell merge, dry run by default, conflicts block and exit 1), `sync`,
   `touch`.
 - `.xlsx` read and written through `sunholo/ailang_parse` (document types, xlsx generator and
-  parser); no external program, no Process effect.
+  parser, 0.64.0+: typed number and date cells, clickable links); no external program,
+  no Process effect.
 - Z3-proved rules: range, score bounds, stage gate, merge decision, exit code.

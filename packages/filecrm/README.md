@@ -135,9 +135,9 @@ and date serials are normalised before comparing.
   kept, but keys come out quoted and the first write of a hand-written file shows as a
   whole-file diff.
 - **Item views** match items by `item_key`; renaming an item in the sheet creates a new one.
-- **Cell types:** `.xlsx` cells are written as text (numbers and dates included), as
-  `ailang_parse`'s generator does today; they read back correctly, but a spreadsheet will
-  not sort them numerically until typed cells land there.
+- **Cell types** come from `ailang_parse` (0.64.0+): whole-number and ISO-date columns are
+  written as numbers and dates, and URLs as links, so the sheet sorts and filters properly;
+  they read back as the same values.
 - **Deletions** are never applied from a sheet.
 - **Tab names:** tabs are named after the views. A workbook whose tabs carry none of those
   names is matched to the views by position.
