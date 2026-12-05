@@ -1,0 +1,140 @@
+-- Records as tables: the spreadsheet views from crm.yaml, the sort order, the terminal
+-- list, and markdown rendering (which docparse turns into .xlsx).
+
+module sunholo/filecrm/table
+
+import std/json (Json, JArray, JObject, JString, getArray, get)
+import std/list (map, filter, foldl, length, sortBy, nth)
+import std/string (join, replace, startsWith, substring, length as slen, trim, compare as strCompare, padRight, toLower, stringToInt)
+import ./record (Record, cellAt, at)
+import ./config (Config, View, Column, specKind, specBody)
+import ./validate (scoreNamed, intAt)
+
+-- keys[i] identifies rows[i]: the record key, or "record key|item key" for an item view.
+export type Table = { sheet: string, header: [string], rows: [[string]], keys: [string] } deriving (Eq)
+
+-- ── values ─────────────────────────────────────────────────────────────────
+
+-- A record-level value by name: a score if one has that name, else a field path.
+export func valueOf(c: Config, j: Json, name: string) -> string =
+  if foldl(\acc. \s. acc || s.name == name, false, c.scores)
+  then (match scoreNamed(c, name, j) { Some(n) => show(n), None => "" })
+  else cellAt(j, name)
+
+-- The last item of a list path's field: "evidence.signal" -> signal of evidence's last item.
+func lastOf(j: Json, spec: string) -> string = {
+  let parts = splitFirst(spec);
+  match parts {
+    (listPath, field) => match at(j, listPath) {
+      Some(JArray(xs)) => (match lastItem(xs) { Some(it) => cellAt(it, field), None => "" }),
+      _ => ""
+    }
+  }
+}
+
+-- "a.b.c" -> ("a", "b.c")
+func splitFirst(s: string) -> (string, string) =
+  match strFind(s, ".") {
+    Some(i) => (substring(s, 0, i), substring(s, i + 1, slen(s))),
+    None => (s, "")
+  }
+
+func strFind(s: string, sub: string) -> Option[int] = findFrom(s, sub, 0)
+
+func findFrom(s: string, sub: string, i: int) -> Option[int] =
+  if i + slen(sub) > slen(s) then None
+  else if substring(s, i, i + slen(sub)) == sub then Some(i)
+  else findFrom(s, sub, i + 1)
+
+func lastItem(xs: [Json]) -> Option[Json] = foldl(\acc. \x. Some(x), None, xs)
+
+export func cellFor(c: Config, rec: Json, item: Json, spec: string) -> string = {
+  let k = specKind(spec);
+  let b = specBody(spec);
+  if k == 0 then cellAt(rec, b)
+  else if k == 1 then cellAt(item, b)
+  else if k == 2 then valueOf(c, rec, b)
+  else lastOf(rec, b)
+}
+
+-- ── sorting ────────────────────────────────────────────────────────────────
+
+func cmpBy(c: Config, key: string, x: Json, y: Json) -> int = {
+  let desc = startsWith(key, "-");
+  let name = if desc then substring(key, 1, slen(key)) else key;
+  let a = valueOf(c, x, name);
+  let b = valueOf(c, y, name);
+  let r = match (stringToIntOpt(a), stringToIntOpt(b)) {
+    (Some(m), Some(n)) => m - n,
+    _ => strCompare(toLower(a), toLower(b))
+  };
+  if desc then 0 - r else r
+}
+
+func stringToIntOpt(s: string) -> Option[int] = stringToInt(trim(s))
+
+func range0(n: int) -> [int] = if n <= 0 then [] else range0(n - 1) ++ [n - 1]
+
+func cmpAll(c: Config, keys: [string], x: Json, y: Json) -> int =
+  match keys {
+    [] => 0,
+    k :: rest => { let r = cmpBy(c, k, x, y); if r != 0 then r else cmpAll(c, rest, x, y) }
+  }
+
+export func sorted(c: Config, rs: [Record]) -> [Record] =
+  sortBy(\x. \y. cmpAll(c, c.sort ++ [c.key], x.data, y.data), rs)
+
+-- ── views ──────────────────────────────────────────────────────────────────
+
+func recordRows(c: Config, v: View, rs: [Record]) -> ([[string]], [string]) =
+  (map(\r. map(\col. cellFor(c, r.data, JObject([]), col.spec), v.columns), rs),
+   map(\r. cellAt(r.data, c.key), rs))
+
+func itemsOf(r: Record, path: string) -> [Json] =
+  match at(r.data, path) { Some(JArray(xs)) => xs, _ => [] }
+
+func itemRows(c: Config, v: View, rs: [Record]) -> ([[string]], [string]) =
+  foldl(\acc. \r. match acc {
+    (rows, keys) => {
+      let its = itemsOf(r, v.rows);
+      (rows ++ map(\it. map(\col. cellFor(c, r.data, it, col.spec), v.columns), its),
+       keys ++ map(\it. "${cellAt(r.data, c.key)}|${cellAt(it, v.itemKey)}", its))
+    }
+  }, ([], []), rs)
+
+export func viewTable(c: Config, v: View, rs: [Record]) -> Table = {
+  let srt = sorted(c, rs);
+  let rk = if v.rows == "" then recordRows(c, v, srt) else itemRows(c, v, srt);
+  match rk {
+    (rows, keys) => { sheet: v.sheet, header: map(\col. col.header, v.columns), rows: rows, keys: keys }
+  }
+}
+
+export func tables(c: Config, rs: [Record]) -> [Table] = map(\v. viewTable(c, v, rs), c.views)
+
+-- ── rendering ──────────────────────────────────────────────────────────────
+
+export pure func mdCell(s: string) -> string ! {}
+tests [("a|b", "a\\|b"), ("x\ny", "x y"), ("plain", "plain")]
+{ replace(replace(replace(s, "\r", ""), "\n", " "), "|", "\\|") }
+
+export func markdown(ts: [Table]) -> string =
+  join("\n", map(\t.
+    "# ${t.sheet}\n\n| ${join(" | ", map(mdCell, t.header))} |\n|${join("|", map(\h. " --- ", t.header))}|\n${join("", map(\r. "| ${join(" | ", map(mdCell, r))} |\n", t.rows))}", ts))
+
+-- Fixed-width terminal listing of the configured list columns.
+export func listing(c: Config, rs: [Record]) -> string = {
+  let cols = c.listCols;
+  let rows = map(\r. map(\n. valueOf(c, r.data, n), cols), sorted(c, rs));
+  let widths = map(\i. minInt(40, foldl(\acc. \r. maxInt(acc, slen(cellIn(r, i))), slen(cellIn(cols, i)), rows)), range0(length(cols)));
+  let line = \r. join("  ", map(\i. fit(cellIn(r, i), cellIn0(widths, i)), range0(length(cols))));
+  join("\n", [line(cols)] ++ map(line, rows))
+}
+
+func cellIn(r: [string], i: int) -> string = match nth(r, i) { Some(s) => s, None => "" }
+func cellIn0(r: [int], i: int) -> int = match nth(r, i) { Some(n) => n, None => 0 }
+func maxInt(a: int, b: int) -> int = if a > b then a else b
+func minInt(a: int, b: int) -> int = if a < b then a else b
+
+func fit(s: string, w: int) -> string =
+  if slen(s) <= w then padRight(s, w, " ") else "${substring(s, 0, w - 1)}…"

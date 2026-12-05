@@ -1,0 +1,296 @@
+-- filecrm command line. Run from the directory holding crm.yaml:
+--
+--   ailang run --caps IO,FS,Env,Clock pkg/sunholo/filecrm/cli.ail -- <command> ...
+--
+--   check                               validate every record; exit 1 on any error
+--   list [--where path=value]...        sorted listing of the configured list columns
+--   export [--md out.md] [--xlsx out.xlsx]
+--                                       write the views as markdown tables (and .xlsx via
+--                                       sunholo/ailang_parse); save them as the merge base
+--   import <sheet.xlsx> [--apply]       three-way merge an edited sheet into the records;
+--                                       dry run unless --apply; exit 1 on conflicts
+--   sync <sheet.xlsx> [--xlsx out.xlsx] import --apply, then export (stops on conflicts)
+--   touch <key> <text> [--by who]       append a dated line to the log
+--
+-- Global: --config path (default crm.yaml).
+
+module sunholo/filecrm/cli
+
+import std/io (println, exit)
+import std/env (getArgs)
+import std/fs (readFile, writeFile, listDir, fileExists, mkdirAll, readFileResult)
+import std/clock (now)
+import std/datetime (formatISODate)
+import std/json (Json, JArray, JObject, JString, JInt, JNull, encode as jsonEncode, decode as jsonDecode, getArray, getString, get, asString, asArray)
+import std/yaml (decode as yamlDecode, encode as yamlEncode)
+import std/result (Ok, Err)
+import std/list (map, mapE, filter, foldl, length, forEachE, nth, contains)
+import std/string (join, trim, split, startsWith, endsWith, substring, length as slen, toLower, replace)
+import ./rules (exitFor)
+import ./record (Record, frontMatter, bodyOf, render, at, setAt, cellAt, typed, tidy)
+import ./config (Config, View, parse as parseConfig, specKind, specBody, fieldKind)
+import ./validate (errors)
+import ./table (Table, tables, markdown, listing)
+import ./merge (Change, Plan, plan)
+import ./sheets (writeXlsx, readXlsx)
+
+-- ── arguments ──────────────────────────────────────────────────────────────
+
+func flag(args: [string], name: string, dflt: string) -> string =
+  match args { [] => dflt, h :: t => if h == name then (match t { v :: _ => v, [] => dflt }) else flag(t, name, dflt) }
+
+func flags(args: [string], name: string) -> [string] =
+  match args { [] => [], h :: t => if h == name then (match t { v :: r => v :: flags(r, name), [] => [] }) else flags(t, name) }
+
+func hasFlag(args: [string], name: string) -> bool = contains(args, name)
+
+-- Positional arguments: everything that is neither a --flag nor a flag's value.
+func positional(args: [string]) -> [string] =
+  match args {
+    [] => [],
+    h :: t => if h == "--apply" then positional(t)
+              else if startsWith(h, "--") then positional(match t { _ :: r => r, [] => [] })
+              else h :: positional(t)
+  }
+
+func die(msg: string) -> () ! {IO} { println("filecrm: ${msg}"); exit(2) }
+
+-- ── loading ────────────────────────────────────────────────────────────────
+
+func loadConfig(path: string) -> Result[Config, string] ! {FS} =
+  match readFileResult(path) {
+    Ok(t) => parseConfig(t),
+    Err(e) => Err("cannot read ${path}: ${e}")
+  }
+
+func loadOne(dir: string, f: string) -> Result[Record, string] ! {FS} = {
+  let text = readFile("${dir}/${f}");
+  let fm = frontMatter(text);
+  if fm == "" then Err("${f}: no front matter")
+  else match yamlDecode(fm) {
+    Ok(j) => Ok({ file: f, data: tidy(j), body: bodyOf(text) }),
+    Err(e) => Err("${f}: YAML: ${e}")
+  }
+}
+
+func recordFiles(dir: string) -> [string] ! {FS} =
+  filter(\f. endsWith(f, ".md") && not startsWith(f, "_") && not startsWith(f, "."), listDir(dir))
+
+func loadAll(c: Config) -> ([Record], [string]) ! {FS} = {
+  let rs = mapE(\f. loadOne(c.records, f), recordFiles(c.records));
+  foldl(\acc. \r. match acc { (oks, errs) => match r { Ok(x) => (oks ++ [x], errs), Err(e) => (oks, errs ++ [e]) } }, ([], []), rs)
+}
+
+func writeRecord(c: Config, r: Record) -> Result[(), string] ! {FS} =
+  match yamlEncode(tidy(r.data)) {
+    Ok(y) => { writeFile("${c.records}/${r.file}", render(y, r.body)); Ok(()) },
+    Err(e) => Err("${r.file}: ${e}")
+  }
+
+-- ── check / list ───────────────────────────────────────────────────────────
+
+func check(c: Config) -> () ! {IO, FS} =
+  match loadAll(c) {
+    (rs, loadErrs) => {
+      let errs = loadErrs ++ foldl(\acc. \r. acc ++ errors(c, r), [], rs);
+      forEachE(\e. println("ERROR ${e}"), errs);
+      println("${show(length(rs) + length(loadErrs))} record(s), ${show(length(errs))} error(s)");
+      let code = exitFor(length(errs));
+      if code == 0 then () else exit(code)
+    }
+  }
+
+func matches(r: Record, cond: string) -> bool =
+  match split(cond, "=") { [p, v] => cellAt(r.data, trim(p)) == trim(v), _ => true }
+
+func list(c: Config, args: [string]) -> () ! {IO, FS} =
+  match loadAll(c) {
+    (rs, _) => {
+      let keep = filter(\r. foldl(\acc. \w. acc && matches(r, w), true, flags(args, "--where")), rs);
+      println(listing(c, keep));
+      println("${show(length(keep))} record(s)")
+    }
+  }
+
+-- ── snapshot (merge base) ──────────────────────────────────────────────────
+
+func strArr(xs: [string]) -> Json = JArray(map(\s. JString(s), xs))
+
+func tableJson(t: Table) -> Json =
+  JObject([{ key: "sheet", value: JString(t.sheet) }, { key: "header", value: strArr(t.header) },
+           { key: "keys", value: strArr(t.keys) }, { key: "rows", value: JArray(map(strArr, t.rows)) }])
+
+func strs(j: Json) -> [string] =
+  match asArray(j) { Some(xs) => map(\x. match asString(x) { Some(s) => s, None => "" }, xs), None => [] }
+
+func tableOf(j: Json) -> Table = {
+  sheet: match getString(j, "sheet") { Some(s) => s, None => "" },
+  header: match get(j, "header") { Some(h) => strs(h), None => [] },
+  keys: match get(j, "keys") { Some(k) => strs(k), None => [] },
+  rows: match getArray(j, "rows") { Some(rs) => map(strs, rs), None => [] }
+}
+
+func basePath() -> string = ".filecrm/base.json"
+
+func loadBase() -> [Table] ! {FS} =
+  if not fileExists(basePath()) then []
+  else match jsonDecode(readFile(basePath())) {
+    Ok(j) => match asArray(j) { Some(ts) => map(tableOf, ts), None => [] },
+    Err(_) => []
+  }
+
+-- ── workbooks ─────────────────────────────────────────────────────────────
+
+-- A workbook whose tabs carry none of the view names (an older export, or a tool that
+-- renamed them) may come back with tabs
+-- "Sheet1", "Sheet2"...: match those to the views by position.
+func renameByPosition(c: Config, ts: [Table]) -> [Table] = {
+  let names = map(\v. v.sheet, c.views);
+  let known = foldl(\acc. \t. acc || contains(names, t.sheet), false, ts);
+  if known then ts
+  else map(\i. match nth(ts, i) {
+    Some(t) => { sheet: match nth(names, i) { Some(n) => n, None => t.sheet }, header: t.header, rows: t.rows, keys: t.keys },
+    None => { sheet: "", header: [], rows: [], keys: [] }
+  }, range0(length(ts)))
+}
+
+func range0(n: int) -> [int] = if n <= 0 then [] else range0(n - 1) ++ [n - 1]
+
+func readSheet(c: Config, xlsx: string) -> Result[[Table], string] ! {FS} =
+  if not fileExists(xlsx) then Err("no such file: ${xlsx}")
+  else Ok(renameByPosition(c, filter(\t. t.sheet != "Content", readXlsx(xlsx))))
+
+-- ── export ─────────────────────────────────────────────────────────────────
+
+func exportViews(c: Config, args: [string]) -> () ! {IO, FS} =
+  match loadAll(c) {
+    (rs, _) => {
+      let ts = tables(c, rs);
+      let md = flag(args, "--md", ".filecrm/export.md");
+      mkdirAll(".filecrm");
+      writeFile(md, markdown(ts));
+      writeFile(basePath(), jsonEncode(JArray(map(tableJson, ts))));
+      println("wrote ${md} (${show(length(ts))} sheet(s)); merge base saved");
+      let xl = flag(args, "--xlsx", "");
+      if xl == "" then ()
+      else match writeXlsx(ts, xl) {
+        Ok(_) => println("wrote ${xl}"),
+        Err(e) => die("cannot write ${xl}: ${e}")
+      }
+    }
+  }
+
+-- ── import ─────────────────────────────────────────────────────────────────
+
+func viewNamed(c: Config, sheet: string) -> Option[View] =
+  foldl(\acc. \v. if v.sheet == sheet then Some(v) else acc, None, c.views)
+
+func slug(s: string) -> string = {
+  let t = toLower(replace(replace(replace(replace(replace(replace(s, "æ", "ae"), "ø", "o"), "å", "aa"), "Æ", "ae"), "Ø", "o"), "Å", "aa"));
+  let chars = map(\i. substring(t, i, i + 1), range0(slen(t)));
+  let raw = join("", map(\ch. if (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") then ch else "-", chars));
+  join("-", filter(\p. p != "", split(raw, "-")))
+}
+
+-- Apply one change to the record list (creating the record or list item if new).
+func applyChange(c: Config, rs: [Record], ch: Change) -> [Record] =
+  match viewNamed(c, ch.sheet) {
+    None => rs,
+    Some(v) => {
+      let present = foldl(\acc. \r. acc || cellAt(r.data, c.key) == ch.recKey, false, rs);
+      let rs2 = if present then rs
+                else rs ++ [{ file: "${slug(ch.recKey)}.md", data: JObject([{ key: c.key, value: JString(ch.recKey) }]),
+                              body: "\n# ${ch.recKey}\n" }];
+      map(\r. if cellAt(r.data, c.key) != ch.recKey then r
+              else { file: r.file, data: setValue(c, v, r.data, ch), body: r.body }, rs2)
+    }
+  }
+
+func setValue(c: Config, v: View, j: Json, ch: Change) -> Json =
+  if specKind(ch.spec) == 0 then setAt(j, specBody(ch.spec), typed(fieldKind(c, specBody(ch.spec)), ch.value))
+  else {
+    let field = specBody(ch.spec);
+    let items = match at(j, v.rows) { Some(JArray(xs)) => xs, _ => [] };
+    let found = foldl(\acc. \it. acc || cellAt(it, v.itemKey) == ch.itemKey, false, items);
+    let items2 = if found then items else items ++ [JObject([{ key: v.itemKey, value: JString(ch.itemKey) }])];
+    let val = typed(fieldKind(c, "${v.rows}.${field}"), ch.value);
+    setAt(j, v.rows, JArray(map(\it. if cellAt(it, v.itemKey) == ch.itemKey then setAt(it, field, val) else it, items2)))
+  }
+
+func describe(ch: Change) -> string = {
+  let who = if ch.itemKey == "" then ch.recKey else "${ch.recKey} / ${ch.itemKey}";
+  "${if ch.fresh then "NEW " else ""}${ch.sheet} / ${who} / ${specBody(ch.spec)} = '${ch.value}'"
+}
+
+-- Returns the number of conflicts (0 = clean).
+func importSheet(c: Config, xlsx: string, apply: bool) -> int ! {IO, FS} =
+  match readSheet(c, xlsx) {
+    Err(e) => { println("ERROR ${e}"); 1 },
+    Ok(theirs) => match loadAll(c) {
+      (rs, _) => {
+        let p = plan(c, loadBase(), tables(c, rs), theirs);
+        forEachE(\n. println("note ${n}"), p.notes);
+        forEachE(\r. println("removed? ${r}"), p.removed);
+        forEachE(\ch. println("change ${describe(ch)}"), p.changes);
+        forEachE(\x. println("CONFLICT ${x}"), p.conflicts);
+        println("${show(length(p.changes))} change(s), ${show(length(p.conflicts))} conflict(s), ${show(length(p.removed))} removed row(s) reported");
+        if length(p.conflicts) > 0 then { println("nothing applied: resolve the conflicts in the files or the sheet first"); length(p.conflicts) }
+        else if not apply then { if length(p.changes) > 0 then println("dry run: re-run with --apply to write") else (); 0 }
+        else {
+          let updated = foldl(\acc. \ch. applyChange(c, acc, ch), rs, p.changes);
+          let touched = filter(\r. foldl(\a. \ch. a || cellAt(r.data, c.key) == ch.recKey, false, p.changes), updated);
+          let results = mapE(\r. writeRecord(c, r), touched);
+          let fails = foldl(\acc. \r. match r { Err(e) => acc ++ [e], Ok(_) => acc }, [], results);
+          forEachE(\e. println("ERROR ${e}"), fails);
+          println("applied to ${show(length(touched))} record file(s)");
+          length(fails)
+        }
+      }
+    }
+  }
+
+-- ── touch ──────────────────────────────────────────────────────────────────
+
+func touch(c: Config, args: [string]) -> () ! {IO, FS, Clock} =
+  match positional(args) {
+    key :: rest => {
+      let text = join(" ", rest);
+      if trim(text) == "" then die("touch needs <key> <text>")
+      else {
+        let who = flag(args, "--by", "");
+        let date = formatISODate(now(()));
+        let line = "${date} · ${key} · ${who} · ${text}";
+        let old = if fileExists(c.log) then readFile(c.log) else "";
+        writeFile(c.log, if old == "" || endsWith(old, "\n") then "${old}${line}\n" else "${old}\n${line}\n");
+        println(line)
+      }
+    },
+    [] => die("touch needs <key> <text>")
+  }
+
+-- ── main ───────────────────────────────────────────────────────────────────
+
+export func main() -> () ! {IO, FS, Env, Clock} {
+  let args = getArgs(());
+  let cfgPath = flag(args, "--config", "crm.yaml");
+  match args {
+    [] => die("usage: check | list | export | import <xlsx> [--apply] | sync <xlsx> | touch <key> <text>"),
+    cmd :: rest => match loadConfig(cfgPath) {
+      Err(e) => die(e),
+      Ok(c) =>
+        if cmd == "check" then check(c)
+        else if cmd == "list" then list(c, rest)
+        else if cmd == "export" then exportViews(c, rest)
+        else if cmd == "import" then (match positional(rest) {
+          x :: _ => { let n = importSheet(c, x, hasFlag(rest, "--apply")); let code = exitFor(n); if code == 0 then () else exit(code) },
+          [] => die("import needs a .xlsx path")
+        })
+        else if cmd == "sync" then (match positional(rest) {
+          x :: _ => { let n = importSheet(c, x, true); if exitFor(n) == 0 then exportViews(c, rest) else exit(1) },
+          [] => die("sync needs a .xlsx path")
+        })
+        else if cmd == "touch" then touch(c, rest)
+        else die("unknown command '${cmd}'")
+    }
+  }
+}
