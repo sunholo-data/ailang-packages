@@ -7,9 +7,15 @@
 --   export [--md out.md] [--xlsx out.xlsx]
 --                                       write the views as markdown tables (and .xlsx via
 --                                       sunholo/ailang_parse); save them as the merge base
---   import <sheet.xlsx> [--apply]       three-way merge an edited sheet into the records;
+--   import <sheet.xlsx> | --grid g.json [--apply] [--adopt]
+--                                       three-way merge an edited sheet into the records;
 --                                       dry run unless --apply; exit 1 on conflicts
---   sync <sheet.xlsx> [--xlsx out.xlsx] import --apply, then export (stops on conflicts)
+--   sync <sheet.xlsx> | --grid g.json [--patch p.json] [--adopt] [--xlsx out.xlsx]
+--                                       import --apply, then export. With --patch: also
+--                                       write the cell updates and new rows the sheet needs,
+--                                       and keep the new base pending until confirm
+--   confirm                             the patch is applied: promote the pending base
+--   --adopt                             first sync: take the sheet as it is (base = files)
 --   touch <key> <text> [--by who]       append a dated line to the log
 --
 -- Global: --config path (default crm.yaml).
@@ -18,7 +24,7 @@ module sunholo/filecrm/cli
 
 import std/io (println, exit)
 import std/env (getArgs)
-import std/fs (readFile, writeFile, listDir, fileExists, mkdirAll, readFileResult)
+import std/fs (readFile, writeFile, listDir, fileExists, mkdirAll, readFileResult, renameFile)
 import std/clock (now)
 import std/datetime (formatISODate)
 import std/json (Json, JArray, JObject, JString, JInt, JNull, encode as jsonEncode, decode as jsonDecode, getArray, getString, get, asString, asArray)
@@ -31,8 +37,8 @@ import ./record (Record, frontMatter, bodyOf, render, at, setAt, cellAt, typed, 
 import ./config (Config, View, parse as parseConfig, specKind, specBody, fieldKind)
 import ./validate (errors)
 import ./table (Table, tables, markdown, listing)
-import ./merge (Change, Plan, plan)
-import ./sheets (writeXlsx, readXlsx)
+import ./merge (Change, Plan, Patch, plan, patch)
+import ./sheets (writeXlsx, readXlsx, gridTables)
 
 -- ── arguments ──────────────────────────────────────────────────────────────
 
@@ -48,7 +54,7 @@ func hasFlag(args: [string], name: string) -> bool = contains(args, name)
 func positional(args: [string]) -> [string] =
   match args {
     [] => [],
-    h :: t => if h == "--apply" then positional(t)
+    h :: t => if h == "--apply" || h == "--adopt" then positional(t)
               else if startsWith(h, "--") then positional(match t { _ :: r => r, [] => [] })
               else h :: positional(t)
   }
@@ -162,15 +168,20 @@ func readSheet(c: Config, xlsx: string) -> Result[[Table], string] ! {FS} =
 
 -- ── export ─────────────────────────────────────────────────────────────────
 
-func exportViews(c: Config, args: [string]) -> () ! {IO, FS} =
+func exportViews(c: Config, args: [string]) -> () ! {IO, FS} = exportTo(c, args, basePath())
+
+func pendingPath() -> string = ".filecrm/base.pending.json"
+
+func exportTo(c: Config, args: [string], baseOut: string) -> () ! {IO, FS} =
   match loadAll(c) {
     (rs, _) => {
       let ts = tables(c, rs);
       let md = flag(args, "--md", ".filecrm/export.md");
       mkdirAll(".filecrm");
       writeFile(md, markdown(ts));
-      writeFile(basePath(), jsonEncode(JArray(map(tableJson, ts))));
-      println("wrote ${md} (${show(length(ts))} sheet(s)); merge base saved");
+      writeFile(baseOut, jsonEncode(JArray(map(tableJson, ts))));
+      println(if baseOut == basePath() then "wrote ${md} (${show(length(ts))} sheet(s)); merge base saved"
+              else "wrote ${md} (${show(length(ts))} sheet(s)); new merge base pending: apply the patch, then run confirm");
       let xl = flag(args, "--xlsx", "");
       if xl == "" then ()
       else match writeXlsx(ts, xl) {
@@ -222,32 +233,106 @@ func describe(ch: Change) -> string = {
   "${if ch.fresh then "NEW " else ""}${ch.sheet} / ${who} / ${specBody(ch.spec)} = '${ch.value}'"
 }
 
--- Returns the number of conflicts (0 = clean).
-func importSheet(c: Config, xlsx: string, apply: bool) -> int ! {IO, FS} =
-  match readSheet(c, xlsx) {
-    Err(e) => { println("ERROR ${e}"); 1 },
-    Ok(theirs) => match loadAll(c) {
-      (rs, _) => {
-        let p = plan(c, loadBase(), tables(c, rs), theirs);
-        forEachE(\n. println("note ${n}"), p.notes);
-        forEachE(\r. println("removed? ${r}"), p.removed);
-        forEachE(\ch. println("change ${describe(ch)}"), p.changes);
-        forEachE(\x. println("CONFLICT ${x}"), p.conflicts);
-        println("${show(length(p.changes))} change(s), ${show(length(p.conflicts))} conflict(s), ${show(length(p.removed))} removed row(s) reported");
-        if length(p.conflicts) > 0 then { println("nothing applied: resolve the conflicts in the files or the sheet first"); length(p.conflicts) }
-        else if not apply then { if length(p.changes) > 0 then println("dry run: re-run with --apply to write") else (); 0 }
-        else {
-          let updated = foldl(\acc. \ch. applyChange(c, acc, ch), rs, p.changes);
-          let touched = filter(\r. foldl(\a. \ch. a || cellAt(r.data, c.key) == ch.recKey, false, p.changes), updated);
-          let results = mapE(\r. writeRecord(c, r), touched);
-          let fails = foldl(\acc. \r. match r { Err(e) => acc ++ [e], Ok(_) => acc }, [], results);
-          forEachE(\e. println("ERROR ${e}"), fails);
-          println("applied to ${show(length(touched))} record file(s)");
-          length(fails)
+-- The sheet as read: --grid <json> (Sheets API values) or a positional .xlsx path.
+func readTheirs(c: Config, args: [string]) -> Result[[Table], string] ! {FS} = {
+  let g = flag(args, "--grid", "");
+  if g != "" then (match readFileResult(g) {
+    Err(e) => Err("cannot read ${g}: ${e}"),
+    Ok(t) => match jsonDecode(t) {
+      Ok(j) => Ok(gridTables(j)),
+      Err(e) => Err("${g}: ${e}")
+    }
+  })
+  else match positional(args) {
+    x :: _ => readSheet(c, x),
+    [] => Err("give a .xlsx path or --grid <file.json>")
+  }
+}
+
+-- Merge the sheet into the records. Returns the problems that stop a sync: conflicts and
+-- write failures (empty = clean). base: the last export, or (adopt) the files themselves,
+-- so that on a first sync every difference is read as a sheet edit.
+func importSheet(c: Config, theirs: [Table], base: [Table], apply: bool) -> ([string], [string]) ! {IO, FS} =
+  match loadAll(c) {
+    (rs, _) => {
+      let p = plan(c, base, tables(c, rs), theirs);
+      forEachE(\n. println("note ${n}"), p.notes);
+      forEachE(\r. println("removed? ${r}"), p.removed);
+      forEachE(\ch. println("change ${describe(ch)}"), p.changes);
+      forEachE(\x. println("CONFLICT ${x}"), p.conflicts);
+      println("${show(length(p.changes))} change(s), ${show(length(p.conflicts))} conflict(s), ${show(length(p.removed))} removed row(s) reported");
+      let notes = p.notes ++ p.removed;
+      if length(p.conflicts) > 0 then { println("nothing applied: resolve the conflicts in the files or the sheet first"); (p.conflicts, notes) }
+      else if not apply then { if length(p.changes) > 0 then println("dry run: re-run with --apply to write") else (); ([], notes) }
+      else {
+        let updated = foldl(\acc. \ch. applyChange(c, acc, ch), rs, p.changes);
+        let touched = filter(\r. foldl(\a. \ch. a || cellAt(r.data, c.key) == ch.recKey, false, p.changes), updated);
+        let results = mapE(\r. writeRecord(c, r), touched);
+        let fails = foldl(\acc. \r. match r { Err(e) => acc ++ [e], Ok(_) => acc }, [], results);
+        forEachE(\e. println("ERROR ${e}"), fails);
+        println("applied to ${show(length(touched))} record file(s)");
+        (fails, notes)
+      }
+    }
+  }
+
+func baseFor(c: Config, adopt: bool) -> [Table] ! {FS} =
+  if adopt then (match loadAll(c) { (rs, _) => tables(c, rs) }) else loadBase()
+
+-- ── patch file ─────────────────────────────────────────────────────────────
+
+func patchJson(p: Patch, conflicts: [string], notes: [string]) -> Json =
+  JObject([
+    { key: "updates", value: JArray(map(\u. JObject([{ key: "range", value: JString(u.a1) }, { key: "value", value: JString(u.value) },
+                                                     { key: "sheet", value: JString(u.sheet) }, { key: "key", value: JString(u.key) },
+                                                     { key: "column", value: JString(u.column) }]), p.updates)) },
+    { key: "appends", value: JArray(map(\a. JObject([{ key: "sheet", value: JString(a.sheet) }, { key: "key", value: JString(a.key) },
+                                                     { key: "values", value: strArr(a.values) },
+                                                     { key: "formula_columns", value: strArr(a.formulaColumns) }]), p.appends)) },
+    { key: "conflicts", value: strArr(conflicts) },
+    { key: "notes", value: strArr(notes) }
+  ])
+
+func writePatch(path: string, p: Patch, conflicts: [string], notes: [string]) -> () ! {IO, FS} =
+  if path == "" then ()
+  else {
+    writeFile(path, jsonEncode(patchJson(p, conflicts, notes)));
+    println("wrote ${path}: ${show(length(p.updates))} cell update(s), ${show(length(p.appends))} new row(s)")
+  }
+
+-- import: dry run unless --apply. sync: merge, then patch (--patch) and re-export (new base).
+func runImport(c: Config, args: [string], sync: bool) -> () ! {IO, FS} =
+  if sync && fileExists(pendingPath()) then
+    die("a previous sync is not confirmed (${pendingPath()}): apply its patch and run confirm, or delete the file to discard it")
+  else match readTheirs(c, args) {
+    Err(e) => die(e),
+    Ok(theirs) => {
+      let adopt = hasFlag(args, "--adopt");
+      let res = importSheet(c, theirs, baseFor(c, adopt), sync || hasFlag(args, "--apply"));
+      match res {
+        (problems, notes) => {
+          let patchPath = flag(args, "--patch", "");
+          if length(problems) > 0 then {
+            writePatch(patchPath, { updates: [], appends: [] }, problems, notes);
+            exit(exitFor(length(problems)))
+          }
+          else if not sync then ()
+          else {
+            let desired = match loadAll(c) { (rs, _) => tables(c, rs) };
+            writePatch(patchPath, patch(c, desired, theirs), [], notes);
+            -- With a patch, the sheet is not yet what the new base says: keep the old base
+            -- until the caller has applied the patch and runs confirm.
+            exportTo(c, args, if patchPath == "" then basePath() else pendingPath())
+          }
         }
       }
     }
   }
+
+-- confirm: the patch from the last sync is applied to the sheet; its base becomes the base.
+func confirm() -> () ! {IO, FS} =
+  if not fileExists(pendingPath()) then die("nothing to confirm")
+  else { renameFile(pendingPath(), basePath()); println("merge base updated") }
 
 -- ── touch ──────────────────────────────────────────────────────────────────
 
@@ -274,21 +359,16 @@ export func main() -> () ! {IO, FS, Env, Clock} {
   let args = getArgs(());
   let cfgPath = flag(args, "--config", "crm.yaml");
   match args {
-    [] => die("usage: check | list | export | import <xlsx> [--apply] | sync <xlsx> | touch <key> <text>"),
+    [] => die("usage: check | list | export | import <xlsx>|--grid g.json [--apply] [--adopt] | sync <xlsx>|--grid g.json [--patch p.json] [--adopt] | touch <key> <text>"),
     cmd :: rest => match loadConfig(cfgPath) {
       Err(e) => die(e),
       Ok(c) =>
         if cmd == "check" then check(c)
         else if cmd == "list" then list(c, rest)
         else if cmd == "export" then exportViews(c, rest)
-        else if cmd == "import" then (match positional(rest) {
-          x :: _ => { let n = importSheet(c, x, hasFlag(rest, "--apply")); let code = exitFor(n); if code == 0 then () else exit(code) },
-          [] => die("import needs a .xlsx path")
-        })
-        else if cmd == "sync" then (match positional(rest) {
-          x :: _ => { let n = importSheet(c, x, true); if exitFor(n) == 0 then exportViews(c, rest) else exit(1) },
-          [] => die("sync needs a .xlsx path")
-        })
+        else if cmd == "import" then runImport(c, rest, false)
+        else if cmd == "sync" then runImport(c, rest, true)
+        else if cmd == "confirm" then confirm()
         else if cmd == "touch" then touch(c, rest)
         else die("unknown command '${cmd}'")
     }

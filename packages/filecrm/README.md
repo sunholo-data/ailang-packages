@@ -49,6 +49,8 @@ ailang run --caps IO,FS,Env,Clock crm.ail -- touch acme "Call with Kim" --by ann
 | `export [--md f] [--xlsx f]` | views as markdown tables (default `.filecrm/export.md`) and `.xlsx`, one named tab per view; saves `.filecrm/base.json` as the merge base | 0 |
 | `import <xlsx> [--apply]` | three-way merge of an edited sheet; dry run unless `--apply` | 1 on conflicts |
 | `sync <xlsx>` | `import --apply`, then `export` | 1 on conflicts |
+| `sync --grid g.json --patch p.json [--adopt]` | sync a live Google Sheet: merge its values in, write the cell updates and new rows it needs; the new base stays pending | 1 on conflicts |
+| `confirm` | after the patch is applied to the sheet: the pending base becomes the base | 2 if nothing pending |
 | `touch <key> <text> [--by who]` | appends `date · key · who · text` to the log | 0 |
 
 ## A record
@@ -111,6 +113,44 @@ is `0..sum(weights)` (proved). A score with a missing or out-of-range input is e
 
 **Gates:** a record at the gate's stage or later must have every `require` field filled.
 
+## Syncing a live Google Sheet in place
+
+When a team keeps working in its own Google Sheet, filecrm syncs it cell by cell instead of
+replacing it. The caller (a job with Sheets API access) does the reading and writing:
+
+1. Read the tabs with `get_values` from `A1` (header in row 1) and write
+   `{"sheets": {"<tab>": [[header…], [row…], …]}}`. Unformatted values are best: numbers
+   as numbers, dates as serials (filecrm reads both).
+2. `filecrm sync --grid grid.json --patch patch.json`. The sheet's edits go into the files;
+   `patch.json` holds what the sheet needs:
+   ```json
+   {"updates": [{"range": "'Prospect register'!U17", "value": "Mark emails Jess 8 Dec", "sheet": "…", "key": "Kompose", "column": "Next action"}],
+    "appends": [{"sheet": "…", "key": "Acme", "values": ["Acme", "", …], "formula_columns": ["Q"]}],
+    "conflicts": [], "notes": []}
+   ```
+   Apply `updates` one range each (`USER_ENTERED`, so numbers and dates are typed) and
+   `appends` as new rows. Fill `formula_columns` by copying the formula from the row above.
+3. `filecrm confirm`. Until then the new merge base is pending, and another sync refuses to
+   run, so a patch that never reached the sheet cannot make its old values look like edits.
+4. Commit the files and `.filecrm/base.json`.
+
+On a conflict, nothing is written anywhere, `patch.json` lists the conflicts, and the exit is 1.
+**First sync:** add `--adopt`, which takes the sheet as it is (every difference is read as a
+sheet edit), so the files pick up what only the sheet had.
+
+**Labels** keep the sheet's own vocabulary, which its formulas may count on:
+
+```yaml
+labels:
+  stage: {dialogue: "Existing dialogue", research: "Research prospect"}
+  lane: {"1": "1 | Advance existing"}     # quote numeric keys
+```
+
+Values are stored unlabelled (`dialogue`) and shown labelled. A stored value typed into the
+sheet (`dialogue`) is read the same as its label. Columns are matched by header, so the
+sheet's column order and extra columns do not matter. Read-only columns (scores, `last:`)
+are never written, and an edit to one is reported in `notes`.
+
 ## Merge rules
 
 For every editable cell, comparing the last export (base), the files now (ours) and the
@@ -138,7 +178,9 @@ and date serials are normalised before comparing.
 - **Cell types** come from `ailang_parse` (0.64.0+): whole-number and ISO-date columns are
   written as numbers and dates, and URLs as links, so the sheet sorts and filters properly;
   they read back as the same values.
-- **Deletions** are never applied from a sheet.
+- **Deletions** are never applied from a sheet, and never sent to one.
+- **Numeric label keys** must be quoted in `crm.yaml` (`"1": …`): std/yaml cannot read
+  integer map keys yet.
 - **Tab names:** tabs are named after the views. A workbook whose tabs carry none of those
   names is matched to the views by position.
 
