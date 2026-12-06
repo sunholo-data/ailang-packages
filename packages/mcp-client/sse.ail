@@ -1,0 +1,68 @@
+-- Server-Sent Events framing for buffered HTTP bodies (pure).
+--
+-- An MCP Streamable-HTTP server may answer a POST with `text/event-stream`
+-- instead of `application/json`. std/net's httpRequest buffers the whole
+-- body, so the client parses the finished stream here: `event:`, `data:`
+-- and `id:` fields, `:` comments, blank-line dispatch, multi-line data
+-- joined with "\n" (WHATWG EventSource rules). One deliberate difference
+-- from a live EventSource: an event still pending when the body ends is
+-- dispatched, because a buffered body has no "connection still open" state.
+module sunholo/mcp_client/sse
+import std/option (Option, Some, None)
+import std/string (length, substring, startsWith, indexOf, join, lines)
+import std/list (foldl, reverse, map)
+
+-- One dispatched event. `event` is "message" when the stream named none.
+export type SseEvent = { event: string, data: string, id: Option[string] } deriving (Eq)
+
+-- Fold state: the event being built, and the events already dispatched
+-- (newest first; reversed once at the end).
+type SseState = { name: string, data: [string], lastId: Option[string], out: [SseEvent] }
+
+pure func emptyState() -> SseState = { name: "", data: [], lastId: None, out: [] }
+
+-- A field value drops exactly one leading space ("data: x" and "data:x" are
+-- both "x"; "data:  x" keeps one space).
+export pure func stripOneSpace(v: string) -> string ! {}
+ensures { length(result) <= length(v) }
+  tests [
+    ("", ""),
+    (" x", "x"),
+    ("x", "x"),
+    ("  x", " x")
+  ] {
+  if startsWith(v, " ") then substring(v, 1, length(v)) else v
+}
+
+-- Split a field line at its first colon. A line with no colon is a field
+-- name with an empty value.
+export pure func splitField(line: string) -> (string, string) = match indexOf(line, ":") {
+  None => (line, ""),
+  Some(i) => (substring(line, 0, i), stripOneSpace(substring(line, i + 1, length(line))))
+}
+
+-- Dispatch the pending event, if it has any data. An event with no data
+-- lines is dropped (EventSource rule); the last id carries over.
+pure func flush(st: SseState) -> SseState = match st.data {
+  [] => { st | name: "" },
+  _ => {
+    let ev = { event: if st.name == "" then "message" else st.name, data: join("\n", reverse(st.data)), id: st.lastId };
+    { name: "", data: [], lastId: st.lastId, out: ev :: st.out }
+  }
+}
+
+pure func step(st: SseState, line: string) -> SseState =
+  if line == "" then flush(st) else if startsWith(line, ":") then st else {
+    let (field, value) = splitField(line)
+    if field == "data" then { st | data: value :: st.data } else if field == "event" then { st | name: value } else if field == "id" then { st | lastId: Some(value) } else st
+  }
+
+-- Parse a complete SSE body into its events, in stream order.
+-- `lines` strips "\r\n" as well as "\n".
+export pure func parseSse(body: string) -> [SseEvent] {
+  let st = foldl(step, emptyState(), lines(body))
+  reverse((flush(st)).out)
+}
+
+-- The data payloads of every event, in order (what an MCP client decodes).
+export pure func sseDataPayloads(body: string) -> [string] = map(\e. e.data, parseSse(body))
