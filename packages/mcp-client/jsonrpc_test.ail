@@ -1,0 +1,302 @@
+-- Tests for sunholo/mcp_client/jsonrpc: request encoding, response
+-- decoding, the three-way split between JSON-RPC errors, tool errors and
+-- tool successes (TST-PLELH-12), HTTP status mapping, header assembly,
+-- redaction and malformed input.
+module sunholo/mcp_client/jsonrpc_test
+import ./jsonrpc (McpError, TransportError, AuthError, HttpError, RpcError, DecodeError, ProtocolError, ContentItem, TextItem, RawItem, ToolResult, ToolOk, ToolError, protocolVersion, encodeInitialize, encodeInitialized, encodeToolsList, encodeToolsCall, parseResponseText, extractResponse, responseFromSse, decodeInitResult, decodeToolsPage, decodeToolResult, statusError, requestHeaders, findHeader, redact, isToolError, toolText, toolNames, hasTool, describeError)
+import std/json (Json, JInt, JString, JNull, JBool, decode, encode, get, getString, getInt, getObject, jo, kv, js, jint, ja)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains, length, repeat)
+import std/list (length as listLength, map)
+
+-- ---------------- helpers
+
+pure func parsed(s: string) -> Json = match decode(s) {
+  Ok(j) => j,
+  Err(_) => JNull
+}
+
+pure func isDecodeError(r: Result[a, McpError]) -> bool = match r {
+  Err(DecodeError(_)) => true,
+  _ => false
+}
+
+pure func isProtocolError(r: Result[a, McpError]) -> bool = match r {
+  Err(ProtocolError(_)) => true,
+  _ => false
+}
+
+-- tools/call response bodies
+pure func toolErrBody() -> string =
+  "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"exit status 2\"}],\"isError\":true}}"
+
+pure func toolOkBody() -> string =
+  "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"image\",\"data\":\"AAA=\",\"mimeType\":\"image/png\"}],\"structuredContent\":{\"n\":1}}}"
+
+pure func rpcErrBody() -> string =
+  "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"Unknown tool: nope\",\"data\":{\"tool\":\"nope\"}}}"
+
+-- ---------------- encoding
+
+test "initialize request is exact" {
+  encodeInitialize(0, "c", "1.0") == "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1.0\"}}}"
+}
+
+test "protocol version is 2025-06-18" {
+  protocolVersion() == "2025-06-18"
+}
+
+test "initialized notification has no id" {
+  encodeInitialized() == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+test "tools/list without cursor sends no params" {
+  encodeToolsList(3, None) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}"
+}
+
+test "tools/list with cursor" {
+  encodeToolsList(4, Some("abc")) == "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{\"cursor\":\"abc\"}}"
+}
+
+test "tools/call round trip keeps name and arguments" {
+  let args = jo([kv("cmd", js("ls -la")), kv("n", jint(2)), kv("xs", ja([js("a")]))])
+  let j = parsed(encodeToolsCall(9, "workspace-exec", args))
+  getInt(j, "id") == Some(9) && getString(j, "method") == Some("tools/call") && (match getObject(j, "params") {
+    Some(p) => getString(p, "name") == Some("workspace-exec") && get(p, "arguments") == Some(args),
+    None => false
+  })
+}
+
+property "tools/call encodes any name and id losslessly" {
+  forall(id: int, name: string) => {
+    let j = parsed(encodeToolsCall(id, name, jo([])))
+    getInt(j, "id") == Some(id) && (match getObject(j, "params") {
+      Some(p) => getString(p, "name") == Some(name),
+      None => false
+    })
+  }
+}
+
+-- ---------------- response decoding: the three outcomes (TST-PLELH-12)
+
+test "TST-PLELH-12: isError true decodes as a tool error, not a transport error" {
+  match parseResponseText(toolErrBody(), 7) {
+    Ok(result) => match decodeToolResult(result) {
+      Ok(r) => isToolError(r) && toolText(r) == "exit status 2",
+      Err(_) => false
+    },
+    Err(_) => false
+  }
+}
+
+test "isError true is ToolError with its content" {
+  match parseResponseText(toolErrBody(), 7) {
+    Ok(result) => decodeToolResult(result) == Ok(ToolError({ content: [TextItem("exit status 2")], structuredContent: None })),
+    Err(_) => false
+  }
+}
+
+test "successful tool result keeps text, raw items and structuredContent" {
+  match parseResponseText(toolOkBody(), 7) {
+    Ok(result) => match decodeToolResult(result) {
+      Ok(ToolOk(out)) => listLength(out.content) == 2 && toolText(ToolOk(out)) == "hello" && out.structuredContent == Some(jo([kv("n", jint(1))])) && (match out.content {
+        [TextItem(_), RawItem(img)] => getString(img, "mimeType") == Some("image/png"),
+        _ => false
+      }),
+      _ => false
+    },
+    Err(_) => false
+  }
+}
+
+test "JSON-RPC error object is RpcError with code, message and data" {
+  parseResponseText(rpcErrBody(), 7) == Err(RpcError(-32602, "Unknown tool: nope", Some(jo([kv("tool", js("nope"))]))))
+}
+
+test "isError false is a success" {
+  decodeToolResult(parsed("{\"content\":[],\"isError\":false}")) == Ok(ToolOk({ content: [], structuredContent: None }))
+}
+
+test "isError that is not a boolean is a decode error" {
+  isDecodeError(decodeToolResult(parsed("{\"content\":[],\"isError\":\"true\"}")))
+}
+
+test "tool result without content is a decode error" {
+  isDecodeError(decodeToolResult(parsed("{\"isError\":true}")))
+}
+
+test "text item without text is kept raw" {
+  decodeToolResult(parsed("{\"content\":[{\"type\":\"text\"}]}")) == Ok(ToolOk({ content: [RawItem(parsed("{\"type\":\"text\"}"))], structuredContent: None }))
+}
+
+-- ---------------- malformed and mismatched responses
+
+test "malformed JSON is a decode error" {
+  isDecodeError(parseResponseText("{\"jsonrpc\":\"2.0\",", 1))
+}
+
+test "empty body is a decode error" {
+  isDecodeError(parseResponseText("", 1))
+}
+
+test "non-object message is a decode error" {
+  isDecodeError(parseResponseText("[1,2]", 1))
+}
+
+test "response for another id is a protocol error" {
+  isProtocolError(parseResponseText("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", 1))
+}
+
+test "response with neither result nor error is a decode error" {
+  isDecodeError(parseResponseText("{\"jsonrpc\":\"2.0\",\"id\":1}", 1))
+}
+
+test "malformed error object is a decode error" {
+  isDecodeError(parseResponseText("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"x\"}}", 1))
+}
+
+test "parse error with null id is still an RpcError" {
+  parseResponseText("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}", 1) == Err(RpcError(-32700, "Parse error", None))
+}
+
+-- ---------------- Content-Type dispatch and SSE bodies
+
+test "application/json with charset" {
+  extractResponse("application/json; charset=utf-8", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}", 1) == Ok(jo([kv("ok", JBool(true))]))
+}
+
+test "text/event-stream body yields the response" {
+  extractResponse("text/event-stream", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"x\":1}}\n\n", 1) == Ok(jo([kv("x", jint(1))]))
+}
+
+test "SSE: notifications before the response are skipped" {
+  let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"id\":1}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[],\"isError\":true}}\n\n"
+  match responseFromSse(body, 5) {
+    Ok(result) => match decodeToolResult(result) {
+      Ok(r) => isToolError(r),
+      Err(_) => false
+    },
+    Err(_) => false
+  }
+}
+
+test "SSE: CRLF line endings and a data line split across lines" {
+  extractResponse("text/event-stream", "id: e1\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":2,\"result\":{}}\r\n\r\n", 2) == Ok(jo([]))
+}
+
+test "SSE: JSON-RPC error inside a stream is an RpcError" {
+  responseFromSse("data: {\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n\n", 3) == Err(RpcError(-32601, "Method not found", None))
+}
+
+test "SSE: stream with no response for our id is a decode error" {
+  isDecodeError(responseFromSse("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n", 3))
+}
+
+test "SSE: non-JSON data is a decode error" {
+  isDecodeError(responseFromSse("data: not json\n\n", 3))
+}
+
+test "SSE: empty stream is a decode error" {
+  isDecodeError(responseFromSse(": keepalive\n\n", 3))
+}
+
+test "unknown Content-Type is refused" {
+  isDecodeError(extractResponse("text/html", "<html></html>", 1))
+}
+
+-- ---------------- initialize and tools/list results
+
+test "initialize result decodes" {
+  match decodeInitResult(parsed("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"w\",\"version\":\"1\"},\"instructions\":\"hi\"}")) {
+    Ok(info) => info.protocolVersion == "2025-06-18" && info.instructions == Some("hi") && getString(info.serverInfo, "name") == Some("w"),
+    Err(_) => false
+  }
+}
+
+test "unsupported negotiated version is a protocol error" {
+  isProtocolError(decodeInitResult(parsed("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}")))
+}
+
+test "initialize result without version is a decode error" {
+  isDecodeError(decodeInitResult(parsed("{\"capabilities\":{}}")))
+}
+
+test "tools page decodes names, schema and cursor" {
+  match decodeToolsPage(parsed("{\"tools\":[{\"name\":\"a\",\"description\":\"d\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"b\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"c2\"}")) {
+    Ok(page) => toolNames(page) == ["a", "b"] && page.nextCursor == Some("c2") && hasTool(page, "b") && not hasTool(page, "z") && (match page.tools {
+      t :: _ => t.description == Some("d") && t.title == None,
+      [] => false
+    }),
+    Err(_) => false
+  }
+}
+
+test "tool without inputSchema is a decode error" {
+  isDecodeError(decodeToolsPage(parsed("{\"tools\":[{\"name\":\"a\"}]}")))
+}
+
+test "tools result without tools array is a decode error" {
+  isDecodeError(decodeToolsPage(parsed("{}")))
+}
+
+-- ---------------- HTTP status mapping and redaction
+
+test "401 is an auth error carrying the server's message" {
+  statusError(401, "session credential is absent", []) == AuthError(401, "session credential is absent")
+}
+
+test "403 is an auth error" {
+  match statusError(403, "", []) {
+    AuthError(403, _) => true,
+    _ => false
+  }
+}
+
+test "404 and 500 are HTTP errors" {
+  statusError(404, "no session", []) == HttpError(404, "no session") && statusError(500, "boom", []) == HttpError(500, "boom")
+}
+
+test "a server echoing the token gets it redacted" {
+  match statusError(401, "bad token tok-SECRET-123 rejected", ["tok-SECRET-123"]) {
+    AuthError(_, m) => not contains(m, "tok-SECRET-123") && contains(m, "[redacted]"),
+    _ => false
+  }
+}
+
+test "long bodies are bounded" {
+  match statusError(500, repeat("x", 1000), []) {
+    HttpError(_, m) => length(m) <= 303,
+    _ => false
+  }
+}
+
+test "redact skips empty secrets and replaces every occurrence" {
+  redact("a-S-b-S", ["", "S"]) == "a-[redacted]-b-[redacted]"
+}
+
+test "describeError never adds header text" {
+  describeError(AuthError(401, "x")) == "auth: HTTP 401: x" && describeError(TransportError("refused")) == "transport: refused"
+}
+
+-- ---------------- request headers
+
+test "headers before initialize: content type and accept, no session" {
+  let hs = requestHeaders([], None, None)
+  findHeader(hs, "accept") == Some("application/json, text/event-stream") && findHeader(hs, "Content-Type") == Some("application/json") && findHeader(hs, "Mcp-Session-Id") == None && findHeader(hs, "MCP-Protocol-Version") == None
+}
+
+test "headers after initialize carry session id and protocol version" {
+  let hs = requestHeaders([{ name: "Authorization", value: "Bearer t" }], Some("sid-1"), Some("2025-06-18"))
+  findHeader(hs, "mcp-session-id") == Some("sid-1") && findHeader(hs, "mcp-protocol-version") == Some("2025-06-18") && findHeader(hs, "authorization") == Some("Bearer t")
+}
+
+test "a caller cannot override protocol headers" {
+  let hs = requestHeaders([{ name: "accept", value: "text/html" }, { name: "Mcp-Session-Id", value: "forged" }], Some("real"), None)
+  findHeader(hs, "Accept") == Some("application/json, text/event-stream") && findHeader(hs, "Mcp-Session-Id") == Some("real") && listLength(hs) == 3
+}
+
+test "SSE: a server request that reuses our id is not taken as the response" {
+  let body = "data: {\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"ok\":1}}\n\n"
+  responseFromSse(body, 5) == Ok(jo([kv("ok", jint(1))]))
+}

@@ -1,0 +1,75 @@
+-- Integration check against a real MCP Streamable-HTTP server: a local
+-- `ailang serve-api --mcp-http` serving tests/fixture/mcp_tools.ail.
+-- Prints PASS/FAIL lines; tests/serve_api_check.sh starts the server,
+-- runs this with MCP_URL set and asserts the lines. No credentials.
+module sunholo/mcp_client/tests/serve_api_check
+import std/env (getEnvOr)
+import std/io (println)
+import std/json (Json, jo, kv, js, jint)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains)
+import std/list (map)
+import pkg/sunholo/mcp_client/client (McpSession, newConfig, connect, listTools, callTool)
+import pkg/sunholo/mcp_client/jsonrpc (McpError, TransportError, RpcError, ProtocolError, ToolResult, ToolOk, ToolError, hasTool, toolText, describeError)
+
+func expect(name: string, ok: bool, detail: string) -> () ! {IO} =
+  if ok then println("PASS ${name}") else println("FAIL ${name}: ${detail}")
+
+pure func showCall(r: Result[ToolResult, McpError]) -> string = match r {
+  Ok(ToolOk(o)) => "ToolOk(${toolText(ToolOk(o))})",
+  Ok(ToolError(o)) => "ToolError(${toolText(ToolError(o))})",
+  Err(e) => describeError(e)
+}
+
+-- The text of a ToolOk result, or "" for anything else.
+pure func okText(r: Result[ToolResult, McpError]) -> string = match r {
+  Ok(ToolOk(o)) => toolText(ToolOk(o)),
+  _ => ""
+}
+
+func checkTools(s: McpSession) -> () ! {IO, Net} {
+  match listTools(s, 1) {
+    Err(e) => println("FAIL tools/list: ${describeError(e)}"),
+    Ok(page) => expect("tools/list has the fixture tools", hasTool(page, "echo_text") && hasTool(page, "add_ints") && hasTool(page, "checked_sqrt_floor"), show(map(\t. t.name, page.tools)))
+  }
+  let echo = callTool(s, 2, "echo_text", jo([kv("text", js("hi"))]))
+  expect("tools/call echo_text is ToolOk", contains(okText(echo), "echo: hi"), showCall(echo))
+  let sum = callTool(s, 3, "add_ints", jo([kv("a", jint(2)), kv("b", jint(3))]))
+  expect("tools/call add_ints returns 5", okText(sum) == "5", showCall(sum))
+  let failing = callTool(s, 4, "checked_sqrt_floor", jo([kv("n", jint(-1))]))
+  expect("a failing tool is Ok(ToolError), not an Err", match failing {
+    Ok(ToolError(_)) => true,
+    _ => false
+  }, showCall(failing))
+  let unknown = callTool(s, 5, "no_such_tool", jo([]))
+  expect("an unknown tool is not a transport error", match unknown {
+    Err(TransportError(_)) => false,
+    Ok(ToolOk(_)) => false,
+    _ => true
+  }, showCall(unknown))
+  let badId = callTool(s, 0, "echo_text", jo([kv("text", js("x"))]))
+  expect("request id 0 is refused before sending", match badId {
+    Err(ProtocolError(_)) => true,
+    _ => false
+  }, showCall(badId))
+}
+
+export func main() -> () ! {IO, Net, Env} {
+  let url = getEnvOr("MCP_URL", "")
+  if url == "" then println("FAIL setup: MCP_URL is not set") else {
+    match connect(newConfig(url)) {
+      Err(e) => println("FAIL connect: ${describeError(e)}"),
+      Ok(s) => {
+        expect("connect negotiates 2025-06-18", s.protocolVersion == "2025-06-18", s.protocolVersion)
+        checkTools(s)
+      }
+    }
+    let dead = getEnvOr("MCP_DEAD_URL", "")
+    if dead == "" then () else match connect(newConfig(dead)) {
+      Err(TransportError(_)) => println("PASS closed port is a TransportError"),
+      Err(e) => println("FAIL closed port is a TransportError: ${describeError(e)}"),
+      Ok(_) => println("FAIL closed port is a TransportError: connected")
+    }
+  }
+}

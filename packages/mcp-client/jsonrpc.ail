@@ -1,0 +1,340 @@
+-- Pure JSON-RPC 2.0 / MCP message layer for sunholo/mcp_client.
+--
+-- Encodes the client's requests and notifications (protocol 2025-06-18),
+-- decodes responses into typed results, and keeps three outcomes apart:
+--   * a JSON-RPC `error` object        -> Err(RpcError(code, message, data))
+--   * a tool result with isError: true -> Ok(ToolError(output))
+--   * a successful tool result         -> Ok(ToolOk(output))
+-- Transport and HTTP failures never come from this module's decoders; they
+-- are produced by the effectful client (TransportError, AuthError, HttpError).
+-- Nothing here sees or produces request headers except requestHeaders, and
+-- every error text built from a server body passes through redact().
+module sunholo/mcp_client/jsonrpc
+import std/json (Json, JObject, JNull, encode, decode, jo, kv, js, jint, get, has, getString, getBool, getArray, getInt, asString)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, mapResult)
+import std/string (length, substring, replace, toLower, trim, startsWith, join)
+import std/list (map, filter, find, any, foldl, filterMap, length as listLength)
+import ./sse (sseDataPayloads)
+
+-- ---------------------------------------------------------------- types
+
+-- Every way an MCP call can fail. Transport/HTTP failures are separate from
+-- protocol-level ones, so a caller can tell "the server refused me" (401)
+-- from "the tool ran and reported an error" (Ok(ToolError(..))).
+export type McpError = TransportError(string) | AuthError(int, string) | HttpError(int, string) | RpcError(int, string, Option[Json]) | DecodeError(string) | ProtocolError(string) deriving (Eq)
+
+-- A tool content item: text is unpacked, anything else (image, audio,
+-- resource, resource_link, ...) is kept as the raw JSON object.
+export type ContentItem = TextItem(string) | RawItem(Json) deriving (Eq)
+
+export type ToolOutput = { content: [ContentItem], structuredContent: Option[Json] } deriving (Eq)
+
+-- A tool call that reached the tool. ToolError is the tool's own failure
+-- (`isError: true`), never a transport or JSON-RPC error.
+export type ToolResult = ToolOk(ToolOutput) | ToolError(ToolOutput) deriving (Eq)
+
+-- One entry of tools/list. `raw` is the server's whole object (annotations,
+-- outputSchema, _meta, ...), for callers that need more than the basics.
+export type ToolInfo = { name: string, title: Option[string], description: Option[string], inputSchema: Json, raw: Json }
+
+export type ToolsPage = { tools: [ToolInfo], nextCursor: Option[string] }
+
+-- What initialize negotiated.
+export type InitInfo = { protocolVersion: string, serverInfo: Json, capabilities: Json, instructions: Option[string] }
+
+export type StatusClass = Success | Unauthorized | Failure deriving (Eq)
+
+export type Header = { name: string, value: string }
+
+-- ---------------------------------------------------------------- constants
+
+-- The protocol version this client requests.
+export pure func protocolVersion() -> string = "2025-06-18"
+
+-- Versions this client accepts back from initialize. tools/list and
+-- tools/call are wire-identical across them for the fields decoded here.
+export pure func isSupportedVersion(v: string) -> bool ! {}
+ensures { result == (v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26") }
+  tests [
+    ("2025-06-18", true),
+    ("2025-03-26", true),
+    ("2025-11-25", true),
+    ("2024-11-05", false),
+    ("", false)
+  ] {
+  v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26"
+}
+
+-- initialize uses id 0; callers number their own requests from 1.
+export pure func initializeId() -> int = 0
+
+export pure func validRequestId(id: int) -> bool ! {}
+ensures { result == id >= 1 }
+  tests [
+    (1, true),
+    (0, false),
+    (-3, false),
+    (99, true)
+  ] {
+  id >= 1
+}
+
+-- ---------------------------------------------------------------- encoding
+
+export pure func requestJson(id: int, method: string, params: Option[Json]) -> Json = match params {
+  Some(p) => jo([kv("jsonrpc", js("2.0")), kv("id", jint(id)), kv("method", js(method)), kv("params", p)]),
+  None => jo([kv("jsonrpc", js("2.0")), kv("id", jint(id)), kv("method", js(method))])
+}
+
+export pure func notificationJson(method: string, params: Option[Json]) -> Json = match params {
+  Some(p) => jo([kv("jsonrpc", js("2.0")), kv("method", js(method)), kv("params", p)]),
+  None => jo([kv("jsonrpc", js("2.0")), kv("method", js(method))])
+}
+
+export pure func encodeInitialize(id: int, clientName: string, clientVersion: string) -> string =
+  encode(requestJson(id, "initialize", Some(jo([kv("protocolVersion", js(protocolVersion())), kv("capabilities", jo([])), kv("clientInfo", jo([kv("name", js(clientName)), kv("version", js(clientVersion))]))]))))
+
+export pure func encodeInitialized() -> string = encode(notificationJson("notifications/initialized", None))
+
+export pure func encodeToolsList(id: int, cursor: Option[string]) -> string = match cursor {
+  Some(c) => encode(requestJson(id, "tools/list", Some(jo([kv("cursor", js(c))])))),
+  None => encode(requestJson(id, "tools/list", None))
+}
+
+export pure func encodeToolsCall(id: int, name: string, args: Json) -> string =
+  encode(requestJson(id, "tools/call", Some(jo([kv("name", js(name)), kv("arguments", args)]))))
+
+-- ---------------------------------------------------------------- redaction
+
+-- Replace every occurrence of each secret with "[redacted]". Empty secrets
+-- are skipped (replacing "" would interleave the marker everywhere).
+export pure func redact(text: string, secrets: [string]) -> string =
+  foldl(\acc s. if s == "" then acc else replace(acc, s, "[redacted]"), text, secrets)
+
+-- Bound a server-supplied text for an error message.
+export pure func excerpt(s: string, n: int) -> string ! {}
+requires { n >= 0 }
+ensures { length(result) <= n + 3 } {
+  if length(s) <= n then s else "${substring(s, 0, n)}..."
+}
+
+-- ---------------------------------------------------------------- HTTP layer
+
+export pure func classifyStatus(status: int) -> StatusClass ! {}
+ensures { result == Success == (status >= 200 && status < 300), result == Unauthorized == (status == 401 || status == 403) }
+  tests [
+    (200, Success),
+    (202, Success),
+    (299, Success),
+    (401, Unauthorized),
+    (403, Unauthorized),
+    (404, Failure),
+    (500, Failure),
+    (199, Failure)
+  ] {
+  if status >= 200 && status < 300 then Success else if status == 401 || status == 403 then Unauthorized else Failure
+}
+
+-- The error for a non-2xx response. The message is the server's body,
+-- bounded and with every secret redacted; request headers are never used.
+export pure func isAuthError(e: McpError) -> bool = match e {
+  AuthError(_, _) => true,
+  _ => false
+}
+
+export pure func statusError(status: int, body: string, secrets: [string]) -> McpError ! {}
+ensures { isAuthError(result) == (status == 401 || status == 403) } {
+  let msg = excerpt(redact(trim(body), secrets), 300)
+  match classifyStatus(status) {
+    Unauthorized => AuthError(status, msg),
+    _ => HttpError(status, msg)
+  }
+}
+
+-- Case-insensitive header lookup (HTTP header names are case-insensitive).
+export pure func findHeader(headers: [Header], name: string) -> Option[string] =
+  match find(\h. toLower(h.name) == toLower(name), headers) {
+    Some(h) => Some(h.value),
+    None => None
+  }
+
+pure func isProtocolHeader(name: string) -> bool {
+  let n = toLower(name)
+  n == "content-type" || n == "accept" || n == "mcp-session-id" || n == "mcp-protocol-version"
+}
+
+-- Headers for one POST. Caller headers (auth, tracing, ...) come first; a
+-- caller header that names a protocol header is dropped so the protocol
+-- headers below are authoritative. Session id and protocol version are
+-- sent only once initialize has produced them.
+export pure func requestHeaders(extra: [Header], sessionId: Option[string], version: Option[string]) -> [Header] ! {}
+ensures { listLength(result) >= 2, listLength(result) <= listLength(extra) + 4 } {
+  let base = [{ name: "Content-Type", value: "application/json" }, { name: "Accept", value: "application/json, text/event-stream" }]
+  let sid = match sessionId {
+    Some(s) => [{ name: "Mcp-Session-Id", value: s }],
+    None => []
+  }
+  let ver = match version {
+    Some(v) => [{ name: "MCP-Protocol-Version", value: v }],
+    None => []
+  }
+  filter(\h. not isProtocolHeader(h.name), extra) ++ base ++ sid ++ ver
+}
+
+-- ---------------------------------------------------------------- decoding
+
+-- The JSON-RPC response for request `id` inside one decoded message.
+-- An `error` member wins over everything (its id may be null). Otherwise
+-- the id must match and a `result` member must be present.
+export pure func responseResult(msg: Json, id: int) -> Result[Json, McpError] = match msg {
+  JObject(_) => match get(msg, "error") {
+    Some(e) => Err(rpcErrorOf(e)),
+    None => match getInt(msg, "id") {
+      Some(got) => if got != id then Err(ProtocolError("response id ${show(got)} does not match request id ${show(id)}")) else match get(msg, "result") {
+        Some(r) => Ok(r),
+        None => Err(DecodeError("response for id ${show(id)} has neither result nor error"))
+      },
+      None => Err(DecodeError("response has no integer id"))
+    }
+  },
+  _ => Err(DecodeError("JSON-RPC message is not an object"))
+}
+
+pure func rpcErrorOf(e: Json) -> McpError = match (getInt(e, "code"), getString(e, "message")) {
+  (Some(c), Some(m)) => RpcError(c, m, get(e, "data")),
+  _ => DecodeError("malformed JSON-RPC error object: ${excerpt(encode(e), 200)}")
+}
+
+-- Decode one application/json body.
+export pure func parseResponseText(text: string, id: int) -> Result[Json, McpError] = match decode(text) {
+  Ok(j) => responseResult(j, id),
+  Err(e) => Err(DecodeError("invalid JSON body: ${excerpt(e, 200)}"))
+}
+
+-- Is this decoded SSE payload the response to `id`? Server notifications
+-- and server requests carry a `method` and are skipped; a response with a
+-- null id is kept only if it carries an error (JSON-RPC parse errors).
+pure func isResponseFor(j: Json, id: int) -> bool = if has(j, "method") then false else match getInt(j, "id") {
+  Some(got) => got == id,
+  None => has(j, "error")
+}
+
+pure func decodeOpt(s: string) -> Option[Json] = match decode(s) {
+  Ok(j) => Some(j),
+  Err(_) => None
+}
+
+-- Decode a text/event-stream body: find the response to `id` among the
+-- events' data payloads.
+export pure func responseFromSse(body: string, id: int) -> Result[Json, McpError] {
+  let payloads = sseDataPayloads(body)
+  let decoded = filterMap(decodeOpt, payloads)
+  match payloads {
+    [] => Err(DecodeError("SSE body has no data events")),
+    _ => match find(\j. isResponseFor(j, id), decoded) {
+      Some(j) => responseResult(j, id),
+      None => if decoded == [] then Err(DecodeError("SSE data is not JSON")) else Err(DecodeError("SSE body carried no JSON-RPC response for id ${show(id)}"))
+    }
+  }
+}
+
+-- Dispatch on the response Content-Type. Streamable HTTP allows either
+-- form; anything else is refused rather than guessed at.
+export pure func extractResponse(contentType: string, body: string, id: int) -> Result[Json, McpError] {
+  let ct = toLower(trim(contentType))
+  if startsWith(ct, "text/event-stream") then responseFromSse(body, id) else if startsWith(ct, "application/json") then parseResponseText(body, id) else Err(DecodeError("unexpected Content-Type '${excerpt(contentType, 80)}'"))
+}
+
+-- ---------------------------------------------------------------- result types
+
+export pure func decodeInitResult(result: Json) -> Result[InitInfo, McpError] =
+  match getString(result, "protocolVersion") {
+    None => Err(DecodeError("initialize result has no protocolVersion")),
+    Some(v) => if not isSupportedVersion(v) then Err(ProtocolError("server negotiated unsupported protocolVersion '${excerpt(v, 40)}'")) else Ok({ protocolVersion: v, serverInfo: optJson(get(result, "serverInfo")), capabilities: optJson(get(result, "capabilities")), instructions: getString(result, "instructions") })
+  }
+
+-- Absent optional objects are represented as JSON null, not invented.
+pure func optJson(o: Option[Json]) -> Json = match o {
+  Some(j) => j,
+  None => JNull
+}
+
+export pure func hasToolsCapability(info: InitInfo) -> bool = has(info.capabilities, "tools")
+
+export pure func decodeToolInfo(j: Json) -> Result[ToolInfo, McpError] = match getString(j, "name") {
+  None => Err(DecodeError("tool entry has no name")),
+  Some(n) => match get(j, "inputSchema") {
+    None => Err(DecodeError("tool '${n}' has no inputSchema")),
+    Some(schema) => Ok({ name: n, title: getString(j, "title"), description: getString(j, "description"), inputSchema: schema, raw: j })
+  }
+}
+
+export pure func decodeToolsPage(result: Json) -> Result[ToolsPage, McpError] = match getArray(result, "tools") {
+  None => Err(DecodeError("tools/list result has no tools array")),
+  Some(arr) => match mapResult(decodeToolInfo, arr) {
+    Err(e) => Err(e),
+    Ok(tools) => Ok({ tools: tools, nextCursor: getString(result, "nextCursor") })
+  }
+}
+
+export pure func decodeContentItem(j: Json) -> ContentItem = match getString(j, "type") {
+  Some("text") => match getString(j, "text") {
+    Some(t) => TextItem(t),
+    None => RawItem(j)
+  },
+  _ => RawItem(j)
+}
+
+-- isError absent means false (MCP default); present but not a boolean is
+-- a decode error, never silently a success.
+export pure func decodeToolResult(result: Json) -> Result[ToolResult, McpError] = match getArray(result, "content") {
+  None => Err(DecodeError("tools/call result has no content array")),
+  Some(items) => {
+    let out = { content: map(decodeContentItem, items), structuredContent: get(result, "structuredContent") }
+    match get(result, "isError") {
+      None => Ok(ToolOk(out)),
+      Some(_) => match getBool(result, "isError") {
+        Some(true) => Ok(ToolError(out)),
+        Some(false) => Ok(ToolOk(out)),
+        None => Err(DecodeError("tools/call result isError is not a boolean"))
+      }
+    }
+  }
+}
+
+-- ---------------------------------------------------------------- helpers
+
+export pure func isToolError(r: ToolResult) -> bool = match r {
+  ToolError(_) => true,
+  ToolOk(_) => false
+}
+
+export pure func toolOutput(r: ToolResult) -> ToolOutput = match r {
+  ToolError(o) => o,
+  ToolOk(o) => o
+}
+
+-- The text items of a result joined with "\n" (non-text items skipped).
+export pure func toolText(r: ToolResult) -> string = join("\n", filterMap(\c. match c {
+  TextItem(t) => Some(t),
+  RawItem(_) => None
+}, (toolOutput(r)).content))
+
+export pure func toolNames(page: ToolsPage) -> [string] ! {}
+ensures { listLength(result) == listLength(page.tools) } {
+  map(\t. t.name, page.tools)
+}
+
+export pure func hasTool(page: ToolsPage, name: string) -> bool = any(\t. t.name == name, page.tools)
+
+-- A one-line description of an error, safe to log: it never contains
+-- request headers (the effectful layer redacts secrets before building it).
+export pure func describeError(e: McpError) -> string = match e {
+  TransportError(m) => "transport: ${m}",
+  AuthError(s, m) => "auth: HTTP ${show(s)}: ${m}",
+  HttpError(s, m) => "http: HTTP ${show(s)}: ${m}",
+  RpcError(c, m, _) => "rpc: ${show(c)}: ${m}",
+  DecodeError(m) => "decode: ${m}",
+  ProtocolError(m) => "protocol: ${m}"
+}

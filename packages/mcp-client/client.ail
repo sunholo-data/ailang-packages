@@ -1,0 +1,146 @@
+-- Effectful MCP Streamable-HTTP client (! {Net}).
+--
+-- A thin shell over std/net httpRequest and the pure ./jsonrpc layer:
+--   connect    POST initialize (id 0), keep the Mcp-Session-Id response
+--              header if the server issues one, check the negotiated
+--              protocol version, POST notifications/initialized.
+--   listTools  POST tools/list; listToolsAfter follows a nextCursor.
+--   callTool   POST tools/call with a Json arguments object.
+-- Every request after initialize carries Mcp-Session-Id (when issued) and
+-- MCP-Protocol-Version, and every request sends
+-- Accept: application/json, text/event-stream.
+--
+-- Request ids are the caller's: initialize uses 0, and each later request
+-- must use a fresh id >= 1 (MCP forbids reusing an id within a session).
+-- Ids are passed explicitly instead of hidden in mutable state, so a
+-- harness can tie them to its own step counter.
+--
+-- Secrets: the Bearer token is typed string<secret>, so execution traces
+-- record <redacted:secret> for it. This module never prints or logs, and
+-- every error text is passed through redact() with the token and every
+-- extra header value. Do not show() an McpConfig or McpSession yourself:
+-- they hold the token.
+--
+-- Per-request timeout: std/net has no per-call timeout; the run's
+-- --net-timeout flag (default 30s) bounds every request.
+-- Loopback servers (http://127.0.0.1:...) need --net-allow-http and
+-- --net-allow-localhost on `ailang run`.
+module sunholo/mcp_client/client
+import std/net (httpRequest, HttpResponse)
+import std/json (Json)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/list (map, length as listLength)
+import ./jsonrpc (McpError, TransportError, ProtocolError, Header, InitInfo, ToolsPage, ToolResult, StatusClass, Success, initializeId, validRequestId, encodeInitialize, encodeInitialized, encodeToolsList, encodeToolsCall, requestHeaders, classifyStatus, statusError, findHeader, extractResponse, decodeInitResult, decodeToolsPage, decodeToolResult, redact)
+
+-- Where and how to reach the server.
+--   url      the MCP endpoint, e.g. "http://127.0.0.1:7644/mcp/"
+--   bearer   sent as "Authorization: Bearer <token>" when Some
+--   headers  any other request headers (protocol headers are ignored here)
+export type McpConfig = { url: string, bearer: Option[string<secret>], headers: [Header], clientName: string, clientVersion: string }
+
+-- An initialized connection. sessionId is None for stateless servers.
+export type McpSession = { config: McpConfig, sessionId: Option[string], protocolVersion: string, serverInfo: Json, capabilities: Json, instructions: Option[string] }
+
+-- A fresh config carries no credential and no extra headers.
+export pure func newConfig(url: string) -> McpConfig ! {}
+ensures { result.url == url, listLength(result.headers) == 0 } {
+  { url: url, bearer: None, headers: [], clientName: "sunholo-mcp-client", clientVersion: "0.1.0" }
+}
+
+export pure func withBearer(cfg: McpConfig, token: string<secret>) -> McpConfig = { cfg | bearer: Some(token) }
+
+export pure func withHeader(cfg: McpConfig, name: string, value: string) -> McpConfig ! {}
+ensures { listLength(result.headers) == listLength(cfg.headers) + 1, result.url == cfg.url } {
+  { cfg | headers: cfg.headers ++ [{ name: name, value: value }] }
+}
+
+export pure func withClientInfo(cfg: McpConfig, name: string, version: string) -> McpConfig =
+  { cfg | clientName: name, clientVersion: version }
+
+pure func authHeaders(cfg: McpConfig) -> [Header] = match cfg.bearer {
+  Some(t) => [{ name: "Authorization", value: "Bearer ${t}" }],
+  None => []
+}
+
+-- Every value that must never appear in an error text.
+pure func secretsOf(cfg: McpConfig) -> [string] {
+  let tok = match cfg.bearer {
+    Some(t) => [t],
+    None => []
+  }
+  tok ++ map(\h. h.value, cfg.headers)
+}
+
+-- One POST. Transport failures and non-2xx statuses become McpError here;
+-- a 2xx response is returned whole (status, headers, body).
+func post(cfg: McpConfig, sessionId: Option[string], version: Option[string], body: string) -> Result[HttpResponse, McpError] ! {Net @limit=1} {
+  let hs = requestHeaders(cfg.headers ++ authHeaders(cfg), sessionId, version)
+  match httpRequest("POST", cfg.url, hs, body) {
+    Err(e) => Err(TransportError(redact(show(e), secretsOf(cfg)))),
+    Ok(resp) => match classifyStatus(resp.status) {
+      Success => Ok(resp),
+      _ => Err(statusError(resp.status, resp.body, secretsOf(cfg)))
+    }
+  }
+}
+
+pure func contentTypeOf(resp: HttpResponse) -> string = match findHeader(resp.headers, "Content-Type") {
+  Some(ct) => ct,
+  None => ""
+}
+
+-- One request/response exchange inside an initialized session.
+func rpc(s: McpSession, id: int, body: string) -> Result[Json, McpError] ! {Net @limit=1} =
+  if not validRequestId(id) then Err(ProtocolError("request id must be >= 1 (0 is initialize's); got ${show(id)}")) else match post(s.config, s.sessionId, Some(s.protocolVersion), body) {
+    Err(e) => Err(e),
+    Ok(resp) => extractResponse(contentTypeOf(resp), resp.body, id)
+  }
+
+-- initialize + notifications/initialized. Fails (without sending the
+-- notification) when the server negotiates a version this client does
+-- not speak.
+export func connect(cfg: McpConfig) -> Result[McpSession, McpError] ! {Net @limit=2} {
+  let id = initializeId()
+  match post(cfg, None, None, encodeInitialize(id, cfg.clientName, cfg.clientVersion)) {
+    Err(e) => Err(e),
+    Ok(resp) => match extractResponse(contentTypeOf(resp), resp.body, id) {
+      Err(e) => Err(e),
+      Ok(result) => match decodeInitResult(result) {
+        Err(e) => Err(e),
+        Ok(info) => {
+          let sid = findHeader(resp.headers, "Mcp-Session-Id")
+          match post(cfg, sid, Some(info.protocolVersion), encodeInitialized()) {
+            Err(e) => Err(e),
+            Ok(_) => Ok(sessionOf(cfg, sid, info))
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func sessionOf(cfg: McpConfig, sid: Option[string], info: InitInfo) -> McpSession =
+  { config: cfg, sessionId: sid, protocolVersion: info.protocolVersion, serverInfo: info.serverInfo, capabilities: info.capabilities, instructions: info.instructions }
+
+-- The first page of tools/list. Check nextCursor: when it is Some, more
+-- tools exist; fetch them with listToolsAfter and a fresh id.
+export func listTools(s: McpSession, id: int) -> Result[ToolsPage, McpError] ! {Net @limit=1} =
+  match rpc(s, id, encodeToolsList(id, None)) {
+    Err(e) => Err(e),
+    Ok(result) => decodeToolsPage(result)
+  }
+
+export func listToolsAfter(s: McpSession, id: int, cursor: string) -> Result[ToolsPage, McpError] ! {Net @limit=1} =
+  match rpc(s, id, encodeToolsList(id, Some(cursor))) {
+    Err(e) => Err(e),
+    Ok(result) => decodeToolsPage(result)
+  }
+
+-- Call a tool. Ok(ToolOk(..)) and Ok(ToolError(..)) both mean the tool
+-- ran; Err(..) means the call never produced a tool result.
+export func callTool(s: McpSession, id: int, name: string, args: Json) -> Result[ToolResult, McpError] ! {Net @limit=1} =
+  match rpc(s, id, encodeToolsCall(id, name, args)) {
+    Err(e) => Err(e),
+    Ok(result) => decodeToolResult(result)
+  }

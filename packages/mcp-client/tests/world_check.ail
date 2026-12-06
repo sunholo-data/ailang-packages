@@ -1,0 +1,62 @@
+-- Integration check B (TST-PLELH-13) against a live ailang-worldd MCP
+-- endpoint (default http://127.0.0.1:7644/mcp/, override with WORLD_MCP_URL).
+--   * always: without a token, connect and tools/list come back as
+--     AuthError(401), not a crash or a transport error;
+--   * only when WORLD_SESSION is set (a minted World session token, read
+--     from the environment and never printed): connect with the Bearer
+--     header, list every page of tools, and require workspace-exec.
+-- Minting a session needs an attended approval; this program never mints,
+-- approves or touches World state, and calls no tool.
+module sunholo/mcp_client/tests/world_check
+import std/env (getEnvOr)
+import std/io (println)
+import std/json (JNull)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/list (length, map, any)
+import pkg/sunholo/mcp_client/client (McpSession, newConfig, withBearer, connect, listTools, listToolsAfter)
+import pkg/sunholo/mcp_client/jsonrpc (McpError, AuthError, ToolInfo, describeError)
+
+-- Every tool, following nextCursor; ids start at `id`. Bounded to 20 pages.
+func allTools(s: McpSession, id: int, cursor: Option[string], acc: [ToolInfo], pages: int) -> Result[[ToolInfo], McpError] ! {Net} =
+  if pages >= 20 then Ok(acc) else {
+    let page = match cursor {
+      None => listTools(s, id),
+      Some(c) => listToolsAfter(s, id, c)
+    }
+    match page {
+      Err(e) => Err(e),
+      Ok(p) => match p.nextCursor {
+        None => Ok(acc ++ p.tools),
+        Some(next) => allTools(s, id + 1, Some(next), acc ++ p.tools, pages + 1)
+      }
+    }
+  }
+
+export func main() -> () ! {IO, Net, Env} {
+  let url = getEnvOr("WORLD_MCP_URL", "http://127.0.0.1:7644/mcp/")
+  match connect(newConfig(url)) {
+    Err(AuthError(401, _)) => println("PASS unauthenticated connect is AuthError(401)"),
+    Err(e) => println("FAIL unauthenticated connect is AuthError(401): ${describeError(e)}"),
+    Ok(_) => println("FAIL unauthenticated connect is AuthError(401): connected")
+  }
+  -- tools/list on a session that was never authenticated (hand-built,
+  -- no session id): the server must refuse it the same way.
+  let bare: McpSession = { config: newConfig(url), sessionId: None, protocolVersion: "2025-06-18", serverInfo: JNull, capabilities: JNull, instructions: None }
+  match listTools(bare, 1) {
+    Err(AuthError(401, _)) => println("PASS unauthenticated tools/list is AuthError(401)"),
+    Err(e) => println("FAIL unauthenticated tools/list is AuthError(401): ${describeError(e)}"),
+    Ok(_) => println("FAIL unauthenticated tools/list is AuthError(401): listed")
+  }
+  let token = getEnvOr("WORLD_SESSION", "")
+  if token == "" then println("SKIP authenticated tools/list: WORLD_SESSION is not set") else match connect(withBearer(newConfig(url), token)) {
+    Err(e) => println("FAIL authenticated connect: ${describeError(e)}"),
+    Ok(s) => match allTools(s, 1, None, [], 0) {
+      Err(e) => println("FAIL authenticated tools/list: ${describeError(e)}"),
+      Ok(tools) => {
+        let names = map(\t. t.name, tools)
+        if any(\n. n == "workspace-exec", names) then println("PASS authenticated tools/list includes workspace-exec (${show(length(tools))} tools)") else println("FAIL authenticated tools/list includes workspace-exec: ${show(names)}")
+      }
+    }
+  }
+}

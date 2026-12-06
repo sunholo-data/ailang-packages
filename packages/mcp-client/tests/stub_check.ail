@@ -1,0 +1,73 @@
+-- Integration check against tests/stub_mcp_server.py, a strict stateful
+-- MCP stub: session-id echo, MCP-Protocol-Version, Accept, Bearer auth,
+-- tools/list cursors, an SSE-framed tools/call answer, a tool error, a
+-- JSON-RPC error, and a 401 whose body echoes the credential (which must
+-- come back redacted). The token is read from STUB_TOKEN and never printed.
+module sunholo/mcp_client/tests/stub_check
+import std/env (getEnvOr)
+import std/io (println)
+import std/json (jo)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains)
+import pkg/sunholo/mcp_client/client (McpSession, newConfig, withBearer, connect, listTools, listToolsAfter, callTool)
+import pkg/sunholo/mcp_client/jsonrpc (McpError, AuthError, RpcError, ToolResult, ToolOk, ToolError, toolNames, toolText, describeError)
+
+func expect(name: string, ok: bool, detail: string) -> () ! {IO} =
+  if ok then println("PASS ${name}") else println("FAIL ${name}: ${detail}")
+
+pure func showCall(r: Result[ToolResult, McpError]) -> string = match r {
+  Ok(t) => toolText(t),
+  Err(e) => describeError(e)
+}
+
+func checkSession(s: McpSession) -> () ! {IO, Net} {
+  expect("session id captured from initialize", s.sessionId == Some("stub-session-42"), show(s.sessionId))
+  match listTools(s, 1) {
+    Err(e) => println("FAIL tools/list page 1: ${describeError(e)}"),
+    Ok(p1) => {
+      expect("tools/list page 1 has a cursor", toolNames(p1) == ["whoami", "fail"] && p1.nextCursor == Some("p2"), show(toolNames(p1)))
+      match listToolsAfter(s, 2, "p2") {
+        Err(e) => println("FAIL tools/list page 2: ${describeError(e)}"),
+        Ok(p2) => expect("tools/list page 2 ends the list", toolNames(p2) == ["page2tool"] && p2.nextCursor == None, show(toolNames(p2)))
+      }
+    }
+  }
+  let who = callTool(s, 3, "whoami", jo([]))
+  expect("SSE-framed tools/call; session id and version were sent", match who {
+    Ok(ToolOk(_)) => showCall(who) == "session=stub-session-42 version=2025-06-18",
+    _ => false
+  }, showCall(who))
+  let failed = callTool(s, 4, "fail", jo([]))
+  expect("isError result is Ok(ToolError)", match failed {
+    Ok(ToolError(_)) => showCall(failed) == "tool failed",
+    _ => false
+  }, showCall(failed))
+  let unknown = callTool(s, 5, "nope", jo([]))
+  expect("JSON-RPC error is RpcError", match unknown {
+    Err(RpcError(c, m, _)) => c == -32602 && contains(m, "nope"),
+    _ => false
+  }, showCall(unknown))
+}
+
+export func main() -> () ! {IO, Net, Env} {
+  let url = getEnvOr("STUB_URL", "")
+  let token = getEnvOr("STUB_TOKEN", "")
+  if url == "" || token == "" then println("FAIL setup: STUB_URL and STUB_TOKEN must be set") else {
+    match connect(withBearer(newConfig(url), token)) {
+      Err(e) => println("FAIL connect with token: ${describeError(e)}"),
+      Ok(s) => checkSession(s)
+    }
+    let wrong = "wrong-${token}-wrong"
+    match connect(withBearer(newConfig(url), wrong)) {
+      Err(AuthError(401, m)) => expect("wrong token is AuthError(401) with the echoed credential redacted", not contains(m, wrong) && not contains(m, token) && contains(m, "[redacted]"), "token text leaked into the error"),
+      Err(e) => println("FAIL wrong token is AuthError(401): ${describeError(e)}"),
+      Ok(_) => println("FAIL wrong token is AuthError(401): connected")
+    }
+    match connect(newConfig(url)) {
+      Err(AuthError(401, _)) => println("PASS no token is AuthError(401)"),
+      Err(e) => println("FAIL no token is AuthError(401): ${describeError(e)}"),
+      Ok(_) => println("FAIL no token is AuthError(401): connected")
+    }
+  }
+}
