@@ -20,7 +20,10 @@ def run(entry, arg, vm, contracts=True):
     command = ["ailang", "run", "--package-dir", str(PACKAGE)]
     if vm:
         command.append("--strict-bytecode")
-    if contracts:
+    # Runtime contracts run only on the evaluator: AILANG refuses
+    # --verify-contracts with --strict-bytecode (CTR004, ailang#1956). The
+    # interpreter run checks them; the VM run must still match its report.
+    if contracts and not vm:
         command.append("--verify-contracts")
     command += ["--entry", entry, "--args-json", str(arg),
                 str(PACKAGE / "examples/effects_pipeline.ail")]
