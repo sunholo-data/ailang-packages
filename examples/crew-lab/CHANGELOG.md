@@ -4,6 +4,16 @@
 
 Local only; never published.
 
+- **AILANG v1.0 (2026-12-07).**
+  - `crew-watch` now grants `AI`. `native_watch.main` declares it, and AILANG v1.0
+    refuses to start a `[bin]` shim whose grant is narrower than its entry's effect
+    row (`E_CAPS_MISSING`), so the installed watch did not start at all. The shim
+    passes no `--ai` flag, so the live watch still cannot reach a provider: replies
+    come from `crew-reply-worker`, as before.
+  - `publishOutcome`, `reap`, `abort` and `abortAll` read `Ok(v)=>v==()` in their
+    `ensures`, which v1.0 rejects (unit has no `Eq`). They now read `Ok(_)=>true`,
+    the same predicate, as `closeWatch` already does; `pkg quality --strict`
+    refused them as uncontracted exports (PUB011) when they were dropped.
 - **Contract fix (2026-11-12).** The `ensures` clause of `closeWatch` read `Ok(v)=>v==()`. Unit has no `Eq` instance, so AILANG's contract type-check (sunholo-data/ailang#2283) rejects it. It now reads `Ok(_)=>true`, which is the same predicate: every unit value equals `()`.
 - **Stand down at the check-in (crew_core 0.6.0, 2026-10-16).**
   - `crew-sim --skip ... --stand-down on|off` (default on). With stand-downs
