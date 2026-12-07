@@ -60,7 +60,11 @@ name; `lightcone` still works at c = 1 in light-years. No new dependency.
   v0.56.1: float division is encoded as integer division, so eight division-only functions
   report a verifier error and `photon.bandOf` reports a false counterexample
   (width 1/2: 0.5 / 2.0 is taken as 0), which `pkg quality` counts as PUB006. Reported as
-  ailang#2277; the contract is true, holds at run time, and is kept as written.
+  ailang#2277; the contract is true, holds at run time, and is kept as written (resolved on
+  AILANG v1.0.0-rc.5, where `pkg quality` and `publish` pass with 0 refuted).
+- Dual-version compatibility: `belief` uses a local `nthFloat` helper instead of `std/list.nthOr`
+  / `nth_or`, so `0.2.0` builds and passes tests on both AILANG `v0.56.1` (`>=0.54.18`) and
+  `v1.0.0-rc.5+`.
 
 ## 0.1.0
 
