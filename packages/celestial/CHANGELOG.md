@@ -5,8 +5,16 @@
 Fix: builds on AILANG 1.0. `ism_test` imported `nth_or`, which AILANG v0.64.0 removed,
 so 0.7.0 failed on v0.64+ and 1.0 (IMP010). It now uses `nthOr`, and the `ailang`
 floor rises from `>=0.52.0` to `>=0.64.0`. This release also brings the 0.7.0 `projection`
-module into the main branch (0.7.0 was published from a feature branch). No
-API change; 174/174 tests pass on AILANG v0.64.1 and v1.0.0-rc.5.
+module into the main branch (0.7.0 was published from a feature branch).
+
+Contract fix: `elementsAt` promised `0 <= e < 1` and `a > 0` for the propagated orbit
+whatever the element rates, which is false (Z3 on AILANG v0.64+ refutes it with
+`e = 0`, `rates.e = -1`; PUB006 blocks publishing). The secular terms are linear in T
+over the clamped window [-50, 10] centuries, so `elementsAt` and `planetAt` now also
+require `a` and `e` to be valid at both window ends, and the postcondition is proved.
+The JPL tables satisfy this; arbitrary rates that leave the valid range now fail the
+precondition instead of returning an invalid orbit. 174/174 tests pass on AILANG
+v0.64.1 and v1.0.0-rc.5; `pkg quality` has no gates.
 
 ## 0.7.0
 
