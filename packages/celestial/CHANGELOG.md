@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+Fix: builds on AILANG 1.0. `ism_test` imported `nth_or`, which AILANG v0.64.0 removed,
+so 0.7.0 failed on v0.64+ and 1.0 (IMP010). It now uses `nthOr`, and the `ailang`
+floor rises from `>=0.52.0` to `>=0.64.0`. This release also brings the 0.7.0 `projection`
+module into the main branch (0.7.0 was published from a feature branch). No
+API change; 174/174 tests pass on AILANG v0.64.1 and v1.0.0-rc.5.
+
 ## 0.7.0
 
 Feature: pure `projection` module for undistorted ICRS FITS RA---TAN/DEC--TAN
