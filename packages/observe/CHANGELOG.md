@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+Fix: builds on AILANG 1.0. 0.2.1 depended on `sunholo/relativity` 0.14.0, which
+imports `nth_or`, a pre-1.0 alias that AILANG v0.64.0 removed, so 0.2.1 failed
+to load on v0.64+ and 1.0. It now depends on `sunholo/relativity` 0.14.1, and the
+`ailang` floor rises from `>=0.54.18` to `>=0.64.0`. Consumers on AILANG v0.56.x stay on
+0.2.1, which is still dual-compatible there. No API or physics change.
+
 ## 0.2.1
 
 Patch dependency bump: raise transitive `sunholo/relativity` dependency pin from `0.12.0` to
