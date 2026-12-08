@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.1
+
+Fix: builds on AILANG 1.0. `photometry` imported `nth_or` from `std/list`, a pre-1.0
+alias removed in AILANG v0.64.0, so 0.14.0 failed to load on v0.64+ and 1.0
+(IMP010). It now uses `nthOr`, and the `ailang` floor rises from `>=0.45.0` to
+`>=0.64.0`. Consumers on older AILANG resolve 0.14.0 as before. No API change;
+730/730 tests pass on AILANG v0.64.1 and v1.0.0-rc.5.
+
 ## 0.14.0
 
 Feature: package-first Kerr physics for Stapledon's Voyage R2-KERR.

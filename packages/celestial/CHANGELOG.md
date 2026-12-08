@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.1
+
+Fix: builds on AILANG 1.0. `ism_test` imported `nth_or`, which AILANG v0.64.0 removed,
+so 0.7.0 failed on v0.64+ and 1.0 (IMP010). It now uses `nthOr`, and the `ailang`
+floor rises from `>=0.52.0` to `>=0.64.0`. This release also brings the 0.7.0 `projection`
+module into the main branch (0.7.0 was published from a feature branch).
+
+Contract fix: `elementsAt` promised `0 <= e < 1` and `a > 0` for the propagated orbit
+whatever the element rates, which is false (Z3 on AILANG v0.64+ refutes it with
+`e = 0`, `rates.e = -1`; PUB006 blocks publishing). The secular terms are linear in T
+over the clamped window [-50, 10] centuries, so `elementsAt` and `planetAt` now also
+require `a` and `e` to be valid at both window ends, and the postcondition is proved.
+The JPL tables satisfy this; arbitrary rates that leave the valid range now fail the
+precondition instead of returning an invalid orbit. 174/174 tests pass on AILANG
+v0.64.1 and v1.0.0-rc.5; `pkg quality` has no gates.
+
+## 0.7.0
+
+Feature: pure `projection` module for undistorted ICRS FITS RA---TAN/DEC--TAN
+images with a full degrees-per-pixel CD matrix. `pixelToSky` and `skyToPixel`
+use FITS one-based pixel centres, return explicit errors for invalid numerical
+domains, singular WCS and the back tangent hemisphere, and never clip to an
+image boundary. `angularSeparationDeg` uses atan2 of vector cross/dot products
+for stable small and near-antipodal angles. Existing physical APIs are unchanged.
+
+Tests include five actual Euclid DR1 Abell 3128 catalogue directions against
+an independent spherical-trigonometry oracle, axis rotation, RA wrap, poles,
+invalid/non-finite inputs and field round trips. `_smoke.projectionProbe`
+exercises sky, pixel and separation outputs for strict VM/interpreter parity.
+No FITS file parser, distortion correction, frame precession or cosmological
+distance inference is included. Transcendental contracts are runtime assertions;
+native numerical checks are not claimed as SMT proofs.
+
 ## 0.6.1
 
 Perf (patch fix): split the 508-row limb-darkening literal into private

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+Fix: builds on AILANG 1.0. Published 0.3.0 imported `nth_or` and `abs_Float`, pre-1.0
+aliases that AILANG v0.64.0 removed, so it failed to load on v0.64+ and 1.0 (IMP010).
+It now uses `nthOr` and `absFloat`, depends on `sunholo/celestial` 0.7.1 (the
+1.0-ready release), and raises the `ailang` floor from `>=0.56.1` to `>=0.64.0`.
+Consumers on older AILANG resolve 0.3.0 as before. No API change.
+
 ## 0.3.0 — 2026-11-12
 
 Universe selection, and the closed forms a calibration needs. Additive: every
