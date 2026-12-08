@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2
+
+Patch dependency bump: raise `sunholo/relativity` from `0.14.0` to `0.14.1` (interface
+`sha256:5a9293388a07…` → `sha256:99addf8f8d5a…`; effect ceiling unchanged at `[IO]`). The
+0.14.1 interface delta is in the Kerr modules, which this package does not import; the
+`hyper`, `kinematics` and `optics` exports this package builds on are unchanged, so no
+consumer code needed editing. Check and the full test suite (RS-26..RS-37, OB-1..OB-52,
+belief) pass against 0.14.1 unchanged.
+
 ## 0.2.1
 
 Patch dependency bump: raise transitive `sunholo/relativity` dependency pin from `0.12.0` to
