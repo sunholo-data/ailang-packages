@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+Patch dependency bump: raise transitive `sunholo/relativity` dependency pin from `0.12.0` to
+`0.14.0` so downstream packages (such as `stapledons-godot` R2-KERR) can depend on
+`sunholo/relativity` `0.14.0` without a transitive version conflict. No API or physics changes
+in `sunholo/observe`.
+
 ## 0.2.0
 
 Feature (minor bump; stapledons-godot R3-REASONS RT1a and RT1b). Five new modules, nothing
