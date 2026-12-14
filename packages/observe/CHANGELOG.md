@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.0
+
+Feature (stapledons-godot R3-LOOP-LAB §1.6, "beacons and the lens"; Mark, 2026-12-14). Two new
+modules; nothing existing changes. Check values: proposed rows OB-168..OB-196 (stapledons-design
+`physics/observation.md` §2.14, §2.15). Every source was opened on 2026-12-14.
+
+- `lens` (new): a star as a gravitational lens (signals-and-instruments §4.4).
+  `schwarzschildRadiusM`, `focalDistanceM` / `focalDistanceAu` (R / `relativity.schwarzschild.weakDeflection`,
+  so F = R²c²/4GM: the Sun 547.8 AU, a K dwarf 357.9, an M dwarf 109.6, Proxima 106.7, Sirius A 777.3; the
+  §4.4 table reproduces), `focusAtImpactM`, `onAxisGain` (4π² r_g/λ / (1 − e^(−4π² r_g/λ)): 1.166e11 for the
+  Sun at 1 µm, 2.332e10 for 0.2 M☉, 2.405e11 for Sirius A), `besselJ0` / `besselJ1` (Numerical Recipes §6.5),
+  `averagedGain` (the gain a telescope of aperture d collects, μ0 [J0²(x) + J1²(x)], Turyshev & Toth 2017
+  Eq. 143 as Hippke 2017 Eq. 8 quotes it: 2.869e9 for 1 m at 1 µm and 600 AU, the paper's 2.87e9),
+  `equivalentApertureM` (53.56 km; Hippke prints 75.75 km, which is d√(5.74e9), twice his own Eq. 8),
+  `psfCoreRadiusM`.
+- `lens`, the Sun's corona (Turyshev & Andersson 2003, MNRAS 341, 577, Eq. 15–16): `solarPlasmaCriticalHz`
+  (121.9 GHz at the limb; the paper rounds to 120), `solarPlasmaFocusM`, `solarPlasmaNearestFocusM`. Below
+  the critical frequency the plasma cancels the deflection; at the hydrogen line the Sun focuses no nearer
+  than 3.820e4 AU (0.604 ly), at 10 GHz 3,388 AU, at 1 THz 556 AU.
+- `lens`, `lensedLookSnr`: a whole-planet spectrum on the focal line, from Turyshev et al. 2018
+  (arXiv:1803.04319: SNR 10³ in 1 s for a 1 m telescope and an Earth twin at 30 pc), scaled as the
+  planet's flux, 1/D², d^(3/2), and (an assumption, labelled) the lens's gain with the Sun's corona.
+- `beacon` (new): a beacon working through a target list (Benford, Benford & Benford 2010, Astrobiology 10,
+  491, Eq. 6, §3.1–§3.3): `targetsInSweep` (16F/θ²), `sweptShareOfList`, `listRevisitS`, `spotDiameterM`,
+  `insideBeam`, `expectedVisits`, `certainVisits`, `hearChance` (1 − e^(−(T/τ_r) p)); the registry's beacon
+  (`designBeacon...`: 1e17 W, 1 s, 1e-4 rad, F = 1e-4: 160,000 targets, revisited every 1.852 days) and
+  `broadbandPulseHz` (the paper's own form, a pulse wider than 1 MHz: 376 ly to the hint, not 11,900).
+- `_smoke.ail`: `lensProbe` (VM = interpreter) and the 0.4.0 checks.
+
 ## 0.3.2
 
 Fix (stapledons-godot R3-LOOP-LAB §1.3).

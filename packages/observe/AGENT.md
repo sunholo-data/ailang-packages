@@ -52,6 +52,29 @@ The registry's reference radar: `typicalRadarOnS()` (217.6 s) and
 for the whole look**: a long stare gains crossings in proportion to its length,
 not reach.
 
+**A beacon's target list (`beacon`, SI, OB-188..OB-196):** a beacon visits a
+list of stars in turn (Benford et al. 2010, Eq. 6). `targetsInSweep(beamRad,
+sweptShare)` = 16F/θ² targets; `listRevisitS(targets, dwellS)`;
+`spotDiameterM(beamRad, distanceM)` and `insideBeam(offAxisM, beamRad,
+distanceM)` (a ship at a targeted star is inside; one 550 AU off the axis may
+not be); `expectedVisits(lookS, revisitS)` and `hearChance(lookS, revisitS,
+perVisitDetect)`. The registry's beacon is `designBeacon...` (1e17 W, 1 s, a
+1e-4 rad beam over 1e-4 of its sky: 160,000 targets every 1.852 days). The
+paper's beacons are broadband pulses (`broadbandPulseHz`, wider than 1 MHz):
+heard by `ladder.codedReachM`, 376 ly to the hint, not the narrowband 11,900.
+
+**A star as a gravitational lens (`lens`, SI, OB-168..OB-187):**
+`focalDistanceAu(radiusSun, massSun)` (the Sun 547.8 AU) is R / the weak
+deflection from `sunholo/relativity`; `onAxisGain(gm, lambdaM)` = 4π² r_g/λ;
+`averagedGain(gm, lambdaM, zM, apertureM)` is what a telescope actually
+collects from a point source (far less than the on-axis gain once the aperture
+is wider than `psfCoreRadiusM`); `lensedLookSnr(distanceM, apertureM, seconds,
+fluxRelEarthTwin, gainRelSun)` for a whole-planet spectrum. **At radio
+frequencies the Sun's corona moves the focus out** (`solarPlasmaCriticalHz`,
+`solarPlasmaFocusM`, `solarPlasmaNearestFocusM`): no focus at all below about
+120 GHz at the limb, and at the hydrogen line none nearer than 0.6 ly. Do not
+apply `onAxisGain` to radio at the vacuum focal distance.
+
 **What a narrowband radio detection is worth (`seti`):** nothing natural is
 narrower than about 1e-6 of its frequency (Tarter 2001), so a false narrowband
 signal is noise or interference. `thermalFalseAlarm(snr, searchTrials(...))`,
