@@ -168,6 +168,23 @@ runtime assertions, not proofs. Celestial has no further dependencies.
 - `history` also exports its fixed design constants: `preTechLeadLoYr`,
   `preTechLeadHiYr`, `collapseShare`, `ecocideShare`, `transcendenceShare`.
 
+- `age` (0.6.0): a star's age gates life's stages. `paramsAt(p, habitableYr)`
+  returns the world's own `Params` (times and fTech unchanged): life by
+  Sandberg's rate model with its time scaled, 1 - (1 - fLife)^(h/4.404 Gyr);
+  complex life and minds by the hard-steps law ((h - d)/(hE - d))^n after the
+  oxygenation delay d = 1.974 Gyr, n = 2 and 3; capped at Earth's time, so an
+  Earth-age or older world keeps every baseline number bit for bit. Below the
+  delay there is no complex life and no minds. `habitableYr(age, mSun)` is
+  min(age, tMS) - 0.163 Gyr; `msLifetimeYr` interpolates Rushby et al. 2013
+  Table 3. `AgeEstimate` (`AgeNormal`, `AgeRange`, `AgeUnknown` = the thin
+  disc's 10 Gyr), `ageNodes`/`habitableNodes` (quadrature, panels at the
+  gates' kinks, ages clamped to the main sequence) and `paramsOver` /
+  `paramsKnowing` give one `Params` whose epoch-0 shares are exactly the age
+  mixture's: use it for a reasoner who knows only an estimate (the truth draws
+  its age with `ageQuantileYr`). `lineageShare` / `discLineageShare` scale a
+  count of civilisations by the ages of the worlds counted (0.597 to 0.604 over
+  the thin disc). Every constant is cited in CHANGELOG 0.6.0; the cap and the
+  disc's flat history are Design.
 - `ensemble` (0.4.0): what a reasoner who does not know which universe it is in
   should believe. `priorNodes(baseline, grid)` holds the four dialled priors as
   weighted universes (`Node = {weight, params}`, weights summing to 1); every
