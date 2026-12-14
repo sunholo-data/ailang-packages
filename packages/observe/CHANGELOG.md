@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2
+
+Fix (stapledons-godot R3-LOOP-LAB §1.3).
+
+- `seti.leakagePresenceRow`: Remnant, Transcended and Ecocide are 0 (were 0.001, 0.005, 0.0005,
+  carried from `likelihoodRow`). Leakage is technology in use; the game's truth draws it only for
+  a Technological world. With a prior rich in Transcended worlds (the stapledon dial: 0.018
+  Transcended against 1.3e-5 Technological) 0.3.1 read a confirmed signal as 77 % Transcended and
+  11 % Technological; 0.3.2 reads it as Technological. `beaconPresenceRow` is unchanged (a beacon
+  may outlive its builders).
+
 ## 0.3.1
 
 Fix (stapledons-godot R3-LOOP-LAB §1.3, the loop kernel's confirmation looks).
