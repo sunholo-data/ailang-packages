@@ -37,7 +37,12 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
   OB-188..OB-196).
 - `lens`: `focalDistanceAu`, `onAxisGain`, `averagedGain`,
   `solarPlasmaNearestFocusM`, `lensedLookSnr`: a star as a gravitational lens,
-  and where the Sun's corona moves its radio focus (OB-168..OB-187).
+  and where the Sun's corona moves its radio focus (OB-168..OB-187). From
+  0.4.1 a black hole as a lens (`darkLensFocusImpactRs`, `darkLensGainAt`,
+  with the exact deflection) and a radial fall onto it (`freeFallProperTimeS`,
+  `freeFallStartRs`, `freeFallBetaAt`).
+- `encounter`: `tidalKickMs`, `earthKickFraction`: the kick a passing mass
+  gives a planet orbiting its star (the impulse approximation).
 - `seti`: `gaussTail`, `searchTrials`, `falseAlarm`, `soiRatePerLook`,
   `narrowbandLogLr`: what a narrowband radio detection is worth, from
   Breakthrough Listen's measured interference and confirmation by
