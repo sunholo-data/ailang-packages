@@ -32,6 +32,12 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
 - `ladder`: `beamFraction`, `dwellTrackedS`, `onSignalS`, `litShare`,
   `expectedCrossings`, `codedReachM`, `beaconRevisitS`: how long and how often
   a transmitter's beam is on a receiver (OB-119..OB-150).
+- `beacon`: `targetsInSweep`, `listRevisitS`, `insideBeam`, `hearChance`: a
+  beacon working through a list of target stars (Benford et al. 2010,
+  OB-188..OB-196).
+- `lens`: `focalDistanceAu`, `onAxisGain`, `averagedGain`,
+  `solarPlasmaNearestFocusM`, `lensedLookSnr`: a star as a gravitational lens,
+  and where the Sun's corona moves its radio focus (OB-168..OB-187).
 - `seti`: `gaussTail`, `searchTrials`, `falseAlarm`, `soiRatePerLook`,
   `narrowbandLogLr`: what a narrowband radio detection is worth, from
   Breakthrough Listen's measured interference and confirmation by
