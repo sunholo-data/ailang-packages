@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.4.1
+
+Feature (stapledons-godot R3-LOOP-LAB §1.7, the rogue black hole; ledger D-192). The rogue hole is
+the game's gravitational lens and Earth's doom when it passes the Sun. New functions in `lens` and a
+new module `encounter`; nothing existing changes, and the `sunholo/relativity` pin stays 0.14.1.
+Check values are pinned in the tests; check rows for them are to be proposed for stapledons-design
+`physics/observation.md` later. `observe` hosts `encounter` because it is the leaf package the game
+can bump without a relativity cascade.
+
+- `lens`, a dark lens (a black hole: no surface, no corona). `darkLensFocusImpactRs(zRs)`: the
+  impact parameter (r_s) of the rays crossing the axis zRs behind the hole, alpha(b) = b/z with
+  `relativity.geodesic.deflectionExact` (100 fixed bisection steps; weak field sqrt(2z)): 66.93 r_s at
+  2190 r_s, 4472.87 at 1e7. `darkLensGainAt(massSun, zRs, lambdaM)`: the on-axis gain by stationary
+  phase, 2π k r_s b² / (z² |1/z − α'(b)|), α' by a central difference; in the weak field exactly
+  4π² r_s/λ, the large-argument `onAxisGain` (1.000165 × it at 1e7 r_s). At 2190 r_s, where the static
+  tide across 100 m of a 10 M☉ hole is 0.1 g, the exact deflection raises it to 1.0111 × `onAxisGain`
+  (1.179e12 at 1 µm; 5.585e6 at the hydrogen line, against 5.524e6), as the second-order deflection
+  2/b + (15π/16)/b² predicts (1 + 15π/(64 b)).
+- `lens`, a radial fall. `freeFallProperTimeS(massSun, fromRs, toRs)`: the faller's proper time from
+  rest, the exact Schwarzschild cycloid (Misner, Thorne & Wheeler 1973, §31.4),
+  (r_s/c) R^(3/2) [sqrt(x(1 − x)) + acos(sqrt x)], x = r/R, equal to the Newtonian fall time (R to 0:
+  (π/2) R^(3/2) r_s/c). `freeFallStartRs(massSun, seconds, toRs)` inverts it: 10 M☉, 90 days to
+  2190 r_s starts from rest at 1.3617733e7 r_s (2.688 AU). `freeFallBetaAt(fromRs, atRs)`: the speed a
+  static observer measures, sqrt((R − r)/(r(R − 1))): 0.02137 at 2190 r_s.
+- `encounter` (new): the tidal kick of a flyby in the impulse approximation and the distant tide
+  (Spitzer 1958; Binney & Tremaine 2008, §8.2). `tidalKickMs(gm, passM, speedMs, orbitM)` =
+  2GMa/(q²V), the largest kick relative to the primary; `earthKickFraction(massSun, passAu,
+  speedKmS)` over Earth's 29.78 km/s (NASA Earth Fact Sheet). Every cell of stapledons-design
+  `vision/premise-and-loop.md` §1's table reproduces (10 M☉: 5 AU at 45 km/s 53 %, 10 AU 13 %, 20 AU
+  3.3 %, 30 AU 1.5 %, 100 AU 0.13 %; 10 AU at 100 km/s 6 %, at 300 km/s 2 %). The approximation fails
+  when the passage time q/V is not short against the orbital period (10 AU at 45 km/s already lasts
+  about a year); slower passes must be integrated.
+- `_smoke.ail`: `darkProbe` (VM = interpreter) and the 0.4.1 checks.
+
 ## 0.4.0
 
 Feature (stapledons-godot R3-LOOP-LAB §1.6, "beacons and the lens"; Mark, 2026-12-14). Two new

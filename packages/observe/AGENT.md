@@ -75,6 +75,28 @@ frequencies the Sun's corona moves the focus out** (`solarPlasmaCriticalHz`,
 120 GHz at the limb, and at the hydrogen line none nearer than 0.6 ly. Do not
 apply `onAxisGain` to radio at the vacuum focal distance.
 
+**A black hole as a lens, and a fall onto it (`lens`, from 0.4.1, r_s units):**
+a dark lens has no surface and no corona, so its focal line starts close in.
+`darkLensFocusImpactRs(zRs)` is the impact parameter (r_s) of the rays that
+cross the axis zRs behind the hole, from `sunholo/relativity`'s exact
+deflection (weak field sqrt(2z)); `darkLensGainAt(massSun, zRs, lambdaM)` is
+the on-axis gain there by stationary phase: `onAxisGain` far out, 1.1 % more at
+2190 r_s for 10 M☉. Needs zRs >= 100 (paraxial). `freeFallProperTimeS(massSun,
+fromRs, toRs)` is the faller's proper time from rest (the exact cycloid, equal
+to the Newtonian fall time); `freeFallStartRs(massSun, seconds, toRs)` inverts
+it (10 M☉, 90 days to 2190 r_s: 1.3618e7 r_s, 2.688 AU);
+`freeFallBetaAt(fromRs, atRs)` is the speed a static observer at atRs measures
+(0.02137 there).
+
+**A mass passing a star (`encounter`, from 0.4.1, SI):** `tidalKickMs(gm,
+passM, speedMs, orbitM)` = 2GMa/(q²V), the largest kick (relative to the star)
+a planet at a gets from a mass passing at q and V, in the impulse
+approximation and the distant tide (a << q); `earthKickFraction(massSun,
+passAu, speedKmS)` is Earth's kick over its 29.78 km/s (10 M☉ at 10 AU and
+45 km/s: 13 %). **Invalid when the passage time q/V is not short against the
+orbital period** (10 AU at 45 km/s already lasts about a year): slower or wider
+passes kick far less, and within a few AU the outcome is chaotic.
+
 **What a narrowband radio detection is worth (`seti`):** nothing natural is
 narrower than about 1e-6 of its frequency (Tarter 2001), so a false narrowband
 signal is noise or interference. `thermalFalseAlarm(snr, searchTrials(...))`,
@@ -253,10 +275,15 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
 - `seti_test.ail`: rows OB-151..OB-167 (trials, false alarms, the interference
   rate, the confirmation window, the likelihood ratios and the posteriors they
   give), the normal tail against known values, order independence.
+- `lens_test.ail` (from 0.4.1): the dark lens against onAxisGain far out and
+  the second-order deflection near in, the fall against its Newtonian limits
+  and its inversion.
+- `encounter_test.ail`: every cell of the stapledons-design premise table's
+  tidal kicks (10 M☉, 5 to 100 AU, 45 to 300 km/s).
 - `belief_test.ail`: the posterior sums to 1, no observations return the
   prior, the false-positive bound, quiet worlds, order independence, and
   hundreds of looks without underflow.
 
 `_smoke.ail` prints `OK: ...` in a clean workdir, and its `linkProbe`,
-`budgetProbe` and `beliefProbe` must print identical bytes on the strict VM
+`budgetProbe`, `beliefProbe`, `lensProbe` and `darkProbe` must print identical bytes on the strict VM
 and the interpreter.
