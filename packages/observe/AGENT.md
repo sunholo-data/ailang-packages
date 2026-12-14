@@ -41,6 +41,26 @@ the output of a budget for stated inputs, never an authored range.
 - How much a civilisation's waste heat brightens its star in the infrared:
   `wasteHeatExcess(gamma, lambdaM, starTempK, wasteTempK)`.
 
+**How long and how often a beam is on you (`ladder`, SI, OB-119..OB-150):**
+the link budget says how far a transmitter is heard while its beam is on the
+receiver; `ladder` says for how long and how often. `beamFraction(powerW,
+eirpW)`, `dwellTrackedS(beamRad, speedAcrossMs, targetDistanceM)`,
+`longestTrackS`, `onSignalS(etaTx, dwellS, trackS)`, `litShare(fTx, fBeam,
+fSky)`, `expectedCrossings(p, onS, lookS)`, `codedReachM`, `beaconRevisitS`.
+The registry's reference radar: `typicalRadarOnS()` (217.6 s) and
+`areciboRandomLitShare()`. **Integrate a radar for at most `onSignalS`, never
+for the whole look**: a long stare gains crossings in proportion to its length,
+not reach.
+
+**What a narrowband radio detection is worth (`seti`):** nothing natural is
+narrower than about 1e-6 of its frequency (Tarter 2001), so a false narrowband
+signal is noise or interference. `thermalFalseAlarm(snr, searchTrials(...))`,
+`falseAlarm(snr, trials, soiRatePerLook())` (1 in 2,769 target observations,
+Breakthrough Listen), `referenceWindowFraction()` (a re-observation within
++-2 kHz of 800 MHz), `narrowbandLogLr(looks, ...)` and `referenceLogLr(looks,
+threshold)`. A first detection at SNR 10 is worth a likelihood ratio of 2,769;
+a confirmation in its window, 1.5e12; a hint (SNR 5) nothing.
+
 **Belief (`belief`, a game model):** `posterior(prior, host, observations)` is
 Bayes over the eight planet states. `likelihood(signal, host, state)` is the
 chance a world in that state shows a signal. Every number in this module is a
@@ -144,6 +164,13 @@ Validate inputs yourself. The cases that matter:
 - `wasteHeatExcess` needs γ < 1.
 - `belief`: record `O2CH4` or `O2` for one spectrum, never both. Looks at the
   same signal saturate at the table's value; different signals multiply.
+- `Beacon` and `Leakage` (narrowband) are not capped (from 0.3.0): two
+  detections of one world are read as a confirmation, so record a second
+  detection only when it matches the first one's frequency window; an
+  unrelated hit at the same world is no evidence either way, so leave it out.
+  For a miss, `snr` is the SNR the look would have reached on the signal seen
+  before (a persistent transmitter at that flux): a non-repeat at a reachable
+  SNR makes the candidate fall back. A miss at SNR 0 says nothing.
 - `belief` does not import `sunholo/worlds`. Its `State` has the same
   constructor names; import one set of constructors and map by `stateIndex`.
 - `posterior`'s `movedMost` is an index into the list you gave (−1 if nothing
@@ -151,7 +178,8 @@ Validate inputs yourself. The cases that matter:
   lowest such index, so the index changes when you reorder the list, though
   the observation it names does not.
 - Any number of looks is safe: `posterior` sums log-odds per signal, so 250
-  looks at the cap neither underflow nor fall back to the prior.
+  looks at the cap neither underflow nor fall back to the prior; narrowband
+  log-ratios are clamped at +-700 (e^-700 is 1e-304).
 
 ## Example
 
@@ -192,6 +220,11 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   OB-1..OB-52 of stapledons-design `physics/observation.md`, each passing when
   the computed value rounded to the row's printed significant figures equals
   the printed value; and the band integral against Simpson's rule.
+- `ladder_test.ail`: rows OB-119..OB-150 (dwell, track, on-signal time, coded
+  reach, crossings, the scanning beacon).
+- `seti_test.ail`: rows OB-151..OB-166 (trials, false alarms, the interference
+  rate, the confirmation window, the likelihood ratios and the posteriors they
+  give), the normal tail against known values, order independence.
 - `belief_test.ail`: the posterior sums to 1, no observations return the
   prior, the false-positive bound, quiet worlds, order independence, and
   hundreds of looks without underflow.

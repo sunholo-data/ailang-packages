@@ -1,0 +1,228 @@
+-- sunholo/observe/seti — what a narrowband radio detection is worth: false
+-- alarms, confirmation and the likelihood of a set of looks.
+--
+-- Physics and survey practice, with the sources (each was opened; see the
+-- stapledons-godot design loop-lab.md §1.3 and the observation registry's
+-- rows OB-151 on):
+--
+--   NOTHING NATURAL IS THAT NARROW. Natural emitters have fractional widths
+--   of 1e-3 to 1e-4, water masers down to about 1e-6; technology reaches 1e-12
+--   (Tarter 2001, ARA&A 39, 511, doi:10.1146/annurev.astro.39.1.511, "Artificial
+--   signals"). A narrowband signal is "too narrow to arise naturally from known
+--   natural astrophysical sources" (Enriquez et al. 2017, ApJ 849, 104,
+--   doi:10.3847/1538-4357/aa8d1b). So the only false narrowband signals are
+--   noise and interference, and the presence of a narrowband transmitter on a
+--   world without technology is 0 (the presence rows).
+--
+--   NOISE. After averaging, the radiometer SNR is in units of the noise's
+--   standard deviation (link.integratedSnr). A search over N independent
+--   channel-and-drift trials crosses SNR x by chance N Q(x) times on average,
+--   Q the upper tail of the unit normal. searchTrials counts the trials:
+--   (search band / channel) x (2 x max drift x look / channel + 1). The
+--   reference search is Breakthrough Listen's at the Green Bank Telescope:
+--   1.1-1.9 GHz, 2.79 Hz channels, drift rates -4 to +4 Hz/s, 5-minute scans
+--   (Price et al. 2020, AJ 159, 86, doi:10.3847/1538-3881/ab65f1; Enriquez et
+--   al. 2017). Q is computed from erfc by the Chebyshev fit of Numerical
+--   Recipes (Press et al. 1992, §6.2, erfcc; fractional error below 1.2e-7).
+--
+--   INTERFERENCE. Every candidate Breakthrough Listen's nearby-star surveys
+--   found was interference: 11 events after ON-OFF filtering in 692 stars
+--   (Enriquez et al. 2017), none of 15,998 + 5,102 + 77 events in 1,327 stars
+--   observed with three receivers (Price et al. 2020). In the 26 h 9 min
+--   Proxima Centauri campaign one event of 5,160 passed every filter and
+--   visual inspection, blc1 (Smith et al. 2021, Nat. Astron. 5, 1148,
+--   doi:10.1038/s41550-021-01479-w), and it was "an electronically-drifting
+--   intermodulation product of local, time-varying interferers" (Sheikh et
+--   al. 2021, Nat. Astron. 5, 1153, doi:10.1038/s41550-021-01508-8). So the
+--   measured rate of a false signal of interest, one that is localised to the
+--   target by the ON-OFF cadence, drifts, and survives inspection, is one in
+--   692 + 2,076 + 1 = 2,769 target observations (soiRatePerLook; the Proxima
+--   campaign counted as one target observation). That rate includes Earth's
+--   interference; for a ship far from Earth it is an upper bound.
+--
+--   CONFIRMATION. A candidate is believed when it is seen again, at the
+--   target, at the frequency its first drift predicts: blc1 was looked for
+--   again "at the blc1 frequency +-2 kHz" and was not there (Sheikh et al.
+--   2021). A false candidate that falls inside such a window by chance needs a
+--   second false alarm within the window: chance (window / search band) x the
+--   false-alarm rate (confirmWindowFraction). A real, steady transmitter is
+--   there again.
+--
+-- The likelihood of a set of looks at one narrowband signal of one world
+-- (narrowbandLogLr), as log[P(looks | a transmitter is there) / P(looks | it
+-- is not)]:
+--   a detection at SNR x:      there 1;  not there: the false-alarm chance at x
+--   each further detection:    not there: also x the window fraction
+--   a miss where the look      there: P(measured SNR < threshold) = Q(y - thr);
+--   would have reached y:      not there: the same at y = 0, Q(-thr), so a
+--                              look with no reach says nothing
+-- Looks share one fact (is a transmitter there?), as belief's looks do: a
+-- candidate that is not seen again where it would have been falls back.
+--
+-- Units: hertz, seconds, Hz/s. Pure; the same bits on the strict VM.
+
+module sunholo/observe/seti
+
+import std/math (exp, log, sqrt)
+
+-- ---------- the unit normal's tail ----------
+
+-- ln erfc(z) for z >= 0 (Numerical Recipes erfcc, in log form so that it
+-- holds far into the tail: erfc(40) is 1e-697, below the smallest double).
+pure func logErfcPos(z: float) -> float {
+  let t = 1.0 / (1.0 + 0.5 * z);
+  let poly = 0.0 - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (0.0 - 0.18628806 + t * (0.27886807 +
+    t * (0.0 - 1.13520398 + t * (1.48851587 + t * (0.0 - 0.82215223 + t * 0.17087277))))))));
+  log(t) - z * z + poly
+}
+
+-- ln Q(x), Q(x) = P(a unit normal exceeds x) = erfc(x / sqrt 2) / 2.
+export pure func logGaussTail(x: float) -> float
+  ensures { result <= 0.0 }
+{
+  if x >= 0.0 then log(0.5) + logErfcPos(x / sqrt(2.0))
+  else {
+    let q = 0.5 * exp(logErfcPos((0.0 - x) / sqrt(2.0)));
+    log(1.0 - q)
+  }
+}
+
+-- Q(x) itself (0 below about 1e-308).
+export pure func gaussTail(x: float) -> float
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  exp(logGaussTail(x))
+}
+
+-- ---------- false alarms ----------
+
+-- The number of independent trials in a narrowband search: channels across
+-- the band times drift rates, one drift step being one channel over the look.
+export pure func searchTrials(searchBandHz: float, channelHz: float, maxDriftHzS: float, seconds: float) -> float
+  requires { searchBandHz > 0.0, channelHz > 0.0, maxDriftHzS >= 0.0, seconds > 0.0 }
+  ensures { result >= 1.0 }
+{
+  let n = searchBandHz / channelHz * (2.0 * maxDriftHzS * seconds / channelHz + 1.0);
+  if n >= 1.0 then n else 1.0
+}
+
+-- The chance that noise alone crosses SNR x somewhere in `trials` trials:
+-- 1 - exp(-N Q(x)) (Poisson), N Q(x) when that is tiny.
+export pure func thermalFalseAlarm(snr: float, trials: float) -> float
+  requires { trials >= 1.0 }
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  let m = trials * gaussTail(snr);
+  if m < 0.000000000001 then m else 1.0 - exp(0.0 - m)
+}
+
+-- The chance a look at one target gives a false candidate at SNR x: noise or
+-- a false signal of interest (interference localised to the target).
+export pure func falseAlarm(snr: float, trials: float, soiRate: float) -> float
+  requires { trials >= 1.0, soiRate >= 0.0, soiRate <= 1.0 }
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  let th = thermalFalseAlarm(snr, trials);
+  th + soiRate - th * soiRate
+}
+
+-- The chance that a measurement at expected SNR y clears the threshold thr
+-- (unit-variance noise): Q(thr - y).
+export pure func detectionProb(expectedSnr: float, thresholdSnr: float) -> float
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  gaussTail(thresholdSnr - expectedSnr)
+}
+
+-- ---------- the reference search (Breakthrough Listen, GBT L band) ----------
+
+-- 1.1-1.9 GHz (Enriquez et al. 2017; Price et al. 2020).
+export pure func referenceSearchBandHz() -> float = 800000000.0
+-- The fine-resolution product: about 2.79 Hz channels (Price et al. 2020).
+export pure func referenceChannelHz() -> float = 2.79
+-- Drift rates -4 to +4 Hz/s (Price et al. 2020).
+export pure func referenceMaxDriftHzS() -> float = 4.0
+-- Five-minute scans (Enriquez et al. 2017; Price et al. 2020).
+export pure func referenceScanS() -> float = 300.0
+export pure func referenceTrials() -> float =
+  searchTrials(referenceSearchBandHz(), referenceChannelHz(), referenceMaxDriftHzS(), referenceScanS())
+
+-- Target observations in Breakthrough Listen's narrowband searches of nearby
+-- stars: 692 (Enriquez et al. 2017); 882 + 1005 + 189 = 2,076 star-receiver
+-- cadences (Price et al. 2020); and the Proxima campaign (Smith et al. 2021).
+export pure func surveyTargetObservations() -> float = 692.0 + 882.0 + 1005.0 + 189.0 + 1.0
+-- Signals of interest that passed every filter: blc1, interference (Sheikh et al. 2021).
+export pure func surveyFalseSignalsOfInterest() -> float = 1.0
+-- The measured chance of a false signal of interest per target observation: 1 in 2,769.
+export pure func soiRatePerLook() -> float = surveyFalseSignalsOfInterest() / surveyTargetObservations()
+
+-- The re-observation window: the blc1 frequency +-2 kHz (Sheikh et al. 2021).
+export pure func confirmWindowHz() -> float = 4000.0
+-- A window's share of the search band: the chance that an unrelated false
+-- alarm falls in it.
+export pure func confirmWindowFraction(windowHz: float, searchBandHz: float) -> float
+  requires { windowHz > 0.0, searchBandHz >= windowHz }
+  ensures { result > 0.0, result <= 1.0 }
+{
+  windowHz / searchBandHz
+}
+export pure func referenceWindowFraction() -> float = confirmWindowFraction(confirmWindowHz(), referenceSearchBandHz())
+
+-- ---------- presence: is a narrowband transmitter there at all ----------
+-- In stateIndex order [Sterile, Microbial, Complex, PreTech, Technological,
+-- Remnant, Transcended, Ecocide]. Worlds without technology: 0 (Tarter 2001).
+-- Leakage on a technological world: 1 (stapledons-design observation.md §7.2:
+-- a broadcast beam is wide and the planet turns; every technological world
+-- has a leakage class). The Remnant, Transcended and Ecocide entries and the
+-- beacon row are game design values (signals-and-instruments §4.3).
+export pure func leakagePresenceRow() -> [float] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.001, 0.005, 0.0005]
+export pure func beaconPresenceRow() -> [float] = [0.0, 0.0, 0.0, 0.0, 0.05, 0.01, 0.02, 0.0005]
+
+-- ---------- the likelihood of a set of looks ----------
+
+-- One look at one narrowband signal: detected, and its SNR (for a miss, the
+-- SNR the look would have reached had the transmitter been there).
+export type Look = { detected: bool, snr: float }
+
+-- What one look adds to log[P(looks | there) / P(looks | not there)], before
+-- the confirmation windows: -ln falseAlarm(x) - ln w for a detection,
+-- ln Q(y - thr) - ln Q(-thr) for a miss. narrowbandLogLr adds back one ln w.
+export pure func lookTerm(l: Look, trials: float, soiRate: float, windowFraction: float, thresholdSnr: float) -> float =
+  if l.detected then {
+    let fa = falseAlarm(l.snr, trials, soiRate);
+    (if fa > 0.0 then 0.0 - log(fa) else 708.0) - log(windowFraction)
+  }
+  else logGaussTail((if l.snr > 0.0 then l.snr else 0.0) - thresholdSnr) - logGaussTail(0.0 - thresholdSnr)
+
+pure func termSum(ls: [Look], trials: float, soi: float, w: float, thr: float, acc: float, dets: int) -> (float, int) =
+  match ls {
+    [] => (acc, dets),
+    l :: rest => termSum(rest, trials, soi, w, thr, acc + lookTerm(l, trials, soi, w, thr), if l.detected then dets + 1 else dets)
+  }
+
+-- log[P(looks | a transmitter is there) / P(looks | it is not)] for looks at
+-- one target: the first detection pays the false-alarm chance, every further
+-- one also the window fraction, every miss its chance of being missed.
+export pure func narrowbandLogLr(looks: [Look], trials: float, soiRate: float, windowFraction: float, thresholdSnr: float) -> float
+  requires { trials >= 1.0, soiRate >= 0.0, soiRate <= 1.0, windowFraction > 0.0, windowFraction <= 1.0 }
+{
+  let (s, k) = termSum(looks, trials, soiRate, windowFraction, thresholdSnr, 0.0, 0);
+  if k >= 1 then s + log(windowFraction) else s
+}
+
+-- The same with the reference search, the measured interference rate, the
+-- blc1 window and a detection threshold.
+export pure func referenceLogLr(looks: [Look], thresholdSnr: float) -> float =
+  narrowbandLogLr(looks, referenceTrials(), soiRatePerLook(), referenceWindowFraction(), thresholdSnr)
+
+-- P(looks | state), scaled by the larger of P(looks | there) and P(looks |
+-- not there): p + (1 - p) e^-lr for lr >= 0, p e^lr + (1 - p) otherwise; p
+-- is the state's presence. lr is clamped to +-700 so that a world with no
+-- technology keeps a positive weight (e^-700 is 1e-304).
+export pure func presenceMix(p: float, lr: float) -> float
+  requires { p >= 0.0, p <= 1.0 }
+  ensures { result > 0.0, result <= 1.0 }
+{
+  let x = if lr > 700.0 then 700.0 else if lr < 0.0 - 700.0 then 0.0 - 700.0 else lr;
+  if x >= 0.0 then p + (1.0 - p) * exp(0.0 - x) else p * exp(x) + (1.0 - p)
+}
