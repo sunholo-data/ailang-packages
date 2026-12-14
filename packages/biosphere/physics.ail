@@ -1,0 +1,202 @@
+module sunholo/biosphere/physics
+
+-- The physics a biosphere is drawn under: the host star's light at the surface, the
+-- planet's gravity and air, tidal locking, the water a planet keeps and the size limits
+-- gravity and air put on bodies. Pure float64, SI inside, astronomical units outside.
+--
+-- Sources (each opened, 2026-12-14):
+--   Kiang et al. 2007, Astrobiology 7(1):252, doi:10.1089/ast.2006.0108,
+--     arXiv:astro-ph/0701391, Table 2a: surface peak photon-flux wavelength and PAR photon
+--     fluxes for cloudless planets at solar noon (F2V, Sun/Earth, K2V, M1V 3650 K, M5V 3100 K).
+--   Pecaut & Mamajek 2013, ApJS 208:9, dwarf sequence version 2022.04.16: Teff of F2V
+--     6820 K, G2V 5770 K, K2V 5100 K (Kiang names spectral types only for those three).
+--   Barnes 2017, Celest. Mech. Dyn. Astr. 129:509, arXiv:1708.02981, section 2.1: the
+--     constant-phase-lag spin equation; Earth's k2 0.3 and Q 12; Kasting et al. 1993 used
+--     Q 100; initial periods 10 h to 40 d "approximately equally likely".
+--   Tian & Ida 2015, Nature Geoscience 8:177, doi:10.1038/ngeo2372: HZ Earth-mass planets
+--     by water content (ocean, dune, Earth-like) for 0.3, 0.5 and 1.0 solar-mass stars.
+--   Lingam & Loeb 2019, MNRAS 485:5924, arXiv:1901.01270: hosts of 0.2 solar masses or less
+--     may not give enough 400-750 nm photons for Earth-like biospheres.
+--   Sellers et al. 2013, PLoS ONE 8:e78733: Argentinosaurus 83,230 kg.
+--   Witton & Habib 2010, PLoS ONE 5:e13982: 200-250 kg the most reliable upper pterosaur mass.
+
+import std/math (pow, sqrt, log10)
+
+-- ------------------------------------------------------------------ constants (SI)
+
+export pure func gSI() -> float = 6.6743e-11
+export pure func auM() -> float = 1.495978707e+11
+export pure func sunKg() -> float = 1.98847e+30
+export pure func earthKg() -> float = 5.9722e+24
+export pure func earthRadiusM() -> float = 6.371e+06
+export pure func dayS() -> float = 86400.0
+export pure func yearS() -> float = 3.15576e+07
+export pure func solarTeffK() -> float = 5772.0
+
+-- Earth's moment-of-inertia factor (I / M R^2), the radius of gyration squared.
+export pure func earthInertiaFactor() -> float = 0.3307
+
+-- Barnes 2017 section 2.4: the planet's k2 and the modern Earth's Q.
+export pure func planetK2() -> float = 0.3
+export pure func earthQ() -> float = 12.0
+-- Kasting et al. 1993's Q, as Barnes 2017 reports it: the slow end of the plausible range.
+export pure func kastingQ() -> float = 100.0
+-- Barnes 2017 (citing Miguel & Brunini 2010): initial rotation periods, hours.
+export pure func initialPeriodLoH() -> float = 10.0
+export pure func initialPeriodHiH() -> float = 960.0
+
+-- ------------------------------------------------------------------ interpolation
+
+pure func lerp(t: float, xs: [(float, float)]) -> float = match xs {
+  (x, y) :: (nx, ny) :: rest => if t <= x then y else if t <= nx then y + (ny - y) * (t - x) / (nx - x) else lerp(t, (nx, ny) :: rest),
+  [(_, y)] => y,
+  [] => 0.0
+}
+
+export pure func clampF(x: float, lo: float, hi: float) -> float = if x < lo then lo else if x > hi then hi else x
+
+-- ------------------------------------------------------------------ the star's light
+
+-- Stefan-Boltzmann, in suns.
+export pure func luminositySun(teffK: float, rStarSun: float) -> float
+requires { teffK > 0.0, rStarSun > 0.0 }
+ensures { result > 0.0 } {
+  let t = teffK / solarTeffK()
+  rStarSun * rStarSun * t * t * t * t
+}
+
+-- Kiang et al. 2007 Table 2a, the wavelength of peak surface photon flux (nm), the middle
+-- of each column's reported range, at the host's Teff (clamped to the table's ends).
+pure func peakNodes() -> [(float, float)] =
+  [(3100.0, 1043.2), (3650.0, 753.9), (5100.0, 667.2), (5770.0, 677.0), (6820.0, 450.9)]
+
+export pure func peakPhotonNm(teffK: float) -> float
+requires { teffK > 0.0 }
+ensures { result >= 450.0, result <= 1044.0 } {
+  lerp(teffK, peakNodes())
+}
+
+-- Kiang et al. 2007 Table 2a: PAR photon flux at the surface over 400-700 nm, relative to
+-- the Earth's (11.0 x 10^20 photons m^-2 s^-1), for a planet at the Earth-equivalent
+-- insolation of its star.
+pure func visibleNodes() -> [(float, float)] =
+  [(3100.0, 1.5 / 11.0), (3650.0, 6.1 / 11.0), (5100.0, 11.5 / 11.0), (5770.0, 1.0), (6820.0, 16.4 / 11.0)]
+
+export pure func visiblePhotonsRel(teffK: float) -> float
+requires { teffK > 0.0 }
+ensures { result > 0.0 } {
+  lerp(teffK, visibleNodes())
+}
+
+-- The same over 400-1100 nm (23.8 x 10^20 at the Earth).
+pure func nirNodes() -> [(float, float)] =
+  [(3100.0, 16.9 / 23.8), (3650.0, 23.2 / 23.8), (5100.0, 26.3 / 23.8), (5770.0, 1.0), (6820.0, 29.8 / 23.8)]
+
+export pure func nearIrPhotonsRel(teffK: float) -> float
+requires { teffK > 0.0 }
+ensures { result > 0.0 } {
+  lerp(teffK, nirNodes())
+}
+
+-- Lingam & Loeb 2019: at or below 0.2 solar masses the visible photons may not feed an
+-- Earth-like biosphere.
+export pure func visibleStarvedMassSun() -> float = 0.2
+
+-- ------------------------------------------------------------------ the planet
+
+-- Surface gravity in Earth gravities: M / R^2 in Earth units.
+export pure func surfaceGravity(massEarth: float, radiusEarth: float) -> float
+requires { massEarth > 0.0, radiusEarth > 0.0 }
+ensures { result > 0.0 } {
+  massEarth / (radiusEarth * radiusEarth)
+}
+
+-- Air density relative to the Earth's sea level, from the ideal gas law at an Earth-like
+-- mean molecular mass: (P / 1.01325 bar) (288 K / T).
+export pure func airDensityRel(pressureBar: float, surfaceK: float) -> float
+requires { pressureBar >= 0.0, surfaceK > 0.0 }
+ensures { result >= 0.0 } {
+  pressureBar / 1.01325 * 288.0 / surfaceK
+}
+
+-- Kepler's third law: the semi-major axis (AU) of a period (days) about a star (suns).
+export pure func semiMajorAu(periodD: float, mStarSun: float) -> float
+requires { periodD > 0.0, mStarSun > 0.0 }
+ensures { result > 0.0 } {
+  let py = periodD / 365.25
+  pow(mStarSun * py * py, 1.0 / 3.0)
+}
+
+-- ------------------------------------------------------------------ tidal locking
+
+-- Barnes 2017 eq. (2) and (3), the constant-phase-lag model, for a circular orbit with no
+-- obliquity: the spin changes at the constant rate 3 G k2 M*^2 R^3 / (2 M rg^2 Q a^6)
+-- (the orbit's n cancels), so the time to synchronise is |Omega0 - n| over that rate.
+-- Years. The star is a point mass; the planet's rg^2 is Earth's.
+export pure func tidalLockYears(mStarSun: float, aAu: float, massEarth: float, radiusEarth: float, initialPeriodH: float, q: float) -> float
+requires { mStarSun > 0.0, aAu > 0.0, massEarth > 0.0, radiusEarth > 0.0, initialPeriodH > 0.0, q > 0.0 }
+ensures { result >= 0.0 } {
+  let ms = mStarSun * sunKg()
+  let mp = massEarth * earthKg()
+  let r = radiusEarth * earthRadiusM()
+  let a = aAu * auM()
+  let omega0 = 2.0 * 3.141592653589793 / (initialPeriodH * 3600.0)
+  let n = sqrt(gSI() * (ms + mp) / (a * a * a))
+  let rate = 3.0 * gSI() * planetK2() * ms * ms * r * r * r / (2.0 * mp * earthInertiaFactor() * q * a * a * a * a * a * a)
+  let gap = if omega0 > n then omega0 - n else n - omega0
+  gap / rate / yearS()
+}
+
+-- ------------------------------------------------------------------ water
+
+-- Tian & Ida 2015 (standard case): Earth-mass planets in the habitable zone after the
+-- pre-main-sequence, counted as ocean planets (no continents), dune planets (orders of
+-- magnitude less surface water than Earth) and Earth-like water contents:
+-- 0.3 suns 31 / 23 / 1 of 55; 0.5 suns 60 / 220 / 12 of 292; 1.0 sun 91 / 45 / 271 of 407.
+-- Shares interpolated linearly in stellar mass, clamped to the three rows.
+export type WaterShares = { ocean: float, dune: float, earthlike: float }
+
+export pure func waterShares(mStarSun: float) -> WaterShares {
+  let oceanN = [(0.3, 31.0 / 55.0), (0.5, 60.0 / 292.0), (1.0, 91.0 / 407.0)]
+  let duneN = [(0.3, 23.0 / 55.0), (0.5, 220.0 / 292.0), (1.0, 45.0 / 407.0)]
+  let o = lerp(mStarSun, oceanN)
+  let d = lerp(mStarSun, duneN)
+  { ocean: o, dune: d, earthlike: 1.0 - o - d }
+}
+
+-- ------------------------------------------------------------------ bodies
+
+-- Earth's records: the heaviest land animal (Argentinosaurus, Sellers et al. 2013) and the
+-- heaviest flier (giant azhdarchid pterosaurs, Witton & Habib 2010, upper estimate).
+export pure func earthLandRecordKg() -> float = 83230.0
+export pure func earthFlierRecordKg() -> float = 250.0
+
+-- Square-cube law: a leg's stress goes as M g / A, and A as M^(2/3), so at fixed tissue
+-- strength the largest mass goes as g^-3. Anchored to Earth's record.
+export pure func maxLandMassKg(gravity: float) -> float
+requires { gravity > 0.0 }
+ensures { result > 0.0 } {
+  earthLandRecordKg() / (gravity * gravity * gravity)
+}
+
+-- Flight. The induced power to hold a weight up goes as (M g)^(3/2) / sqrt(rho S), and wing
+-- area S as M^(2/3), so needed power goes as M^(7/6) g^(3/2) rho^(-1/2); with power available
+-- in proportion to M the largest flier goes as (sqrt(rho) / g^(3/2))^6 = rho^3 / g^9.
+-- flightIndex is the bracket: 1 on Earth, above 1 where flight is easier.
+export pure func flightIndex(gravity: float, airRel: float) -> float
+requires { gravity > 0.0, airRel >= 0.0 }
+ensures { result >= 0.0 } {
+  sqrt(airRel) / pow(gravity, 1.5)
+}
+
+export pure func maxFlierKg(gravity: float, airRel: float) -> float
+requires { gravity > 0.0, airRel >= 0.0 }
+ensures { result >= 0.0 } {
+  let f = flightIndex(gravity, airRel)
+  let m = earthFlierRecordKg() * f * f * f * f * f * f
+  let cap = maxLandMassKg(gravity)
+  if m > cap then cap else m
+}
+
+-- Orders of magnitude, for buckets.
+export pure func dex(x: float) -> float = if x > 0.0 then log10(x) else 0.0 - 99.0
