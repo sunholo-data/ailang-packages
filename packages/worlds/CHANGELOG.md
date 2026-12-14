@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.4.0
+
+The literature's uncertainty as a set of universes, learning from what is seen,
+and prediction across many universes at once. Additive: every 0.3.1 export
+returns the same bits (baseline's life quantile now calls the newly exported
+`lifeOfDex` with the same operations; `unchanged_probe_test` and every 0.3.1
+test pass unchanged). For a ship (or any reasoner) that must not know which
+universe it is in: its chances start from the priors, not from one draw.
+
+New module `ensemble`:
+
+- `priorNodes(baseline, grid)`: the four dialled priors (the abiogenesis rate
+  model for life; log-uniform minds, tech, lifetime) as a fixed, weighted set
+  of universes, the same for every caller and seed. Minds, tech and lifetime are
+  Gauss-Legendre in the prior quantile (minds split at the kink where complex
+  life saturates); life is Gauss-Legendre in log10(lambda V t) on panels
+  weighted by the Normal density, with one node per tail at the tail's median
+  quantile. Every node is a `selection.drawParams` draw with the node's fLife.
+  `defaultGrid()` is 1,080 universes; `finerGrid` halves every life panel and
+  doubles every count. `gaussLegendre(n)` (Newton on P_n, checked against the
+  published 16-point table to 1e-15) and `normalMass` are exported.
+- `reweigh(nodes, logLik)`: Bayes over the universes, scaled so thousands of
+  observations cannot underflow; `-inf` (impossible) removes a node.
+  `BadLikelihood`, `NoWeightLeft`.
+- `meanOver`, `mixVectors`: expectations and the predictive law over nodes.
+
+`epoch_statistics.stateShares(params)`: the eight states' shares at epoch 0
+(the prior a ship holds about a world it knows nothing about, in one universe).
+It is the formula the Stapledon game carried as `evidence.priorOf`, moved here
+so the package is its one copy.
+
+`propagate.propagateEach(parts, years)` is `propagateExact` on every
+(belief, params) part, bit for bit (tested on all 1,080 default universes at
+0, 37, 512.5 and 2e5 years), computing the rows that depend only on the times
+once per distinct lifetime; `propagateMixture(parts, years)` is their weighted
+mean: the prediction of a belief held across many universes.
+
+Measured (default grid, 1,080 universes; finer grid, 29,376):
+
+| Quantity | default | finer | closed form |
+|---|---|---|---|
+| E[fLife] | 0.50196 | 0.50200 | 0.5020 |
+| E[fMinds] | 0.14458 | 0.14462 | 0.1446 |
+| E[fTech] | 0.21442 | 0.21498 | 0.2150 |
+| E[lifetime] yr | 7.2362e6 | 7.2382e6 | 7.238e6 |
+| predictive sterile | 0.49790 | 0.49800 | |
+| predictive microbial | 0.26296 | 0.26272 | |
+| predictive complex | 0.23717 | 0.23731 | |
+| predictive technological | 2.2526e-5 (1 in 44,393) | 2.2594e-5 (1 in 44,260) | |
+| P(no technological world now among 4e10 habitable-zone worlds) | 0.4900 | 0.4888 | |
+
+The last row is this baseline's version of Sandberg, Drexler & Ord's headline
+(arXiv:1806.02404, s3.2: P(N < 1) = 52 % in the Milky Way with lifetimes to
+1e10 yr and uncertain astrophysics; this baseline caps lifetime at 1e8 and fixes
+the astrophysics). Learning, as tested: one world found living lifts the
+chance of life at the next from 0.50 to 0.993; twenty found sterile drop it to
+3e-4; one found technological lifts the chance of minds at another from
+2.25e-5 to 2.3e-3, with the mean lifetime from 7.2e6 to 4.9e7 years.
+
 ## 0.3.1
 
 Fix: builds on AILANG 1.0. Published 0.3.0 imported `nth_or` and `abs_Float`, pre-1.0

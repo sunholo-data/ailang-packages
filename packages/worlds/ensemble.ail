@@ -1,0 +1,199 @@
+module sunholo/worlds/ensemble
+-- What can be known about a universe before anything in it is seen, and how
+-- what is seen changes it. Pure; no RNG.
+--
+-- THE PRIOR is the literature's uncertainty over the four unmeasured
+-- parameters, exactly as baseline states it: the abiogenesis rate model for
+-- life (x = log10(lambda V t) ~ Normal(0, 50^2), fLife = 1 - exp(-10^x);
+-- Sandberg, Drexler & Ord 2018, arXiv:1806.02404, s3.1.1), log-uniform minds,
+-- tech and lifetime. It is held as a fixed, weighted set of universes (Nodes):
+-- a product quadrature, the same for every caller and every seed. Each node's
+-- parameters are a draw the package itself would make (selection.drawParams
+-- at the node's minds, tech and lifetime quantiles, with the node's fLife), so
+-- every node goes through history, epoch_statistics and propagate unchanged.
+--
+--   minds, tech, lifetime   Gauss-Legendre in the prior's quantile u on [0,1]:
+--                           value quantileOf(prior, u_i), weight w_i/2. The
+--                           integrands are smooth in u (exponentials of u).
+--   life                    Gauss-Legendre in x on each panel between the
+--                           grid's edges (in dex), weighted by the Normal
+--                           density; below the first edge and above the last
+--                           one node each, holding the tail's whole mass, at
+--                           the tail's median quantile. With the default
+--                           edges -30 and 2: below, fLife < 1e-30 (no galaxy
+--                           of 1e11 stars holds a second living world); above,
+--                           fLife is exactly 1 at float64. A panel's and a
+--                           tail's mass is the Normal integral by 16-point
+--                           Gauss-Legendre (error far below 1e-12 for panels
+--                           under 0.7 sigma wide); the tails are 1/2 minus it.
+--
+-- The quadrature is a numerical choice, not a prior: halving every panel and
+-- doubling every count (finer) moves the predictive state shares by the
+-- amount ensemble_test measures and states.
+--
+-- LEARNING. Worlds are independent given the universe, so a set of
+-- observations multiplies each node's weight by the probability it gives
+-- them (reweigh, from log-likelihoods; the caller computes them, e.g. the sum
+-- over states of stateShares x the evidence). A belief about one world is
+-- then the weighted mixture over nodes of that node's posterior, and its
+-- prediction propagate.propagateMixture. A finding at one world changes the
+-- weights, and so the chances, at every other world: the correlation through
+-- the shared parameters that a single prior vector cannot carry.
+--
+-- What it is not: the mean over nodes is not a universe. Means and medians
+-- differ by orders of magnitude here (lifetime: median 1e5 yr, mean 7.2e6).
+import ./baseline (Factor,Prior,LogUniform,Fixed,AbiogenesisRate,quantileOf,abiogenesisSigmaDex,lifeOfDex)
+import ./dial (Params)
+import ./selection (SelectionError,BadGrid,BadBaseline,UnsupportedPrior,drawParams)
+import std/result (Result,Ok,Err)
+import std/option (Option,Some,None)
+import std/math (exp,log,sqrt,cos,absFloat,intToFloat)
+import std/list (map,foldl,flatMap,length,nthOr,range,zipWith)
+
+-- One universe and its weight. Weights of a node set sum to 1.
+export type Node = {weight:float,params:Params}
+-- lifeEdgesDex: ascending panel edges in x (at least two); lifePerPanel: Gauss
+-- nodes per life panel; minds: Gauss nodes either side of the complex kink;
+-- tech, lifetime: Gauss nodes per factor. Each count is 1..32.
+export type Grid = {lifeEdgesDex:[float],lifePerPanel:int,minds:int,tech:int,lifetime:int}
+export type EnsembleError = BadLikelihood | NoWeightLeft deriving (Eq)
+
+-- 1,080 universes: life 2 tails + 8 panels x 1, minds 3 either side of the
+-- complex kink, tech 3, lifetime 6. The edges are densest where fLife turns
+-- (0 dex is one abiogenesis per planet's habitable span).
+export pure func defaultGrid() -> Grid =
+ {lifeEdgesDex:[-30.0,-12.0,-6.0,-3.0,-2.0,-1.0,0.0,1.0,2.0],lifePerPanel:1,minds:3,tech:3,lifetime:6}
+-- Every life panel halved, every count doubled: the convergence check.
+export pure func finerGrid(g:Grid) -> Grid =
+ {lifeEdgesDex:halve(g.lifeEdgesDex),lifePerPanel:2*g.lifePerPanel,minds:2*g.minds,tech:2*g.tech,lifetime:2*g.lifetime}
+pure func halve(es:[float]) -> [float] = match es {
+ [] => [],
+ a::rest => match rest {[] => [a], b::_ => a::((a+b)/2.0)::halve(rest)}
+}
+
+-- ---- Gauss-Legendre ---------------------------------------------------------------
+pure func legendre(n:int,x:float) -> (float,float) {
+ let pq=foldl(\acc k. match acc {(p0,p1) => (p1,((2.0*intToFloat(k)+1.0)*x*p1-intToFloat(k)*p0)/(intToFloat(k)+1.0))},(1.0,x),range(1,n));
+ match pq {(pnm1,pn) => (pn,intToFloat(n)*(x*pn-pnm1)/(x*x-1.0))}
+}
+pure func newton(n:int,x:float,k:int) -> float =
+ if k<=0 then x else match legendre(n,x) {(p,dp) => newton(n,x-p/dp,k-1)}
+pure func pi() -> float = 3.141592653589793
+-- The n-point rule on [-1,1], nodes ascending, as (node, weight). Roots of P_n
+-- by 40 Newton steps from Tricomi's start, weights 2/((1-x^2) P_n'(x)^2).
+-- n = 1 is the midpoint (0, 2).
+export pure func gaussLegendre(n:int) -> [(float,float)] =
+ if n<=1 then [(0.0,2.0)] else map(\i. {
+  let x=newton(n,cos(pi()*(intToFloat(n-i)-0.25)/(intToFloat(n)+0.5)),40);
+  match legendre(n,x) {(p,dp) => (x,2.0/((1.0-x*x)*dp*dp))}
+ },range(0,n))
+
+-- ---- the life factor -------------------------------------------------------------
+pure func density(x:float,sigma:float) -> float = exp(0.0-0.5*(x/sigma)*(x/sigma))/(sigma*sqrt(2.0*pi()))
+-- The Normal(0, sigma^2) mass on [a, b] (signed), 16-point Gauss-Legendre.
+export pure func normalMass(a:float,b:float,sigma:float) -> float {
+ let h=(b-a)/2.0;
+ let m=(a+b)/2.0;
+ h*foldl(\acc nw. match nw {(t,w) => acc+w*density(m+h*t,sigma)},0.0,gaussLegendre(16))
+}
+-- (weight, fLife) for every life node, low x first.
+-- The panel's nodes, their weights scaled to the panel's 16-point mass so the
+-- life weights sum to 1 (to rounding) whatever the count per panel.
+pure func lifePanel(a:float,b:float,n:int,sigma:float) -> [(float,float)] {
+ let h=(b-a)/2.0;
+ let m=(a+b)/2.0;
+ let raw=map(\nw. match nw {(t,w) => {let x=m+h*t; (h*w*density(x,sigma),lifeOfDex(x))}},gaussLegendre(n));
+ let k=normalMass(a,b,sigma)/foldl(\acc wf. match wf {(w,f) => acc+w},0.0,raw);
+ map(\wf. match wf {(w,f) => (w*k,f)},raw)
+}
+pure func panels(es:[float],n:int,sigma:float) -> [(float,float)] = match es {
+ [] => [],
+ a::rest => match rest {[] => [], b::_ => lifePanel(a,b,n,sigma)++panels(rest,n,sigma)}
+}
+pure func lastOf(es:[float]) -> float = nthOr(es,length(es)-1,0.0)
+pure func ascending(es:[float]) -> bool = match es {
+ [] => true,
+ a::rest => match rest {[] => true, b::_ => a<b && ascending(rest)}
+}
+export pure func lifeNodes(g:Grid) -> Result[[(float,float)],SelectionError] =
+ if length(g.lifeEdgesDex)<2 || not ascending(g.lifeEdgesDex) || g.lifePerPanel<1 || g.lifePerPanel>32 then Err(BadGrid) else {
+  let sigma=abiogenesisSigmaDex();
+  let lo=nthOr(g.lifeEdgesDex,0,0.0);
+  let hi=lastOf(g.lifeEdgesDex);
+  let below=0.5-normalMass(lo,0.0,sigma);
+  let above=0.5-normalMass(0.0,hi,sigma);
+  Ok([(below,quantileOf(AbiogenesisRate,below/2.0))]++panels(g.lifeEdgesDex,g.lifePerPanel,sigma)++[(above,quantileOf(AbiogenesisRate,1.0-above/2.0))])
+ }
+
+-- ---- the product ------------------------------------------------------------------
+pure func find(b:[Factor],key:string) -> Option[Prior] = match b {
+ [] => None,
+ f::rest => if f.key==key then Some(f.prior) else find(rest,key)
+}
+pure func isLogUniform(p:Option[Prior]) -> bool = match p {Some(LogUniform(lo,hi)) => true, _ => false}
+pure func isRate(p:Option[Prior]) -> bool = match p {Some(AbiogenesisRate) => true, _ => false}
+-- (weight, u) on [a,b] within [0,1].
+pure func rangeRule(n:int,a:float,b:float) -> [(float,float)] =
+ map(\nw. match nw {(t,w) => (w*(b-a)/2.0,(a+b)/2.0+(b-a)/2.0*t)},gaussLegendre(n))
+pure func unitRule(n:int) -> [(float,float)] = rangeRule(n,0.0,1.0)
+-- Minds: complex life follows minds and saturates at 1 (dial.applyDial,
+-- selection.drawParams), a kink in every share. The rule is split there: n
+-- nodes below the kink's quantile and n above (one panel of n if it lies
+-- outside (0,1)).
+pure func mindsRule(b:[Factor],n:int) -> [(float,float)] = match (find(b,"minds"),find(b,"complex")) {
+ (Some(LogUniform(lo,hi)),Some(Fixed(c))) => {
+  let med=quantileOf(LogUniform(lo,hi),0.5);
+  let kink=log(med/c/lo)/log(hi/lo);
+  if kink>0.0 && kink<1.0 then rangeRule(n,0.0,kink)++rangeRule(n,kink,1.0) else unitRule(n)
+ },
+ _ => unitRule(n)
+}
+pure func okCount(n:int) -> bool = n>=1 && n<=32
+pure func nodeOf(b:[Factor],w:float,fLife:float,um:float,ut:float,ul:float) -> Result[Node,SelectionError] =
+ match drawParams(b,[0.5,um,ut,ul]) {Err(e) => Err(e), Ok(p) => Ok({weight:w,params:{p | fLife:fLife}})}
+pure func collect(rs:[Result[Node,SelectionError]],acc:[Node]) -> Result[[Node],SelectionError] = match rs {
+ [] => Ok(acc),
+ r::rest => match r {Err(e) => Err(e), Ok(n) => collect(rest,acc++[n])}
+}
+-- The baseline's four dialled priors as weighted universes, life outermost,
+-- then minds, tech, lifetime. UnsupportedPrior unless life is the rate model
+-- and minds, tech and lifetime are log-uniform; BadGrid for a count outside
+-- 1..32 or edges that do not ascend.
+export pure func priorNodes(b:[Factor],g:Grid) -> Result[[Node],SelectionError] =
+ if not (isRate(find(b,"life")) && isLogUniform(find(b,"minds")) && isLogUniform(find(b,"tech")) && isLogUniform(find(b,"lifetime"))) then Err(UnsupportedPrior)
+ else if not (okCount(g.minds) && okCount(g.tech) && okCount(g.lifetime)) then Err(BadGrid)
+ else match lifeNodes(g) {
+  Err(e) => Err(e),
+  Ok(life) => collect(flatMap(\l. match l {(wl,fl) =>
+   flatMap(\m. match m {(wm,um) =>
+    flatMap(\t. match t {(wt,ut) =>
+     map(\y. match y {(wy,uy) => nodeOf(b,wl*wm*wt*wy,fl,um,ut,uy)},unitRule(g.lifetime))
+    },unitRule(g.tech))
+   },mindsRule(b,g.minds))
+  },life),[])
+ }
+
+-- ---- using it ----------------------------------------------------------------------
+-- sum_k w_k f(params_k).
+export pure func meanOver(nodes:[Node],f:Params -> float) -> float = foldl(\acc n. acc+n.weight*f(n.params),0.0,nodes)
+-- sum_k w_k v_k for a vector per node (e.g. stateShares): the predictive law.
+export pure func mixVectors(nodes:[Node],vs:[[float]]) -> [float] = match zipWith(\n v. map(\x. n.weight*x,v),nodes,vs) {
+ [] => [],
+ first::rest => foldl(\acc v. zipWith(\a x. a+x,acc,v),first,rest)
+}
+pure func finiteOrMinusInf(x:float) -> bool = x==x && x<1e308
+-- Bayes over the nodes: new weight proportional to weight x exp(logLik). A
+-- log-likelihood of -infinity (impossible) is allowed and gives weight 0;
+-- NaN, +infinity or a list of the wrong length is BadLikelihood, and when no
+-- weight is left (every node made impossible) NoWeightLeft. Scaled by the
+-- largest term first, so thousands of observations cannot underflow.
+export pure func reweigh(nodes:[Node],logLik:[float]) -> Result[[Node],EnsembleError] =
+ if length(logLik)!=length(nodes) || not foldl(\ok x. ok && finiteOrMinusInf(x),true,logLik) then Err(BadLikelihood) else {
+  let terms=zipWith(\n l. if n.weight>0.0 && l> -1e308 then log(n.weight)+l else -1e308,nodes,logLik);
+  let top=foldl(\a x. if x>a then x else a,-1e308,terms);
+  if not (top> -1e308) then Err(NoWeightLeft) else {
+   let raw=map(\x. if x> -1e308 then exp(x-top) else 0.0,terms);
+   let s=foldl(\a x. a+x,0.0,raw);
+   Ok(zipWith(\n r. {n | weight:r/s},nodes,raw))
+  }
+ }
