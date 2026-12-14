@@ -59,7 +59,10 @@ signal is noise or interference. `thermalFalseAlarm(snr, searchTrials(...))`,
 Breakthrough Listen), `referenceWindowFraction()` (a re-observation within
 +-2 kHz of 800 MHz), `narrowbandLogLr(looks, ...)` and `referenceLogLr(looks,
 threshold)`. A first detection at SNR 10 is worth a likelihood ratio of 2,769;
-a confirmation in its window, 1.5e12; a hint (SNR 5) nothing.
+a confirmation in its window, 1.5e12; a hint (SNR 5) nothing. `belief` weighs a
+miss against `searchThresholdSnr()`, S/N 10 (Price et al. 2020): a re-look that
+would have reached SNR 10 only halves a candidate, one that would have reached
+20 rules it out (OB-165, OB-167).
 
 **Belief (`belief`, a game model):** `posterior(prior, host, observations)` is
 Bayes over the eight planet states. `likelihood(signal, host, state)` is the
@@ -170,7 +173,9 @@ Validate inputs yourself. The cases that matter:
   unrelated hit at the same world is no evidence either way, so leave it out.
   For a miss, `snr` is the SNR the look would have reached on the signal seen
   before (a persistent transmitter at that flux): a non-repeat at a reachable
-  SNR makes the candidate fall back. A miss at SNR 0 says nothing.
+  SNR makes the candidate fall back. A miss at SNR 0 says nothing. Record a
+  narrowband detection only at S/N 10 or more (`searchThresholdSnr`): below it
+  the reference search's own noise makes it worthless (OB-152..OB-155).
 - `belief` does not import `sunholo/worlds`. Its `State` has the same
   constructor names; import one set of constructors and map by `stateIndex`.
 - `posterior`'s `movedMost` is an index into the list you gave (−1 if nothing
@@ -222,7 +227,7 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   the printed value; and the band integral against Simpson's rule.
 - `ladder_test.ail`: rows OB-119..OB-150 (dwell, track, on-signal time, coded
   reach, crossings, the scanning beacon).
-- `seti_test.ail`: rows OB-151..OB-166 (trials, false alarms, the interference
+- `seti_test.ail`: rows OB-151..OB-167 (trials, false alarms, the interference
   rate, the confirmation window, the likelihood ratios and the posteriors they
   give), the normal tail against known values, order independence.
 - `belief_test.ail`: the posterior sums to 1, no observations return the

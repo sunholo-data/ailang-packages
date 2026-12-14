@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1
+
+Fix (stapledons-godot R3-LOOP-LAB §1.3, the loop kernel's confirmation looks).
+
+- `belief`: a narrowband miss is weighed against the reference search's own threshold, S/N 10
+  (new `seti.searchThresholdSnr`, Price et al. 2020), not the hint (SNR 5). With 2.5e11 trials a
+  hint is inside the search's noise (OB-152), so a search cannot use it as its threshold, and a
+  caller that records hits at 10 must weigh misses at 10. A candidate not seen again where the
+  re-look would have reached SNR 10 now halves (OB-165: 0.05454 from a 1 in 24,000 prior; 0.3.0
+  gave 3.307e-8); where it would have reached 20 it falls to 8.792e-25 (new OB-167). OB-166 is
+  now a miss at reachable SNR 5 against 10 (0.9999997). Detections are weighed as in 0.3.0.
+- `belief.observationLikelihood`: a narrowband miss's P(look | there) was Q(thr - y), the chance
+  of a detection; it is now Q(y - thr), the chance of a miss. `posterior` was not affected (it
+  reads `seti.lookTerm`, which had it right).
+
 ## 0.3.0
 
 Breaking (minor bump on 0.x; stapledons-godot R3-LOOP-LAB, "hearing and believing", ledger
