@@ -102,7 +102,10 @@ runtime assertions, not proofs. Celestial has no further dependencies.
 
 - `propagate` (0.2.0; 0.4.0 adds `propagateEach(parts, years)`, `propagateExact`
   on every (belief, params) part bit for bit with rows shared per lifetime, and
-  `propagateMixture(parts, years)`, their weighted mean): the prediction at arrival. `Belief` is a record of eight
+  `propagateMixture(parts, years)`, their weighted mean; 0.5.0 adds
+  `mixtureGroups(parts)` and `propagateGroups(groups, evidence, years)`: the same
+  prediction with the parts collapsed per lifetime and any world's per-state
+  evidence applied, at the cost of one row set per lifetime): the prediction at arrival. `Belief` is a record of eight
   probabilities (`sterile`, `microbial`, `complex`, `preTech`, `technological`,
   `remnant`, `transcended`, `ecocide`); `certain(state)`, `probabilityOf`,
   `validBelief` (non-negative, sum within 1e-9 of 1). Time is in years.
@@ -177,7 +180,8 @@ runtime assertions, not proofs. Celestial has no further dependencies.
   everything seen; worlds are independent given the universe, so the
   log-likelihoods of several worlds add), and `propagate.propagateMixture` with
   one part per node (weight, that node's posterior, its params) for the
-  prediction at arrival. **The mean over nodes is not a universe**: never pass
+  prediction at arrival, or, for many worlds, `mixtureGroups` once over
+  (weight, stateShares, params) and `propagateGroups(groups, evidence, years)` per world. **The mean over nodes is not a universe**: never pass
   mean parameters to `propagateExact` or `historyOf`; mix the results instead.
   The nodes are a numerical rule, not a prior of their own: the prior is the
   baseline's. A sample of worlds chosen for their state (only the living ones,

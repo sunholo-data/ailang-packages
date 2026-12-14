@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+
+A mixture's prediction, prepared once and cheap for every world. Additive;
+0.4.0 outputs unchanged (`priorNodes` returns the same 1,080 nodes byte for
+byte, now three times faster: the minds-tech-lifetime draws are made once and
+shared by every life node, and the node list is no longer built by repeated
+appends).
+
+`propagate` gains `MixtureGroup`, `mixtureGroups(parts)` and
+`propagateGroups(groups, evidence, years)`. The parts of a mixture that share
+their times (lifetime, window, trace persistence) share every kernel row but
+the one from Complex, which is affine in the emergence rate; so they collapse
+to their summed belief mass and the Complex-weighted mean rate. Reweighting
+every part by a per-state likelihood (Bayes inside each universe) multiplies
+each group's mass by it, state by state, so one prepared set of groups (six for
+the default grid) predicts any world from its evidence. Tested equal to
+`propagateMixture` over all 1,080 default universes to 1e-12 per state, with
+and without evidence, at 0, 37, 512.5 and 2e5 years. A world's prediction
+costs six row sets instead of 1,080 propagations.
+
 ## 0.4.0
 
 The literature's uncertainty as a set of universes, learning from what is seen,

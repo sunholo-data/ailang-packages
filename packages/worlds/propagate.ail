@@ -447,3 +447,71 @@ export pure func propagateMixture(parts:[(float,Belief,Params)],years:float) -> 
   }
  }
 }
+
+-- ---- 0.5.0: a mixture prepared once, predicted cheaply ---------------------------------
+-- A mixture's prediction is linear in its parts, and within a set of parts that share their
+-- times (lifetime, window, trace persistence) every kernel row is shared except the one from
+-- Complex, which is affine in the emergence rate (fromComplex: every share is the rate times a
+-- rate-free piece, the stay share one minus their sum). So the parts of one group collapse to
+-- their summed belief mass (sum of weight x belief, unnormalised) and the Complex-mass-weighted
+-- mean emergence rate: one row set per group whatever the number of parts. Exact (to rounding)
+-- while each part's Complex row is a probability vector, which it is inside exactDomain.
+--
+-- Evidence: reweighting every part's belief by a likelihood per state (Bayes in each universe,
+-- the part weights scaled by each universe's marginal likelihood) multiplies every group's mass
+-- by that likelihood, state by state. So one prepared set of groups gives the prediction for any
+-- world's evidence: propagateGroups(groups, evidence, years). With evidence all ones it is
+-- propagateMixture's prediction (to rounding).
+export type MixtureGroup = {params:Params,mass:[float],complexRate:float}
+pure func addMass(g:MixtureGroup,w:float,b:Belief,p:Params) -> MixtureGroup {
+ let v=toList(b);
+ let c=w*b.complex;
+ let total=nthOr(g.mass,2,0.0)+c;
+ {params:g.params,mass:zipWith(\m x. m+w*x,g.mass,v),
+  complexRate:if total>0.0 then (g.complexRate*nthOr(g.mass,2,0.0)+c*emergenceRate(p))/total else g.complexRate}
+}
+pure func sameGroup(p:Params,q:Params) -> bool =
+ p.lifetimeYr==q.lifetimeYr && p.windowYr==q.windowYr && p.remnantLoYr==q.remnantLoYr && p.remnantHiYr==q.remnantHiYr
+pure func intoGroups(gs:[MixtureGroup],w:float,b:Belief,p:Params) -> [MixtureGroup] = match gs {
+ [] => [addMass({params:p,mass:[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],complexRate:emergenceRate(p)},w,b,p)],
+ g::rest => if sameGroup(g.params,p) then addMass(g,w,b,p)::rest else g::intoGroups(rest,w,b,p)
+}
+-- The parts (weight, belief, params) gathered by their times, in first-seen order. Weights
+-- non-negative and finite, beliefs valid, params valid (InvalidBelief / InvalidParams).
+export pure func mixtureGroups(parts:[(float,Belief,Params)]) -> Result[[MixtureGroup],PredictionError] =
+ if not foldl(\ok t. ok && (match t {(w,b,p) => w>=0.0 && w<=1e300}),true,parts) then Err(InvalidBelief)
+ else if not foldl(\ok t. ok && (match t {(w,b,p) => validBelief(b)}),true,parts) then Err(InvalidBelief)
+ else if not foldl(\ok t. ok && (match t {(w,b,p) => validParams(p)}),true,parts) then Err(InvalidParams)
+ else Ok(foldl(\gs t. match t {(w,b,p) => intoGroups(gs,w,b,p)},[],parts))
+-- One group's rows `years` on, from its shared times and its mean emergence rate.
+pure func groupRows(g:MixtureGroup,x:float,mass:[float]) -> Result[[[float]],PredictionError] {
+ let p=g.params;
+ let s=sharedOf(p,x);
+ let c=if nthOr(mass,2,0.0)>0.0 then toList(fromList(ended(g.complexRate*s.cxBegun,g.complexRate*s.cxPre,g.complexRate*s.cxEnded,g.complexRate*collapseShare()*s.cxTrace,Complex))) else unitRow(2);
+ let rem=match s.rem {Some(r) => Ok(rowIf(nthOr(mass,5,0.0),5,r)), None => if nthOr(mass,5,0.0)>0.0 then Err(SeenImpossible) else Ok(unitRow(5))};
+ match rem {
+  Err(e) => Err(e),
+  Ok(r) => Ok([unitRow(0),unitRow(1),c,rowIf(nthOr(mass,3,0.0),3,s.pre),rowIf(nthOr(mass,4,0.0),4,s.tech),r,unitRow(6),unitRow(7)])
+ }
+}
+-- The prediction, `years` on, of the mixture the groups hold with every part's belief
+-- reweighted by `evidence` (eight non-negative likelihoods, one per state; all ones for none),
+-- normalised. InvalidBelief if the evidence leaves no mass; the domain errors of
+-- propagateExact otherwise.
+export pure func propagateGroups(groups:[MixtureGroup],evidence:[float],years:float) -> Result[Belief,PredictionError] =
+ if not validYears(years) then Err(InvalidYears)
+ else if length(evidence)!=8 || not foldl(\ok e. ok && e>=0.0 && e<=1e300,true,evidence) then Err(InvalidBelief)
+ else if not foldl(\ok g. ok && exactDomain(g.params,years),true,groups) then Err(OutsideExactDomain)
+ else {
+  let parts=map(\g. (g,zipWith(\m e. m*e,g.mass,evidence)),groups);
+  let total=foldl(\a ge. match ge {(g,m) => a+total(m)},0.0,parts);
+  if not (total>0.0 && total<=1e300) then Err(InvalidBelief)
+  else if years==0.0 then Ok(fromList(map(\x. x/total,foldl(\a ge. match ge {(g,m) => zipWith(\u v. u+v,a,m)},[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],parts))))
+  else {
+   let rows=map(\ge. match ge {(g,m) => match groupRows(g,years,m) {Ok(r) => Ok(map(\j. dot(m,column(r,j)),range(0,8))), Err(e) => Err(e)}},parts);
+   match foldl(\acc r. match (acc,r) {(Ok(a),Ok(v)) => Ok(zipWith(\u w. u+w,a,v)), (Err(e),_) => Err(e), (_,Err(e)) => Err(e)},Ok([0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]),rows) {
+    Err(e) => Err(e),
+    Ok(v) => Ok(fromList(map(\x. x/total,v)))
+   }
+  }
+ }
