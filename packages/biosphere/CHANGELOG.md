@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+Eyes follow the star's own light. 0.1.0 put an eye's peak at the surface peak photon flux,
+which on Earth is about 677 nm, while the human eye peaks at 555 nm. The eye now sits at the
+human eye's ratio to its star's Wien peak (555.17 nm in vacuum, the candela's 540 THz, over the
+Sun's 502 nm; design, anchored to Earth): `physics.wienPeakNm`, `physics.humanPhotopicPeakNm`,
+`traits.visionPeakNm`. The `vision` trait and `visionNm` change; the content key does not (vision
+is not a bucket). Every other trait is unchanged for the same inputs.
+
 ## 0.1.0
 
 First release: seeded biospheres for living worlds (Stapledon's Voyage ledger D-194).
