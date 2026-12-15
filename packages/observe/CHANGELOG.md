@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0
+
+Feature (stapledons-godot R3-LOOP-LAB §1.6; ledger D-196, Mark 2026-12-15: "a black hole is the
+galaxy's observatory"). New functions in `survey`; nothing existing changes. Check values pinned as
+proposed rows OB-210..OB-213.
+
+- **Hovering and circling.** The lens's gain does not depend on where along the focal line the
+  telescope sits, so a ship need not fall: `hoverAccelMs2`, `hoverDvPerDayMs` (OB-210: 10 M☉ at
+  2.688 AU, 8.205e-3 m/s², 708.9 m/s a day, 2.365e-6 kg a day for 1 kg of effective mass through
+  `photonDriveMassKg`), `circularSpeedMs`, `orbitPeriodS`, `planeChangeDvMs` (OB-211: 57.45 km/s,
+  1.394 years; 90 degrees, 81.24 km/s, 2.710e-4 kg).
+- **Hops at a chosen speed.** `hopMassKg(mEff, beta)` = mEff 2 atanh(beta) (accelerate and brake;
+  OB-212: 0.02000 kg at 0.01 c, 2.966 kg at 0.902 c), `hopTimeS(L, beta)` = L / (beta c).
+- **Tours too long to order.** `nnTourLengthEstimate(r, n)` = 0.8905 sqrt(4 pi r² n) + 2 r:
+  Beardwood, Halton & Hammersley 1959's 0.7124 (Percus & Martin 1996) for the shortest tour of n
+  uniform points, 25 % more for nearest neighbour (Johnson & McGeoch 1997). OB-212: 46,036 and
+  1,339,732 stops on the 2.688 AU sphere, about 1,826 and 9,828 AU. An estimate, labelled.
+- **Pointing at an unknown orbit.** `orbitImageRadiusM` = a z / z0 (OB-213: 1 AU at 30 pc maps
+  14,600 km out at 603.9 AU); `offImageDwellS`: off its image the planet's light falls as the
+  point-spread envelope, 1/rho, so a corona-limited lens needs (thr 2 rho / (S R))² seconds (the Sun,
+  a habitable zone to 1.67 AU at 30 pc: 4.858 years) and a dark one thr² 2 rho / (S² R) (the hole,
+  100 ly out: 0.009390 s). The parent star's light is assumed masked by its place on the ring
+  (Turyshev et al. 2018).
+
 ## 0.5.0
 
 Feature (stapledons-godot R3-LOOP-LAB §1.6; ledger D-196, Mark 2026-12-15: a deep lens survey that
