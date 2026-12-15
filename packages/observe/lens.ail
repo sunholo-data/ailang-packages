@@ -112,13 +112,14 @@ export pure func focusAtImpactM(radiusM: float, gmM3S2: float, bOverR: float) ->
 -- ---------- amplification ----------
 
 -- The gain on the focal line for a point source: (4 pi^2 r_g / lambda) /
--- (1 - exp(-4 pi^2 r_g / lambda)). Independent of the distance along the line.
+-- (1 - exp(-4 pi^2 r_g / lambda)). Independent of the distance along the line. Below a = 1e-6 the
+-- series 1 + a/2 (from 0.5.0: 1 - exp(-a) rounds to 0 for a below about 1e-16, which gave 0/0).
 export pure func onAxisGain(gmM3S2: float, lambdaM: float) -> float
   requires { gmM3S2 > 0.0, lambdaM > 0.0 }
   ensures { result >= 1.0 }
 {
   let a = 4.0 * pi() * pi() * schwarzschildRadiusM(gmM3S2) / lambdaM;
-  if a > 700.0 then a else a / (1.0 - exp(0.0 - a))
+  if a > 700.0 then a else if a < 0.000001 then 1.0 + a / 2.0 else a / (1.0 - exp(0.0 - a))
 }
 
 -- Bessel functions of the first kind, orders 0 and 1: the rational and
@@ -365,4 +366,118 @@ export pure func lensedLookSnr(distanceM: float, apertureM: float, seconds: floa
 {
   let r = referenceLensedDistanceM() / distanceM;
   referenceLensedSnrPerRootS() * fluxRelEarthTwin * gainRelSun * r * r * pow(apertureM, 1.5) * sqrt(seconds)
+}
+
+-- ---------- the corona as the noise, and the dark lens's photons (from 0.5.0) ----------
+--
+-- lensedLookSnr above scales Turyshev et al. 2018's "spectroscopic SNR (10^3 in 1 sec)": the
+-- planet's own photon noise for a planet averaged over a 1 m aperture as if it were a point
+-- (their "9.2 mag object"). Turyshev & Toth 2020 (PRD 102, 024038; arXiv:2002.06492, §V.E-F,
+-- Appendix A) treat the planet as the extended source it is (its image at 650 AU is 1.34 km
+-- across for an Earth at 30 pc) and count the light of the solar corona inside the Einstein
+-- ring's lambda/d annulus, which they call "the dominant source of noise" (Eq. 124-126):
+--
+--   Q_blur = 8.01e4 eps (d / 1 m)^2 (650 AU / z)^(1/2) (30 pc / z0) (lambda / 1 um) photons/s  (121)
+--   Q_cor  = 2.29e9 [1 + 0.79 (650 AU / z)^5.1 + 0.05 (z / 650 AU)^2.65]
+--                 (d / 1 m) (650 AU / z)^4.4 (lambda / 1 um)^2 photons/s                        (125)
+--   SNR_C  = Q_blur / sqrt(Q_cor) = 1.68 eps / sqrt([...]) (d / 1 m)^(3/2) (30 pc / z0)
+--                 (z / 650 AU)^1.7 sqrt(t / 1 s)                                               (126)
+--
+-- eps = 1 at the centre of the image (their Eq. 53, (2/pi) E[0]). The signal is the whole
+-- planet's blur, so it scales as the planet's radius times its surface brightness, not its
+-- area. SNR_C is about 1.24 per root second for 1 m at 650 AU and 30 pc: 800 times below the
+-- 2018 figure. coronaLimitedSnrPerRootS is SNR_C; lensedLookSnr is kept, unchanged.
+--
+-- Another star's corona is not measured. starCoronaSnrPerRootS assumes it is the Sun's, the
+-- same profile in units of the star's own disc brightness against impact parameter in stellar
+-- radii (an assumption, labelled). At the same impact parameter u = b / R the corona's
+-- photons in the annulus scale as B_star (R / z) and the blur as u (R / z), so the S/N scales
+-- as sqrt(R / z) / sqrt(B_star); with z = u^2 R^2 / (2 r_g) that is sqrt(M / R) / (T / T_sun)^2
+-- (solar units) times the Sun's S/N at the z where the Sun's rays at u focus.
+--
+-- A black hole has no corona. darkLensPhotonRate is the planet's photon rate on the axis, the
+-- smaller of the extended-source blur (Eq. 121, sqrt(2 r_g / z) for the lens's own r_g) and the
+-- point-source rate (Eq. 123, 3.54e-2 (d / 1 m)^2 (30 pc / z0)^2 photons/s unlensed, times the
+-- aperture-averaged gain averagedGain): the blur applies while the planet's image (R z / z0) is
+-- wider than the telescope, the point rate once it fits inside (at the top of the hole's fall an
+-- Earth 30 pc away images to 2.8 m). The S/N is then the planet's own shot noise, sqrt(Q t):
+-- zodiacal light, lensed background stars and any accretion light are not modelled.
+
+-- The bracket of Eq. 124-126: sqrt(1 + 0.79 (650 AU / z)^5.1 + 0.05 (z / 650 AU)^2.65).
+export pure func coronaNoiseBracket(zM: float) -> float
+  requires { zM > 0.0 }
+  ensures { result >= 1.0 }
+{
+  let r = zM / (650.0 * auM());
+  sqrt(1.0 + 0.79 * pow(1.0 / r, 5.1) + 0.05 * pow(r, 2.65))
+}
+
+-- SNR_C per root second (Turyshev & Toth 2020 Eq. 126, eps = 1): a telescope of apertureM on the
+-- Sun's focal line zM out, a planet distanceM away whose radius is radiusRelEarth Earths and whose
+-- surface brightness is brightnessRelEarth times an Earth twin's (albedo times irradiance).
+export pure func coronaLimitedSnrPerRootS(zM: float, apertureM: float, distanceM: float, radiusRelEarth: float, brightnessRelEarth: float) -> float
+  requires { zM > 0.0, apertureM > 0.0, distanceM > 0.0, radiusRelEarth >= 0.0, brightnessRelEarth >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  let r = zM / (650.0 * auM());
+  1.68 / coronaNoiseBracket(zM) * pow(apertureM, 1.5) * (30.0 * parsecM() / distanceM) * pow(r, 1.7) * radiusRelEarth * brightnessRelEarth
+}
+
+-- The same for a star of radiusSun, massSun and teffK, rays at bOverR stellar radii: the Sun's
+-- SNR_C where the Sun's rays at bOverR focus, times sqrt(massSun / radiusSun) / (teffK / 5772)^2
+-- (the star's corona assumed the Sun's in its own units; see above). The Sun gives the Sun's.
+export pure func starCoronaSnrPerRootS(massSun: float, radiusSun: float, teffK: float, bOverR: float, apertureM: float, distanceM: float,
+  radiusRelEarth: float, brightnessRelEarth: float) -> float
+  requires { massSun > 0.0, radiusSun > 0.0, teffK > 0.0, bOverR >= 1.0, apertureM > 0.0, distanceM > 0.0, radiusRelEarth >= 0.0, brightnessRelEarth >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  let z = focusAtImpactM(solarRadiusM(), solarGmM3S2(), bOverR);
+  let tt = teffK / 5772.0;
+  coronaLimitedSnrPerRootS(z, apertureM, distanceM, radiusRelEarth, brightnessRelEarth) * sqrt(massSun / radiusSun) / (tt * tt)
+}
+
+-- The extended-source blur rate at 1 um (Eq. 121, eps = 1) for a lens of gmM3S2 at zM.
+export pure func blurPhotonRate(gmM3S2: float, zM: float, apertureM: float, distanceM: float, radiusRelEarth: float, brightnessRelEarth: float) -> float
+  requires { gmM3S2 > 0.0, zM > 0.0, apertureM > 0.0, distanceM > 0.0, radiusRelEarth >= 0.0, brightnessRelEarth >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  let k = (schwarzschildRadiusM(gmM3S2) / zM) / (schwarzschildRadiusM(solarGmM3S2()) / (650.0 * auM()));
+  80100.0 * apertureM * apertureM * sqrt(k) * (30.0 * parsecM() / distanceM) * radiusRelEarth * brightnessRelEarth
+}
+
+-- The point-source rate at 1 um: the unlensed rate (Eq. 123) times the aperture-averaged gain.
+export pure func pointPhotonRate(gmM3S2: float, zM: float, apertureM: float, distanceM: float, radiusRelEarth: float, brightnessRelEarth: float) -> float
+  requires { gmM3S2 > 0.0, zM > 0.0, apertureM > 0.0, distanceM > 0.0, radiusRelEarth >= 0.0, brightnessRelEarth >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  let r = 30.0 * parsecM() / distanceM;
+  0.0354 * apertureM * apertureM * r * r * radiusRelEarth * radiusRelEarth * brightnessRelEarth * averagedGain(gmM3S2, 0.000001, zM, apertureM)
+}
+
+-- The planet's photon rate on a dark lens's axis: the smaller of the two.
+export pure func darkLensPhotonRate(gmM3S2: float, zM: float, apertureM: float, distanceM: float, radiusRelEarth: float, brightnessRelEarth: float) -> float
+  requires { gmM3S2 > 0.0, zM > 0.0, apertureM > 0.0, distanceM > 0.0, radiusRelEarth >= 0.0, brightnessRelEarth >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  let b = blurPhotonRate(gmM3S2, zM, apertureM, distanceM, radiusRelEarth, brightnessRelEarth);
+  let p = pointPhotonRate(gmM3S2, zM, apertureM, distanceM, radiusRelEarth, brightnessRelEarth);
+  if p < b then p else b
+}
+
+-- Its S/N per root second: the planet's own shot noise, sqrt(Q).
+export pure func darkLensSnrPerRootS(gmM3S2: float, zM: float, apertureM: float, distanceM: float, radiusRelEarth: float, brightnessRelEarth: float) -> float
+  requires { gmM3S2 > 0.0, zM > 0.0, apertureM > 0.0, distanceM > 0.0, radiusRelEarth >= 0.0, brightnessRelEarth >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  sqrt(darkLensPhotonRate(gmM3S2, zM, apertureM, distanceM, radiusRelEarth, brightnessRelEarth))
+}
+
+-- The radius of a planet's image in the image plane zM behind the lens: R z / z0 (Turyshev &
+-- Toth 2020 Appendix A, "1.3 (z/650 AU)(30 pc/z0) km", which is the Earth image's diameter:
+-- the radius is 0.670 km).
+export pure func imageRadiusM(planetRadiusM: float, zM: float, distanceM: float) -> float
+  requires { planetRadiusM > 0.0, zM > 0.0, distanceM > 0.0 }
+  ensures { result > 0.0 }
+{
+  planetRadiusM * zM / distanceM
 }

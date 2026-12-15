@@ -97,6 +97,46 @@ passAu, speedKmS)` is Earth's kick over its 29.78 km/s (10 M☉ at 10 AU and
 orbital period** (10 AU at 45 km/s already lasts about a year): slower or wider
 passes kick far less, and within a few AU the outcome is chaotic.
 
+**The corona as the noise; the dark lens's photons (`lens`, from 0.5.0, SI,
+OB-197..OB-201):** `lensedLookSnr` is the 2018 point-source photon figure
+(10³ in 1 s) and **ignores the Sun's corona**. Turyshev & Toth 2020 treat the
+planet as the extended source it is and find the corona dominates the noise:
+`coronaLimitedSnrPerRootS(zM, apertureM, distanceM, radiusRelEarth,
+brightnessRelEarth)` is their Eq. 126 (1.24 per root second for 1 m, 650 AU,
+30 pc; 800 times below the 2018 figure). It is linear in the planet's radius
+and surface brightness (not its area) and inverse in its distance (not the
+square). `starCoronaSnrPerRootS` assumes another star's corona is the Sun's in
+the star's own units (an assumption). A black hole has no corona:
+`darkLensSnrPerRootS` is the planet's own shot noise, from
+`darkLensPhotonRate`, the smaller of the extended blur (`blurPhotonRate`) and
+the point-source rate (`pointPhotonRate`, once the image, `imageRadiusM`, fits
+inside the aperture).
+
+**Technosignatures (`techno`, from 0.5.0, OB-202..OB-206):** Lin et al. 2014's
+gases, CF4 (half-life 50,000 years: a remnant keeps it hundreds of thousands
+of years) and CFC-11 (short-lived: an active civilisation). `cf4Ppt(tau, dt)`
+is Lin's constant production (40 ppt in 1950, 75 today) with decay;
+`cf4LastsYr`; `linDays(gas, pal)` their Fig. 2 (10 PAL from the text, 1 and
+100 read from the figure); `timeRelO2(gas, pal, hostTeffK)` the gas's time over
+the O2 time in the same light. Loeb & Turner 2012's night lights:
+`earthNightContrast` (1 / 6e5), `lightsContrast`. The reading:
+`readTimeS(threshold, depth, snrPerRootS)` = (threshold / (depth × rate))²,
+`continuumReadS`, `gasReadS`, `lightsReadS`, `featureSnr`. **A game
+approximation:** Lin's times are transmission against a white dwarf; the
+transfer to a lensed reflected-light spectrum keeps each gas's strength
+relative to O2 and ignores the planet's thermal emission (which would shorten
+the gas reading).
+
+**Touring a focal sphere; holding a focal point (`survey`, from 0.5.0,
+OB-207..OB-209):** `focalPoint(lens, toWorld, F)` is the antipode;
+`angleBetween`; the ship flies the chord, `chordLength(r, theta)`, not the arc;
+`nearestNeighbourOrder(ds, start)` and `tourOrder(ds)` (repeated nearest
+neighbour: **a heuristic**, not the shortest order); `tourLength(r, ds,
+order)` = out + chords + back. Station keeping: `sunReflexSpeedMs` (12.46 m/s
+from Jupiter), `sunReflexAccelMs2`, `focalDriftMs(v, z, z0)` = v z / z0,
+`imageOrbitAccelMs2`, `holdDvPerDayMs` (0.072 m/s a day for an Earth twin at
+30 pc and 650 AU), `photonDriveMassKg(m, dv)` = m dv / c.
+
 **What a narrowband radio detection is worth (`seti`):** nothing natural is
 narrower than about 1e-6 of its frequency (Tarter 2001), so a false narrowband
 signal is noise or interference. `thermalFalseAlarm(snr, searchTrials(...))`,
@@ -280,10 +320,18 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   and its inversion.
 - `encounter_test.ail`: every cell of the stapledons-design premise table's
   tidal kicks (10 M☉, 5 to 100 AU, 45 to 300 km/s).
+- `lens_test.ail` (from 0.5.0): proposed rows OB-197..OB-201, the corona-limited
+  S/N and its scalings, another star's corona, the blur and point rates and
+  which applies, the image's size.
+- `techno_test.ail`: proposed rows OB-202..OB-206 (CF4 production and decay,
+  how long a remnant keeps it, the photon ratio, the gas-to-O2 times, Loeb &
+  Turner's unit, the reading times through the Sun's corona and a hole).
+- `survey_test.ail`: proposed rows OB-207..OB-209 (the chord, the
+  nearest-neighbour order, the Sun's reflex, the image's drift, the hold).
 - `belief_test.ail`: the posterior sums to 1, no observations return the
   prior, the false-positive bound, quiet worlds, order independence, and
   hundreds of looks without underflow.
 
 `_smoke.ail` prints `OK: ...` in a clean workdir, and its `linkProbe`,
-`budgetProbe`, `beliefProbe`, `lensProbe` and `darkProbe` must print identical bytes on the strict VM
+`budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe` and `technoProbe` must print identical bytes on the strict VM
 and the interpreter.
