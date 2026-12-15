@@ -43,6 +43,13 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
   `freeFallStartRs`, `freeFallBetaAt`).
 - `encounter`: `tidalKickMs`, `earthKickFraction`: the kick a passing mass
   gives a planet orbiting its star (the impulse approximation).
+- From 0.5.0, `lens` counts the Sun's corona as the noise
+  (`coronaLimitedSnrPerRootS`, Turyshev & Toth 2020) and a black hole's
+  coronaless photons (`darkLensSnrPerRootS`); `techno`: industrial gases (Lin
+  et al. 2014: CF4 outlasts its makers by hundreds of thousands of years),
+  night lights (Loeb & Turner 2012) and how long a lensed look needs to read
+  them; `survey`: the focal-sphere tour (chords, a nearest-neighbour order)
+  and what holding a focal point costs (OB-197..OB-209, proposed).
 - `seti`: `gaussTail`, `searchTrials`, `falseAlarm`, `soiRatePerLook`,
   `narrowbandLogLr`: what a narrowband radio detection is worth, from
   Breakthrough Listen's measured interference and confirmation by
