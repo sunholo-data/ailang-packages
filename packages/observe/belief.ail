@@ -41,6 +41,7 @@ module sunholo/observe/belief
 
 import std/math (pow, exp, log)
 import std/list (length)
+import ./techno (cf4LastsYr)
 import ./seti (Look, lookTerm, presenceMix, leakagePresenceRow, beaconPresenceRow, referenceTrials, soiRatePerLook,
   referenceWindowFraction, falseAlarm, gaussTail, searchThresholdSnr)
 
@@ -246,6 +247,158 @@ export pure func likelihood(signal: Signal, host: HostClass, state: State) -> fl
   if p > 0.0 && p < 1.0 then p else 0.5
 }
 
+-- ---------- THE GAS FADES (0.8.0; stapledons-godot loop lab departure 19, ledger D-201) ----------
+--
+-- likelihoodRow gives an ended world (Remnant, Transcended, Ecocide) one chance of showing a
+-- long-lived industrial gas however long ago its makers stopped (IndustrialGas: 0.15, 0.05, 0.30).
+-- The gas does not last for ever. CF4, the longest-lived (techno.cf4Ppt; Lin et al. 2014), is made
+-- at a constant rate for the makers' industrial years L and then decays with its 50,000-year
+-- half-life, and it is read when it is at or above Earth's present level (1 PAL). So after the end
+-- it shows for
+--   V(L) = industrialGasLastsYr(L) = techno.cf4LastsYr(L, 1)
+--        = t_half log2((C(L) - C0) / (C_E - C0)),  C(L) - C0 = gamma (t_half / ln 2)(1 - 2^(-L / t_half))
+-- years (C0 40 ppt, C_E 75 ppt, gamma 35/57 ppt a year, t_half 50,000 years: 40,498 years for a
+-- century of industry, 206,145 for a millennium, 515,276 at the steady state), and then not at all:
+-- a step at V, because the reading is a threshold (the game's truth, stapledons-godot
+-- sim/evidence.ail technoAt and lensLook: CF4 is present when its level is >= 1 PAL).
+--
+-- At a time t since the end, a world in an ended state shows the gas with chance
+--   p0      while t <= V (its entry in likelihoodRow: the row's numbers stand at t = 0),
+--   n       after (the row's Sterile entry, 0.001: a misread spectrum, as on any world with no gas).
+-- `industrialGasAt` is that chance for a known t.
+--
+-- A belief does not know t, so it is marginalised over the prior on t. The observations'
+-- likelihood is linear in the chance p (the header's statement 3: p x there + (1 - p) x absent),
+-- so the marginal is exact with p replaced by its mean: for an ended state, n + (p0 - n) f, where f
+-- is the chance that a world in that state still has its gas. GasFade holds f per ended state, and
+-- one more term: a collapse whose traces have faded is Complex again (sunholo/worlds history: a
+-- Remnant until its traces fade, then its biosphere, which for a world that had minds is Complex),
+-- but its gas may still be there. complexTraces is the share of Complex worlds that are such a
+-- collapse with its gas still above threshold; their entry is the Remnant's p0, so the Complex
+-- entry becomes (1 - q) C + q p0(Remnant). Every other signal and state keeps likelihoodRow's entry.
+-- noGasFade() (f = 1 and q = 0) is likelihoodRow exactly, bit for bit.
+
+-- remnant, transcended, ecocide: the chance that a world in that state still has its gas, in [0, 1].
+-- complexTraces: the share of Complex worlds that are a collapse with its gas still there, in [0, 1].
+export type GasFade = { remnant: float, transcended: float, ecocide: float, complexTraces: float } deriving (Eq)
+
+export pure func noGasFade() -> GasFade = { remnant: 1.0, transcended: 1.0, ecocide: 1.0, complexTraces: 0.0 }
+
+pure func unit(x: float) -> bool = x >= 0.0 && x <= 1.0
+export pure func gasFadeValid(f: GasFade) -> bool = unit(f.remnant) && unit(f.transcended) && unit(f.ecocide) && unit(f.complexTraces)
+
+-- V(L): the years a long-lived industrial gas stays readable (>= 1 PAL of CF4) after L years of
+-- industry end (techno.cf4LastsYr at 1 PAL). 0 for L under about 57 years (never reached 1 PAL).
+export pure func industrialGasLastsYr(industrialYr: float) -> float
+  requires { industrialYr >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  cf4LastsYr(industrialYr, 1.0)
+}
+
+-- The chance that a world in `state` shows the long-lived gas sinceEndYr years after
+-- industrialYr years of industry ended: an ended state's entry while sinceEndYr <= V, the Sterile
+-- (misread) entry after, and always if the gas never reached 1 PAL (V = 0). Every other state: its
+-- likelihoodRow entry (sinceEndYr is not read).
+export pure func industrialGasAt(host: HostClass, state: State, industrialYr: float, sinceEndYr: float) -> float
+  requires { industrialYr >= 0.0, sinceEndYr >= 0.0 }
+  ensures { result > 0.0, result < 1.0 }
+{
+  let p = likelihood(IndustrialGas, host, state);
+  let v = industrialGasLastsYr(industrialYr);
+  if not isEnded(state) then p
+  else if v > 0.0 && sinceEndYr <= v then p
+  else likelihood(IndustrialGas, host, Sterile)
+}
+
+pure func isEnded(s: State) -> bool = s == Remnant || s == Transcended || s == Ecocide
+
+-- n + (p - n) f, with p itself at f = 1 and n at f = 0.
+pure func toward(n: float, p: float, f: float) -> float = if f >= 1.0 then p else if f <= 0.0 then n else n + (p - n) * f
+
+-- likelihood with the long-lived gas row faded by f (above). For any signal but IndustrialGas, and
+-- for noGasFade(), it is `likelihood`, bit for bit.
+export pure func likelihoodFaded(signal: Signal, host: HostClass, state: State, f: GasFade) -> float
+  ensures { result > 0.0, result < 1.0 }
+{
+  let p = likelihood(signal, host, state);
+  if signal != IndustrialGas then p
+  else {
+    let n = likelihood(IndustrialGas, host, Sterile);
+    match state {
+      Remnant => toward(n, p, f.remnant),
+      Transcended => toward(n, p, f.transcended),
+      Ecocide => toward(n, p, f.ecocide),
+      Complex => toward(p, likelihood(IndustrialGas, host, Remnant), f.complexTraces),
+      _ => p
+    }
+  }
+}
+
+-- likelihoodRow with the long-lived gas row faded by f: eight entries, in stateIndex order.
+export pure func likelihoodRowFaded(signal: Signal, host: HostClass, f: GasFade) -> [float]
+  ensures { length(result) == 8 }
+{
+  [likelihoodFaded(signal, host, Sterile, f), likelihoodFaded(signal, host, Microbial, f), likelihoodFaded(signal, host, Complex, f),
+   likelihoodFaded(signal, host, PreTech, f), likelihoodFaded(signal, host, Technological, f), likelihoodFaded(signal, host, Remnant, f),
+   likelihoodFaded(signal, host, Transcended, f), likelihoodFaded(signal, host, Ecocide, f)]
+}
+
+-- E[min(T, cap)] for T log-uniform on [lo, hi], years: (cap - lo + cap ln(hi / cap)) / ln(hi / lo)
+-- for lo <= cap <= hi, cap below lo, the mean (hi - lo) / ln(hi / lo) above hi; lo = hi is a fixed
+-- duration. sunholo/worlds epoch_statistics.traceCappedMean, restated (this package does not
+-- depend on worlds).
+export pure func cappedLogUniformMeanYr(lo: float, hi: float, cap: float) -> float
+  requires { lo > 0.0, hi >= lo }
+  ensures { result >= 0.0 }
+{
+  if cap <= 0.0 then 0.0
+  else if hi == lo then (if lo < cap then lo else cap)
+  else if cap <= lo then cap
+  else if cap >= hi then (hi - lo) / log(hi / lo)
+  else (cap - lo + cap * log(hi / cap)) / log(hi / lo)
+}
+
+-- The times a GasFade is drawn from, in the epoch model of sunholo/worlds (history.ail; its
+-- epoch_statistics.stateShares is the prior over states this marginal sits under):
+--   industrialYr     L, how long the makers were technological (worlds Params.lifetimeYr)
+--   endedYr          the span of times since the end an ended world can have: onset is uniform
+--                    over the window W, so the time since the end is uniform on [0, W/2 - L]
+--   traceLoYr, traceHiYr  a collapse's traces last T, log-uniform on [lo, hi]; it is a Remnant
+--                    while the time since its end is under T, then Complex again
+--   collapsedShare   the share of all worlds whose makers ended in a collapse (in worlds:
+--                    fLife fMinds fTech x 0.75 x endedYr / W), under the same prior
+--   complexShare     the share of all worlds that are Complex now (stateShares' Complex entry)
+export type GasEpoch = { industrialYr: float, endedYr: float, traceLoYr: float, traceHiYr: float, collapsedShare: float, complexShare: float }
+
+pure func clampUnit(x: float) -> float = if x > 1.0 then 1.0 else if x > 0.0 then x else 0.0
+
+-- The GasFade of an epoch, with c = min(V(L), endedYr):
+--   remnant           E[min(T, c)] / E[min(T, endedYr)]: of the collapses whose traces remain,
+--                     the share that ended within V
+--   transcended, ecocide  c / endedYr (permanent labels: the time since the end is uniform)
+--   complexTraces     collapsedShare (c - E[min(T, c)]) / endedYr / complexShare: the collapses
+--                     inside V whose traces have gone, as a share of the Complex worlds
+-- With no time ended (endedYr <= 0) nothing is ended, and the fade is noGasFade().
+export pure func gasFadeOf(e: GasEpoch) -> GasFade
+  requires { e.industrialYr >= 0.0, e.traceLoYr > 0.0, e.traceHiYr >= e.traceLoYr, e.collapsedShare >= 0.0, e.complexShare >= 0.0 }
+  ensures { gasFadeValid(result) }
+{
+  if e.endedYr <= 0.0 then noGasFade() else {
+    let v = industrialGasLastsYr(e.industrialYr);
+    let c = if v < e.endedYr then v else e.endedYr;
+    let inside = cappedLogUniformMeanYr(e.traceLoYr, e.traceHiYr, c);
+    let all = cappedLogUniformMeanYr(e.traceLoYr, e.traceHiYr, e.endedYr);
+    let gone = c - inside;
+    {
+      remnant: if all > 0.0 then clampUnit(inside / all) else 1.0,
+      transcended: clampUnit(c / e.endedYr),
+      ecocide: clampUnit(c / e.endedYr),
+      complexTraces: if e.complexShare > 0.0 && gone > 0.0 then clampUnit(e.collapsedShare * gone / e.endedYr / e.complexShare) else 0.0
+    }
+  }
+}
+
 -- ---------- narrowband radio (from 0.3.0; seti.ail) ----------
 
 -- Beacon and Leakage: narrower than anything natural makes.
@@ -380,32 +533,39 @@ pure func capLogOdds(o: Observation) -> float {
 -- for every state, so it cancels when the belief is normalised. Each
 -- signal's factor is then at least 1e-4 (the smallest table entry), so ten
 -- signals cannot underflow whatever the number of looks.
-pure func evidence(sorted: [Observation], host: HostClass, state: State) -> float =
+pure func evidence(sorted: [Observation], host: HostClass, state: State) -> float = evidenceWith(sorted, host, state, noGasFade())
+
+-- The same with the long-lived gas row faded by f (0.8.0; see THE GAS FADES). The scaling of each
+-- signal's pair depends on its looks alone, never on the row, so the factor left out is the same
+-- for every state and every fade.
+pure func evidenceWith(sorted: [Observation], host: HostClass, state: State, f: GasFade) -> float =
   match sorted {
     [] => 1.0,
-    o :: rest => group(rest, host, state, o.signal, logOdds(o), dets(o), 1.0)
+    o :: rest => group(rest, host, state, f, o.signal, logOdds(o), dets(o), 1.0)
   }
 
 pure func dets(o: Observation) -> int = if o.detected then 1 else 0
 
 -- dn counts the group's detections: a narrowband group's first detection
 -- pays no window (seti.narrowbandLogLr), so one ln w is added back.
-pure func group(obs: [Observation], host: HostClass, state: State, cur: Signal, lr: float, dn: int, acc: float) -> float =
+pure func group(obs: [Observation], host: HostClass, state: State, f: GasFade, cur: Signal, lr: float, dn: int, acc: float) -> float =
   match obs {
-    [] => acc * mix(cur, host, state, closeGroup(cur, lr, dn)),
+    [] => acc * mix(cur, host, state, f, closeGroup(cur, lr, dn)),
     o :: rest =>
-      if o.signal == cur then group(rest, host, state, cur, lr + logOdds(o), dn + dets(o), acc)
-      else group(rest, host, state, o.signal, logOdds(o), dets(o), acc * mix(cur, host, state, closeGroup(cur, lr, dn)))
+      if o.signal == cur then group(rest, host, state, f, cur, lr + logOdds(o), dn + dets(o), acc)
+      else group(rest, host, state, f, o.signal, logOdds(o), dets(o), acc * mix(cur, host, state, f, closeGroup(cur, lr, dn)))
   }
 
 pure func closeGroup(signal: Signal, lr: float, dn: int) -> float =
   if isNarrowband(signal) && dn >= 1 then lr + log(referenceWindowFraction()) else lr
 
 -- p x there + (1 - p) x absent, with the larger of the two scaled to 1.
-pure func mix(signal: Signal, host: HostClass, state: State, lr: float) -> float =
+-- With noGasFade() the entry is likelihood's own value (likelihoodFaded returns it unchanged), so
+-- 0.7.0's posterior keeps its bits.
+pure func mix(signal: Signal, host: HostClass, state: State, f: GasFade, lr: float) -> float =
   if isNarrowband(signal) then presenceMix(presence(signal, host, state), lr)
   else {
-    let p = likelihood(signal, host, state);
+    let p = likelihoodFaded(signal, host, state, f);
     if lr >= 0.0 then p + (1.0 - p) * exp(0.0 - lr) else p * exp(lr) + (1.0 - p)
   }
 
@@ -453,20 +613,20 @@ pure func scale(xs: [float], k: float) -> [float] =
   }
 
 -- prior x evidence for each state, in order.
-pure func weigh(prior: [float], sts: [State], sorted: [Observation], host: HostClass) -> [float] =
+pure func weigh(prior: [float], sts: [State], sorted: [Observation], host: HostClass, f: GasFade) -> [float] =
   match prior {
     [] => [],
     w :: rest => match sts {
       [] => [],
-      s :: restS => (w * evidence(sorted, host, s)) :: weigh(rest, restS, sorted, host)
+      s :: restS => (w * evidenceWith(sorted, host, s, f)) :: weigh(rest, restS, sorted, host, f)
     }
   }
 
 -- Bayes for a sorted list. The evidence is positive for every state (see
 -- `evidence`), so the total is positive for any valid prior; the guard only
 -- covers a prior that is all zeros, which is returned as given.
-pure func update(prior: [float], host: HostClass, sorted: [Observation]) -> [float] {
-  let w = weigh(prior, states(), sorted, host);
+pure func update(prior: [float], host: HostClass, sorted: [Observation], f: GasFade) -> [float] {
+  let w = weigh(prior, states(), sorted, host, f);
   let total = sumOf(w);
   if total > 0.0 then scale(w, total) else prior
 }
@@ -484,16 +644,16 @@ pure func absDiff(a: [float], b: [float]) -> float =
 -- different observations go to the earlier one in the canonical order, so
 -- the choice does not depend on the order given. Among identical
 -- observations the index is the lowest one given.
-pure func strongest(obs: [Observation], i: int, base: [float], host: HostClass, best: int, bestBy: float, bestObs: [Observation]) -> Posterior =
+pure func strongest(obs: [Observation], i: int, base: [float], host: HostClass, f: GasFade, best: int, bestBy: float, bestObs: [Observation]) -> Posterior =
   match obs {
     [] => { p: [], movedMost: best, movedBy: bestBy },
     o :: rest => {
-      let tv = absDiff(update(base, host, [o]), base) / 2.0;
+      let tv = absDiff(update(base, host, [o], f), base) / 2.0;
       let better = match bestObs {
         [] => tv > 0.0,
         b :: _ => tv > bestBy || (tv == bestBy && before(o, b))
       };
-      if better then strongest(rest, i + 1, base, host, i, tv, [o]) else strongest(rest, i + 1, base, host, best, bestBy, bestObs)
+      if better then strongest(rest, i + 1, base, host, f, i, tv, [o]) else strongest(rest, i + 1, base, host, f, best, bestBy, bestObs)
     }
   }
 
@@ -505,9 +665,39 @@ export pure func posterior(prior: [float], host: HostClass, observations: [Obser
   requires { validBelief(prior) }
   ensures { sumsToOne(result.p) }
 {
+  posteriorWith(prior, host, observations, noGasFade())
+}
+
+pure func posteriorWith(prior: [float], host: HostClass, observations: [Observation], f: GasFade) -> Posterior {
   let base = scale(prior, sumOf(prior));
-  let moved = strongest(observations, 0, base, host, -1, 0.0, []);
-  { p: update(prior, host, sortObs(observations, [])), movedMost: moved.movedMost, movedBy: moved.movedBy }
+  let moved = strongest(observations, 0, base, host, f, -1, 0.0, []);
+  { p: update(prior, host, sortObs(observations, []), f), movedMost: moved.movedMost, movedBy: moved.movedBy }
+}
+
+-- 0.8.0 (THE GAS FADES): `posterior` with the long-lived gas row faded by f. With noGasFade() it is
+-- `posterior`, bit for bit.
+export pure func posteriorFaded(prior: [float], host: HostClass, observations: [Observation], f: GasFade) -> Posterior
+  requires { validBelief(prior), gasFadeValid(f) }
+  ensures { sumsToOne(result.p) }
+{
+  posteriorWith(prior, host, observations, f)
+}
+
+-- 0.8.0: what the observations say about each state, before any prior, in stateIndex order: the
+-- likelihood of all of them for a world in that state, with the long-lived gas row faded by f, up to
+-- one positive factor that depends on the observations alone (not on the state, the host's row or
+-- f). So evidence vectors from different fades of the same observations can be mixed and compared:
+-- sum over states of share x evidence is, to that common factor, the chance of the observations
+-- under a prior of those shares. Order-independent, bit for bit, like `posterior`; every entry is
+-- positive (see `evidence`).
+export pure func evidenceFaded(host: HostClass, observations: [Observation], f: GasFade) -> [float]
+  requires { gasFadeValid(f) }
+  ensures { length(result) == 8 }
+{
+  let sorted = sortObs(observations, []);
+  [evidenceWith(sorted, host, Sterile, f), evidenceWith(sorted, host, Microbial, f), evidenceWith(sorted, host, Complex, f),
+   evidenceWith(sorted, host, PreTech, f), evidenceWith(sorted, host, Technological, f), evidenceWith(sorted, host, Remnant, f),
+   evidenceWith(sorted, host, Transcended, f), evidenceWith(sorted, host, Ecocide, f)]
 }
 
 -- ---------- the false-positive bound ----------
