@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.0
+
+Breaking, by the measure (the Signal type and the contracts on signals() and signalIndex change) (stapledons-godot loop lab; ledger D-200, Mark 2026-12-16: a belief row for short-lived
+gases, the pure option of D-196's departure 3). New in `belief`: the signal `ShortLivedGas` (an
+industrial gas that decays within a century, CFC-11: lifetime 52 years) and its likelihood row,
+`[0.001, 0.001, 0.001, 0.002, 0.40, 0.002, 0.01, 0.01]`: made by the same polluting technological
+worlds as `IndustrialGas` (0.40), gone within about a century of the end (Remnant 0.002, Ecocide
+0.01). A world that shows a long-lived gas alone is weighed as possibly a remnant; one that also
+shows the short-lived gas, as its makers there when the light left. `signals()` has 11 entries;
+existing rows and their indices are unchanged. Code that matches `Signal` exhaustively needs the
+new case. Check row OB-214 (proposed).
+
 ## 0.6.0
 
 Feature (stapledons-godot R3-LOOP-LAB §1.6; ledger D-196, Mark 2026-12-15: "a black hole is the
