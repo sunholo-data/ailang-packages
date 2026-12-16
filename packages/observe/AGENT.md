@@ -127,6 +127,10 @@ transfer to a lensed reflected-light spectrum keeps each gas's strength
 relative to O2 and ignores the planet's thermal emission (which would shorten
 the gas reading).
 
+**From 0.6.0, `survey` also prices hovering and circling a lens (`hoverAccelMs2`, `hoverDvPerDayMs`,
+`circularSpeedMs`, `orbitPeriodS`, `planeChangeDvMs`), hops at a chosen speed (`hopMassKg`, `hopTimeS`),
+long tours (`nnTourLengthEstimate`, an estimate) and blind pointing (`orbitImageRadiusM`, `offImageDwellS`).**
+
 **Touring a focal sphere; holding a focal point (`survey`, from 0.5.0,
 OB-207..OB-209):** `focalPoint(lens, toWorld, F)` is the antipode;
 `angleBetween`; the ship flies the chord, `chordLength(r, theta)`, not the arc;
@@ -326,7 +330,8 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
 - `techno_test.ail`: proposed rows OB-202..OB-206 (CF4 production and decay,
   how long a remnant keeps it, the photon ratio, the gas-to-O2 times, Loeb &
   Turner's unit, the reading times through the Sun's corona and a hole).
-- `survey_test.ail`: proposed rows OB-207..OB-209 (the chord, the
+- `survey_test.ail`: proposed rows OB-207..OB-213 (0.6.0 adds OB-210..213: hovering, circling, hops,
+  the long-tour estimate and blind pointing; the chord, the
   nearest-neighbour order, the Sun's reflex, the image's drift, the hold).
 - `belief_test.ail`: the posterior sums to 1, no observations return the
   prior, the false-positive bound, quiet worlds, order independence, and
