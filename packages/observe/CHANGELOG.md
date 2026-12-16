@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.8.0
+
+Feature (stapledons-godot loop lab departure 19; ledger D-201, Mark 2026-12-16: the pure option,
+"a remnant row that falls with the time since the end, at CF4's lifetime"). New in `belief`;
+nothing existing changes (`likelihoodRow`, `likelihood`, `posterior` keep their bits).
+
+- **The ended states' long-lived gas fades.** The IndustrialGas row gives Remnant 0.15, Ecocide
+  0.30 and Transcended 0.05 whenever the makers ended. CF4 (techno.cf4Ppt, Lin et al. 2014: 35 ppt
+  in 57 years, half-life 50,000 years) stays at or above 1 PAL for
+  `industrialGasLastsYr(L)` = `techno.cf4LastsYr(L, 1)` = t_half log2((C(L) - C0) / (C_E - C0))
+  years after L years of industry, then cannot be read: 40,498 years for a century, 206,145 for a
+  millennium, 515,276 at the steady state, none under 57 years (OB-215). `industrialGasAt(host,
+  state, L, t)`: an ended state's row entry while t <= V, the misread rate (the Sterile entry,
+  0.001) after; the row's numbers stand at t = 0 (OB-216).
+- **Marginalised over the time since the end.** The observations' likelihood is linear in the
+  chance p, so the exact marginal replaces p by its mean, n + (p0 - n) f. `GasFade` holds f per ended
+  state and `complexTraces`, the share of Complex worlds that are a collapse whose traces have gone
+  but whose gas is still there (their entry is the Remnant's). `gasFadeOf(GasEpoch)` computes it in
+  sunholo/worlds' epoch model (time since the end uniform on [0, W/2 - L], traces log-uniform on
+  [lo, hi]; `cappedLogUniformMeanYr` restates worlds' traceCappedMean). At worlds' baseline (W 5e9,
+  traces 1e3..1e7) and L = 1e5: remnant 0.198063, ecocide and transcended 1.97817e-4, so the
+  Ecocide entry falls from 0.30 to 0.0010591 and the Remnant's to 0.030511 (OB-217).
+- **Using it.** `likelihoodFaded`, `likelihoodRowFaded`, `posteriorFaded(prior, host, obs, f)`,
+  and `evidenceFaded(host, obs, f)`: the eight states' likelihoods of the observations up to one
+  factor that depends on the observations alone, so vectors under different universes' fades can
+  be mixed (sum of share x evidence). `noGasFade()` gives 0.7.0's row and posterior, bit for bit
+  (tested). Check rows OB-215..OB-217 (proposed).
+
 ## 0.7.0
 
 Breaking, by the measure (the Signal type and the contracts on signals() and signalIndex change) (stapledons-godot loop lab; ledger D-200, Mark 2026-12-16: a belief row for short-lived
