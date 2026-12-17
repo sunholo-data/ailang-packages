@@ -100,7 +100,12 @@ runtime assertions, not proofs. Celestial has no further dependencies.
   High-radius predictions are broad and prior-dependent. Apply to labelled
   synthetic populations only; never replace archive or curated values.
 
-- `propagate` (0.2.0): the prediction at arrival. `Belief` is a record of eight
+- `propagate` (0.2.0; 0.4.0 adds `propagateEach(parts, years)`, `propagateExact`
+  on every (belief, params) part bit for bit with rows shared per lifetime, and
+  `propagateMixture(parts, years)`, their weighted mean; 0.5.0 adds
+  `mixtureGroups(parts)` and `propagateGroups(groups, evidence, years)`: the same
+  prediction with the parts collapsed per lifetime and any world's per-state
+  evidence applied, at the cost of one row set per lifetime): the prediction at arrival. `Belief` is a record of eight
   probabilities (`sterile`, `microbial`, `complex`, `preTech`, `technological`,
   `remnant`, `transcended`, `ecocide`); `certain(state)`, `probabilityOf`,
   `validBelief` (non-negative, sum within 1e-9 of 1). Time is in years.
@@ -163,6 +168,25 @@ runtime assertions, not proofs. Celestial has no further dependencies.
 - `history` also exports its fixed design constants: `preTechLeadLoYr`,
   `preTechLeadHiYr`, `collapseShare`, `ecocideShare`, `transcendenceShare`.
 
+- `ensemble` (0.4.0): what a reasoner who does not know which universe it is in
+  should believe. `priorNodes(baseline, grid)` holds the four dialled priors as
+  weighted universes (`Node = {weight, params}`, weights summing to 1); every
+  node is a `drawParams` draw with the node's fLife, so it goes through
+  `history`, `stateShares` and `propagate` unchanged. `defaultGrid()` is 1,080
+  universes, accurate to about 0.3 % on the predictive technological share
+  (CHANGELOG 0.4.0 table); `finerGrid` is the convergence check. Use
+  `mixVectors(nodes, map(stateShares))` for the predictive prior over the eight
+  states, `reweigh(nodes, logLik)` to learn (log-likelihood per node of
+  everything seen; worlds are independent given the universe, so the
+  log-likelihoods of several worlds add), and `propagate.propagateMixture` with
+  one part per node (weight, that node's posterior, its params) for the
+  prediction at arrival, or, for many worlds, `mixtureGroups` once over
+  (weight, stateShares, params) and `propagateGroups(groups, evidence, years)` per world. **The mean over nodes is not a universe**: never pass
+  mean parameters to `propagateExact` or `historyOf`; mix the results instead.
+  The nodes are a numerical rule, not a prior of their own: the prior is the
+  baseline's. A sample of worlds chosen for their state (only the living ones,
+  only the ones heard) is not independent of the universe; leave such worlds
+  out of `reweigh` or model the choice.
 - `selection` (0.3.0): drawing a universe from the priors, testing it, and
   saying how rare an accepted one is. All functions return
   `Result[_, SelectionError]`; an `Err` names why nothing was computed
@@ -344,7 +368,8 @@ produce `nil expression node` in `ailang fmt` although check/test accept them.
 Reported with a reduced reproduction to the upstream GCP inbox; no VM or
 interpreter workaround is present in package logic.
 
-- `epoch_statistics`: `Probabilities`, `historyProbabilities`, `traceCappedMean`.
+- `epoch_statistics`: `Probabilities`, `historyProbabilities`, `traceCappedMean`,
+  `stateShares` (0.4.0: the eight states' shares at epoch 0, normalised).
   Reusable exact marginals of `history`'s finite uniform onset window. `life`
   is the immutable inhabited background, including ended lineages;
   `mindsWindow` is a technological epoch intersecting [0,futureWindowYr];
