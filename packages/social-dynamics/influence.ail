@@ -1,0 +1,140 @@
+module sunholo/social_dynamics/influence
+
+import std/list (length)
+
+-- Pure integer-ppm Friedkin-Johnsen / DeGroot group influence (S = 1,000,000).
+-- Separate numeric domain from the session engine's +/- 10^9 limit:
+-- signed 64-bit intermediates on the pinned arm64 evaluator and VM;
+-- planned sizing envelope is 1..15 agents including virtual sources (design §4.3),
+-- with overflow-safe helpers and no artificial 15-agent rejection.
+--
+-- [C183] §15 settle status contract:
+--   Converged  iff an unchanged step was observed within the cap budget
+--              (rounds < cap and step(net, u, result.x) == result.x).
+--   CapReached iff all `cap` evaluations changed x (rounds == cap and
+--              result.x is the exact iterate x_cap; even a fixed start at
+--              cap 0 returns CapReached without spending an evaluation).
+
+export type Net = { n: int, w: [[int]], lambda: [int] } deriving (Eq)
+export type SettleStatus = Converged | CapReached deriving (Eq)
+export type Settled = { x: [int], rounds: int, status: SettleStatus } deriving (Eq)
+
+pure func ppmScale() -> int = 1000000
+pure func maxInt64() -> int = 9223372036854775807
+
+pure func inPpm(v: int) -> bool = v >= 0 && v <= ppmScale()
+
+pure func allPpm(xs: [int]) -> bool = match xs {
+  [] => true,
+  h :: t => inPpm(h) && allPpm(t)
+}
+
+pure func sumAcc(xs: [int], acc: int) -> int = match xs {
+  [] => acc,
+  h :: t =>
+    if h >= 0 && acc <= maxInt64() - h then sumAcc(t, acc + h)
+    else if h < 0 && acc >= (0 - maxInt64()) - h then sumAcc(t, acc + h)
+    else acc
+}
+
+pure func sumList(xs: [int]) -> int = sumAcc(xs, 0)
+
+pure func validRow(row: [int], n: int) -> bool =
+  length(row) == n && allPpm(row) && sumList(row) == ppmScale()
+
+pure func validRows(rows: [[int]], n: int) -> bool = match rows {
+  [] => true,
+  r :: rt => validRow(r, n) && validRows(rt, n)
+}
+
+pure func validSquareStochastic(w: [[int]]) -> bool =
+  length(w) > 0 && validRows(w, length(w))
+
+pure func nthInt(xs: [int], idx: int) -> int = match xs {
+  [] => 0,
+  h :: t => if idx == 0 then h else nthInt(t, idx - 1)
+}
+
+pure func diagLambdas(rows: [[int]], idx: int) -> [int] = match rows {
+  [] => [],
+  r :: rt => (ppmScale() - nthInt(r, idx)) :: diagLambdas(rt, idx + 1)
+}
+
+pure func isCoupledRows(rows: [[int]], lambdas: [int], idx: int) -> bool = match (rows, lambdas) {
+  ([], []) => true,
+  (r :: rt, l :: lt) => l == ppmScale() - nthInt(r, idx) && isCoupledRows(rt, lt, idx + 1),
+  _ => false
+}
+
+pure func validNet(net: Net) -> bool =
+  net.n > 0 &&
+  length(net.w) == net.n &&
+  validRows(net.w, net.n) &&
+  length(net.lambda) == net.n &&
+  allPpm(net.lambda)
+
+pure func isCoupledNet(net: Net) -> bool =
+  validNet(net) && isCoupledRows(net.w, net.lambda, 0)
+
+pure func dotAcc(a: [int], b: [int], acc: int) -> int = match (a, b) {
+  ([], []) => acc,
+  (ha :: ta, hb :: tb) =>
+    let prod = ha * hb in
+    if prod >= 0 && acc <= maxInt64() - prod then dotAcc(ta, tb, acc + prod)
+    else acc,
+  _ => acc
+}
+
+pure func dot(a: [int], b: [int]) -> int = dotAcc(a, b, 0)
+
+pure func stepRows(rows: [[int]], lambdas: [int], us: [int], x: [int]) -> [int] = match (rows, lambdas, us) {
+  ([], [], []) => [],
+  (r :: rt, l :: lt, ui :: ut) =>
+    let mean = dot(r, x) / ppmScale() in
+    let nextVal = (l * mean + (ppmScale() - l) * ui) / ppmScale() in
+    nextVal :: stepRows(rt, lt, ut, x),
+  _ => []
+}
+
+pure func settleLoop(net: Net, u: [int], cur: [int], k: int, cap: int) -> Settled =
+  if k == cap then { x: cur, rounds: cap, status: CapReached }
+  else
+    let y = step(net, u, cur) in
+    if y == cur then { x: cur, rounds: k, status: Converged }
+    else settleLoop(net, u, y, k + 1, cap)
+
+-- Diagnostic ensures-only replay for CapReached postcondition; never used by settleLoop.
+pure func replaySteps(net: Net, u: [int], cur: [int], rem: int) -> [int] =
+  if rem <= 0 then cur else replaySteps(net, u, step(net, u, cur), rem - 1)
+
+export pure func scale() -> int
+ensures { result == 1000000 } = 1000000
+
+export pure func coupled(w: [[int]]) -> Net
+requires { validSquareStochastic(w) }
+ensures { result.n == length(w) && result.w == w && length(result.lambda) == length(w) && allPpm(result.lambda) && isCoupledNet(result) } =
+  { n: length(w), w: w, lambda: diagLambdas(w, 0) }
+
+export pure func step(net: Net, u: [int], x: [int]) -> [int]
+requires { validNet(net) && length(u) == net.n && length(x) == net.n && allPpm(u) && allPpm(x) }
+ensures { length(result) == net.n && allPpm(result) } =
+  stepRows(net.w, net.lambda, u, x)
+
+export pure func settle(net: Net, u: [int], x: [int], cap: int) -> Settled
+requires { validNet(net) && length(u) == net.n && length(x) == net.n && allPpm(u) && allPpm(x) && cap >= 0 }
+ensures {
+  length(result.x) == net.n &&
+  allPpm(result.x) &&
+  result.rounds >= 0 &&
+  result.rounds <= cap &&
+  (match result.status {
+    Converged => result.rounds < cap && step(net, u, result.x) == result.x,
+    CapReached => result.rounds == cap && result.x == replaySteps(net, u, x, cap)
+  })
+} =
+  settleLoop(net, u, x, 0, cap)
+
+export pure func weighted(p: [int], x: [int]) -> int
+requires { length(p) > 0 && length(p) == length(x) && allPpm(p) && allPpm(x) && sumList(p) == ppmScale() }
+ensures { inPpm(result) } =
+  dot(p, x) / ppmScale()
