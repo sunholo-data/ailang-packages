@@ -15,6 +15,11 @@ All prior exports and tests are unchanged.
   `1 t / 200 t / 6,892 kg`), `isothermalFloatAltitude(rhoGround, tK, g, mu, mEff, r)`,
   `bobPeriod(hRho, g)`, `terminalSpeed(overweightFrac, r, g)`,
   `windForce(rho, w, r)` (signed wind by magnitude), and `crushRadius(r, h)`.
+- **Strike boost, momentum and physical comparisons (HB-160..HB-174, HB-182, HB-241).**
+  `strikeEnergy(mEff, phi)` (delegating to `dust.grainKinetic`, rapidity form),
+  `strikeMomentum(mEff, phi)` (`mEff c sinh phi`), `strikeMeffFor(freeKg, phi)`
+  (`freeKg / phi`), plus comparison helpers `uniformBindingEnergy(massKg, radiusM)`
+  (`3 G M^2 / (5 R)`) and `vaporizationEnergy(massKg, specificHeat, deltaK, latentJkg)`.
 
 ## 0.14.1
 
