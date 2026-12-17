@@ -174,7 +174,9 @@ bit. Weighing many absences of the gas with the constant row rules out
 universes with many ended civilisations far too hard.
 
 **Transient strike flash and host contrast (`flash`, 0.9.0, OB-233..OB-235):**
-bolometric transient flux referenced to the Sun (`1,361 W/m^2` at `m = -26.74`),
+a transient's total flux placed on the Sun's apparent V-magnitude scale
+(`1,361 W/m^2` at `m = -26.74`, as if the flash had the Sun's spectrum; not a
+true bolometric magnitude),
 needing no bandpass or detector budget.
 - `apparentMagnitude(e, fRad, tau, dLy)` computes
   `F = e fRad / [4 pi (dLy ly)^2 tau]` (W/m^2) and returns raw

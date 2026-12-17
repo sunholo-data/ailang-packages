@@ -30,7 +30,7 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
 - `link`: `sefdWm2Hz`, `linkSnr`, `integratedSnr`, `reachM`, `eirpFromErpW`.
 - `wasteheat`: `wasteHeatFactor`, `wasteHeatExcess`, `wasteHeatFractionFor`.
 - `flash` (0.9.0): `solarLuminosityW`, `apparentMagnitude`, `fluxOverHost`,
-  `fluxOverSun`: bolometric apparent magnitude and physical host-star flux
+  `fluxOverSun`: Sun-referenced apparent magnitude and physical host-star flux
   ratio of a transient strike flash (OB-233..OB-235).
 - `ladder`: `beamFraction`, `dwellTrackedS`, `onSignalS`, `litShare`,
   `expectedCrossings`, `codedReachM`, `beaconRevisitS`: how long and how often

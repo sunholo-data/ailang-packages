@@ -12,7 +12,7 @@ unchanged.
 - `solarLuminosityW()` (`3.828e26 W`, IAU 2015 nominal).
 - `apparentMagnitude(e, fRad, tau, dLy)` = `-26.74 - 2.5 log10(F / 1361)` with
   `F = e fRad / [4 pi (dLy ly)^2 tau]` (W/m^2), returning the raw unrounded
-  bolometric magnitude (OB-233: `15.9 mag` for `4.374e23 J` at `fRad = 0.30`,
+  Sun-referenced magnitude on the solar V scale, not a true bolometric one (OB-233: `15.9 mag` for `4.374e23 J` at `fRad = 0.30`,
   `tau = 100 s`, `dLy = 10 ly`; OB-235: `25.5 mag` for `6.346e19 J` / `15 Gt`).
 - `fluxOverHost(e, fRad, tau, hostLumW)` and `fluxOverSun(e, fRad, tau)`: exact
   distance-independent physical flux ratio `(e fRad / tau) / hostLumW` avoiding
