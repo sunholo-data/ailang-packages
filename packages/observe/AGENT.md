@@ -173,6 +173,22 @@ different universes' fades can be mixed). `noGasFade()` is 0.7.0's row, bit for
 bit. Weighing many absences of the gas with the constant row rules out
 universes with many ended civilisations far too hard.
 
+**Transient strike flash and host contrast (`flash`, 0.9.0, OB-233..OB-235):**
+bolometric transient flux referenced to the Sun (`1,361 W/m^2` at `m = -26.74`),
+needing no bandpass or detector budget.
+- `apparentMagnitude(e, fRad, tau, dLy)` computes
+  `F = e fRad / [4 pi (dLy ly)^2 tau]` (W/m^2) and returns raw
+  `-26.74 - 2.5 log10(F / 1361)` (`e` in J, `fRad in [1e-12, 1]`, `tau` in s,
+  `dLy` in ly; positive dimensional inputs in `[1e-12, 1e40]`, no log of zero).
+  At `fRad = 0.30, tau = 100 s, dLy = 10 ly`: `4.374e23 J` gives `15.927 mag`
+  (OB-233: `15.9 mag`); `6.346e19 J` / `15 Gt` gives `25.5 mag` (OB-235). Ten
+  times the distance adds exactly `+5 mag`.
+- `fluxOverHost(e, fRad, tau, hostLumW)` = `(e fRad / tau) / hostLumW` and
+  `fluxOverSun(e, fRad, tau)` (using `solarLuminosityW()` = `3.828e26 W`) return
+  the exact distance-independent physical flux ratio over the host star
+  (OB-234: `3.428e-6`). Do not compute contrast from tenths-rounded display
+  magnitudes (`10^(-13.6/2.5) = 3.63e-6`), which introduces rounding drift.
+
 It is pure: no effects, deterministic, and the same bits on the bytecode VM
 (`--strict-bytecode`) and the interpreter.
 
@@ -352,7 +368,11 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   prior, the false-positive bound, quiet worlds, order independence, and
   hundreds of looks without underflow; from 0.8.0 the gas fade's check values
   (OB-215..OB-217) and the faded row's mean over the time since the end.
+- `flash_test.ail` (from 0.9.0): OB-233..OB-235 (strike flash apparent magnitude
+  at 10 ly, +5 mag scaling at 10x distance, physical flux ratio over a Sun-like
+  host `3.428e-6`, and finite flux corners).
 
 `_smoke.ail` prints `OK: ...` in a clean workdir, and its `linkProbe`,
-`budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe` and `technoProbe` must print identical bytes on the strict VM
+`budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe`, `technoProbe`,
+`fadeProbe` and `flashProbe` must print identical bytes on the strict VM
 and the interpreter.
