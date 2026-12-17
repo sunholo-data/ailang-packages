@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.15.0
+
+Feature: additive `sunholo/relativity/bubble` module for Higgs-bubble landing
+and buoyancy physics (Stapledon's Voyage R3-LOOP-LANDING-CONTACT M1). Pure,
+zero effects, SI units, strict VM and interpreter byte parity (`_smoke.bubbleDigest`).
+All prior exports and tests are unchanged.
+
+- **Landing and Earth reference profile (HB-150..HB-158).**
+  `displacedVolume(r)`, `floatDensity(mEff, r)`, exact 7-layer hydrostatic US
+  Standard Atmosphere 1976 `standardDensity1976(zM)` (`0 <= zM <= 86,000 m`, no
+  lookup table, no extrapolation above 86 km) and `standardFloatAltitude1976(mEff, r)`
+  (60-step bisection, `0 m` ground clamp; `62.06 / 23.89 / 46.30 km` for
+  `1 t / 200 t / 6,892 kg`), `isothermalFloatAltitude(rhoGround, tK, g, mu, mEff, r)`,
+  `bobPeriod(hRho, g)`, `terminalSpeed(overweightFrac, r, g)`,
+  `windForce(rho, w, r)` (signed wind by magnitude), and `crushRadius(r, h)`.
+
 ## 0.14.1
 
 Fix: builds on AILANG 1.0. `photometry` imported `nth_or` from `std/list`, a pre-1.0

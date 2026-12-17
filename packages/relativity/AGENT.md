@@ -128,6 +128,7 @@ let vLim = limitingMagnitude(skyLum, 2.0);          -- faintest visible star, fi
 | `blackbody_photometry_table` | Generated Gaia G/BP/RP and Bessell-Murphy V response samples, zero points and the 61-node colour table |
 | `schwarzschild` | `photonSphere` (1.5), `criticalImpact` (3√3/2), `shadowAngularRadius(r)`, `weakDeflection(b)`, `staticObserverBlueshift(r)`, `staticClockRate(r)`, `pi`; 0.10.0: `impactFromStaticAngle(r, psi)`, `turningRadius(b)`, `weakDeflection2(b)`, `weakDeflectionFinite(r, psi)`, `strongDeflectionBbar`, `circularOrbitSpeed(r)`, `circularOrbitClockRate(r)`, `orbitalAngularVelocity(r)`, `movingClockRate(r, beta)`, `radialCoordinateRate(r, beta)`, `hoverAcceleration(r)`, `rsPerSolarMassMetres`, `tidalRadial(r)`, `tidalTransverse(r)`, `tidalRadialOrbit(r)`, `tidalAccelSI(mSun, r, lenM)`, `tidalOrbitAccelSI(mSun, r, lenM)`, `tidalSafeRadius(mSun, lenM, aMax)`, `tidalMinMass(lenM, r, aMax)`, `hoverAccelSI(mSun, r)`, `hoverPowerPerKg(mSun, r)`; 0.11.0: `isco` (3 r_s) |
 | `geodesic` | 0.10.0. `Ray {escaped, dphi}`, `Binet {u, v}`, `InvSample {dpsi, slope}`; integrator `binetStep`, `escapeAzimuth(r, psi, h)`, `lensDeflection(r, psi, h)`, `deflectionFromInfinity(b, h)`, `integrateRay`; capture `escapes(r, psi)`; exact `carlsonRF(x, y, z)`, `deflectionExact(b)`, `escapeAzimuthExact(r, psi)`, `deflectionExactAt(r, psi)`; lens map `lensRegular(r, psi, h)`, `imageAngle(r, beta, order)`, `einsteinAngle(r)`, `imageMagnification(r, psi)`, `inverseRow(r, nFwd, nOut)`, `inverseRowLogMin` |
+| `bubble` | 0.15.0 (SI). `displacedVolume(r)`, `floatDensity(mEff, r)`, `standardDensity1976(zM)`, `standardFloatAltitude1976(mEff, r)`, `isothermalFloatAltitude(rhoGround, tK, g, mu, mEff, r)`, `bobPeriod(hRho, g)`, `terminalSpeed(overweightFrac, r, g)`, `windForce(rho, w, r)`, `crushRadius(r, h)` |
 
 ## Trip plans: `plan*` or the totals?
 
@@ -474,3 +475,38 @@ independent escaping near-axis literals over seven spins and three radii.
 Full quality, dense-sweep evidence and cross-family evaluation are recorded in
 the consumer's R2-KERR evidence. Publication remains Mark's explicit step;
 these ray tests do not certify a consumer's table layout or interpolation.
+
+## Bubble landing and buoyancy (`bubble`, 0.15.0)
+
+All inputs and outputs are SI (`m`, `kg`, `s`, `K`, `N`, `kg/m^3`). Positive
+dimensional inputs (including molar mass `mu` in kg/mol) are contracted to
+`[1e-12, 1e40]`; exact zero is allowed for scale height `hRho`, imbalance
+`overweightFrac`, wind-load density `rho`, wind speed `w` (signed, taken by
+magnitude), and obstacle height `h` (`0 <= h <= 2r`). Out-of-domain rejection is
+the caller's responsibility unless run with `--verify-contracts`.
+
+- `displacedVolume(r)` = `4/3 pi r^3` (`4.189e6 m^3` at `r = 100 m`, HB-150),
+  `floatDensity(mEff, r)` = `mEff / V`.
+- `standardDensity1976(zM)` implements the exact 7-layer hydrostatic US Standard
+  Atmosphere 1976 (`0 <= zM <= 86,000 m`, geopotential `H = r0 z / (r0 + z)`,
+  `r0 = 6,356,766 m`, `g0 = 9.80665 m/s^2`, `R* = 8.31432 J/(mol K)`,
+  `M0 = 0.0289644 kg/mol`, sea-level `101,325 Pa` and `288.15 K`, no lookup
+  table, no extrapolation above 86 km). `standardFloatAltitude1976(mEff, r)`
+  inverts it by 60-step bisection (`< 1e-13 m`), clamping to `0 m` on ground
+  contact and requiring `floatDensity(mEff, r) >= standardDensity1976(86000.0)`
+  (`62.06 / 23.89 / 46.30 km` for `1 t / 200 t / 6,892 kg`, HB-151..HB-153).
+- `isothermalFloatAltitude(rhoGround, tK, g, mu, mEff, r)` computes
+  `max(0, (R* T / (mu g)) ln(rhoGround / floatDensity))` for alien profiles
+  (model limit: overestimates real cold middle atmospheres).
+- `bobPeriod(hRho, g)` = `2 pi sqrt(1.5 hRho / g)` (`251 s` at `H_rho = 10,420 m`,
+  HB-154, including `1/2` displaced air added mass).
+- `terminalSpeed(overweightFrac, r, g)` = `sqrt(delta * 4 r g / 3)` (canon
+  `C_d = 2` specular sphere; `36.2 m/s` at unit lift deficit, `5.11 m/s` at
+  `0.02` overweight, HB-155..HB-156) and `windForce(rho, w, r)` = `rho w^2 pi r^2`
+  (`3.85e6 N` at `1.225 kg/m^3`, `10 m/s`, `100 m`, HB-157). In continuum flow a
+  free-slip sphere would shed less drag than canon `C_d = 2`.
+- `crushRadius(r, h)` = `sqrt(h (2r - h))` (`60.0 m` for a `20 m` canopy, HB-158).
+
+`_smoke.bubbleDigest(64)` returns a flat float vector of table rows, boundary
+samples and interior sweeps and must match byte for byte between the interpreter
+and `--strict-bytecode`.
