@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.13
+
+`webhook_handler.handleStripeWebhook` no longer carries a `requires { strLength(request.body) > 0 }`
+clause; the empty-body precondition is checked at runtime instead (`Err("Empty webhook body")`).
+The auto-generated property test for the handler could never run — its `@raw` request record
+contains a `headers: Json` field for which the property generator has no generator, which failed
+`ailang test` for every consumer. Handler behavior is unchanged. Depends on billing_store 0.10.0
+(unchanged from 0.5.12) and the firestore 0.8.0 content refresh recorded in ailang.lock.
+
 ## 0.5.12
 
 Rebuilt against billing_store 0.10.0 (atomic usage counters) and firestore 0.8.0, so a
