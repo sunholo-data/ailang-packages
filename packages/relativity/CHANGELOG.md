@@ -20,6 +20,11 @@ All prior exports and tests are unchanged.
   `strikeMomentum(mEff, phi)` (`mEff c sinh phi`), `strikeMeffFor(freeKg, phi)`
   (`freeKg / phi`), plus comparison helpers `uniformBindingEnergy(massKg, radiusM)`
   (`3 G M^2 / (5 R)`) and `vaporizationEnergy(massKg, specificHeat, deltaK, latentJkg)`.
+- **Stopping columns, strike glow fluence and gravity drop (HB-159, HB-175..HB-181, HB-242..HB-246).**
+  `stopColumn(mEff, r, u0, u1)` (`mEff / (pi r^2) [asinh(1/u1) - asinh(1/u0)]`,
+  positive `log1p` identity, exact `0` at `u0 == u1`),
+  `strikeGlowFluence(eps, fIn, e, r)` (`eps fIn e / (4 pi r^2)`), and
+  `gravityDropEnergy(mEff, vEsc)` (`0.5 mEff vEsc^2`).
 
 ## 0.14.1
 

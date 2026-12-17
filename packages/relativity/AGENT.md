@@ -128,7 +128,7 @@ let vLim = limitingMagnitude(skyLum, 2.0);          -- faintest visible star, fi
 | `blackbody_photometry_table` | Generated Gaia G/BP/RP and Bessell-Murphy V response samples, zero points and the 61-node colour table |
 | `schwarzschild` | `photonSphere` (1.5), `criticalImpact` (3√3/2), `shadowAngularRadius(r)`, `weakDeflection(b)`, `staticObserverBlueshift(r)`, `staticClockRate(r)`, `pi`; 0.10.0: `impactFromStaticAngle(r, psi)`, `turningRadius(b)`, `weakDeflection2(b)`, `weakDeflectionFinite(r, psi)`, `strongDeflectionBbar`, `circularOrbitSpeed(r)`, `circularOrbitClockRate(r)`, `orbitalAngularVelocity(r)`, `movingClockRate(r, beta)`, `radialCoordinateRate(r, beta)`, `hoverAcceleration(r)`, `rsPerSolarMassMetres`, `tidalRadial(r)`, `tidalTransverse(r)`, `tidalRadialOrbit(r)`, `tidalAccelSI(mSun, r, lenM)`, `tidalOrbitAccelSI(mSun, r, lenM)`, `tidalSafeRadius(mSun, lenM, aMax)`, `tidalMinMass(lenM, r, aMax)`, `hoverAccelSI(mSun, r)`, `hoverPowerPerKg(mSun, r)`; 0.11.0: `isco` (3 r_s) |
 | `geodesic` | 0.10.0. `Ray {escaped, dphi}`, `Binet {u, v}`, `InvSample {dpsi, slope}`; integrator `binetStep`, `escapeAzimuth(r, psi, h)`, `lensDeflection(r, psi, h)`, `deflectionFromInfinity(b, h)`, `integrateRay`; capture `escapes(r, psi)`; exact `carlsonRF(x, y, z)`, `deflectionExact(b)`, `escapeAzimuthExact(r, psi)`, `deflectionExactAt(r, psi)`; lens map `lensRegular(r, psi, h)`, `imageAngle(r, beta, order)`, `einsteinAngle(r)`, `imageMagnification(r, psi)`, `inverseRow(r, nFwd, nOut)`, `inverseRowLogMin` |
-| `bubble` | 0.15.0 (SI). `displacedVolume(r)`, `floatDensity(mEff, r)`, `standardDensity1976(zM)`, `standardFloatAltitude1976(mEff, r)`, `isothermalFloatAltitude(rhoGround, tK, g, mu, mEff, r)`, `bobPeriod(hRho, g)`, `terminalSpeed(overweightFrac, r, g)`, `windForce(rho, w, r)`, `crushRadius(r, h)`, `strikeEnergy(mEff, phi)`, `strikeMomentum(mEff, phi)`, `strikeMeffFor(freeKg, phi)`, `uniformBindingEnergy(massKg, radiusM)`, `vaporizationEnergy(massKg, specificHeat, deltaK, latentJkg)` |
+| `bubble` | 0.15.0 (SI). `displacedVolume(r)`, `floatDensity(mEff, r)`, `standardDensity1976(zM)`, `standardFloatAltitude1976(mEff, r)`, `isothermalFloatAltitude(rhoGround, tK, g, mu, mEff, r)`, `bobPeriod(hRho, g)`, `terminalSpeed(overweightFrac, r, g)`, `windForce(rho, w, r)`, `crushRadius(r, h)`, `strikeEnergy(mEff, phi)`, `strikeMomentum(mEff, phi)`, `strikeMeffFor(freeKg, phi)`, `uniformBindingEnergy(massKg, radiusM)`, `vaporizationEnergy(massKg, specificHeat, deltaK, latentJkg)`, `stopColumn(mEff, r, u0, u1)`, `strikeGlowFluence(eps, fIn, e, r)`, `gravityDropEnergy(mEff, vEsc)` |
 
 ## Trip plans: `plan*` or the totals?
 
@@ -518,6 +518,15 @@ the caller's responsibility unless run with `--verify-contracts`.
   `vaporizationEnergy(massKg, specificHeat, deltaK, latentJkg)` =
   `m (c_p deltaT + L)` (`3.66e27 J` for an Earth ocean from `15 C` to `100 C`,
   HB-174).
+- `stopColumn(mEff, r, u0, u1)` = `mEff / (pi r^2) [asinh(1/u1) - asinh(1/u0)]`
+  (`1e-12 <= u1 <= u0 <= 1e12`, cancellation-free `log1p` identity, returns `0`
+  when `u0 == u1`; HB-175..HB-178, HB-242..HB-246).
+- `strikeGlowFluence(eps, fIn, e, r)` = `eps fIn e / (4 pi r^2)` (mean inward
+  fluence in `J/m^2`; `eps, fIn in [0, 1]`, `e >= 0`; bow pole is `4x`, total
+  inward energy is `f * 4 pi r^2`; HB-159, HB-179). Pole strike temperature
+  (HB-180) uses `medium.glowTemperatureAt(rho / protonMassKg(), phi, 1.0)`.
+- `gravityDropEnergy(mEff, vEsc)` = `0.5 mEff vEsc^2` (`6.256e7 J/kg` for
+  Earth's `11,186 m/s`, HB-181).
 
 `_smoke.bubbleDigest(64)` returns a flat float vector of table rows, boundary
 samples and interior sweeps and must match byte for byte between the interpreter
