@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+`specstore guide` prints a "What the requirements hold" section (the project context and each
+requirement) when the standard defines `fields.context` and `fields.requirement`; a standard without
+them renders exactly as before. Guide only: `check` does not read requirements yet. From PR #211, which
+was never released; without it, regenerating a standard that has a requirements part drops that section.
+
 ## 0.5.1
 
 Fix: the `specstore` launcher did not start on AILANG v1.0.0. Its `[bin]` caps were `IO,FS,Env`, but
