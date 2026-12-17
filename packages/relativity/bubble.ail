@@ -1,0 +1,348 @@
+-- sunholo/relativity/bubble — Higgs-bubble landing, buoyancy, atmospheric
+-- reference profile, strike energetics, stopping columns, glow fluence and
+-- gravity-drop energy (0.15.0; R3-LOOP-LANDING-CONTACT §§2.1-2.4, §§4.1-4.5, §9).
+--
+-- Units: SI throughout (metres, kilograms, seconds, kelvin, pascals, newtons,
+-- joules, kg/m^2, J/m^2). Out-of-domain rejection is a caller responsibility
+-- unless run with --verify-contracts. Every function is pure and deterministic
+-- across the interpreter and strict bytecode VM.
+
+module sunholo/relativity/bubble
+
+import std/math (sqrt, exp, log, pow)
+import ./hyper (absf, sinh, log1p)
+import ./medium (cSI)
+import ./dust (grainKinetic)
+
+pure func pi() -> float = 3.141592653589793
+pure func rGas() -> float = 8.31432
+pure func gStd() -> float = 9.80665
+pure func mAir1976() -> float = 0.0289644
+pure func rEarth1976() -> float = 6356766.0
+pure func gNewton() -> float = 6.67430e-11
+
+-- Volume displaced by a spherical bubble of radius r (m): 4/3 pi r^3 (m^3).
+-- HB-150: r = 100 m gives 4.189e6 m^3 (5,131 t of sea-level air).
+export pure func displacedVolume(r: float) -> float
+  requires { r >= 1.0e-12 && r <= 1.0e40 }
+  ensures { result > 0.0 }
+{
+  if r != r then r
+  else (4.0 / 3.0) * pi() * r * r * r
+}
+
+-- Neutral-buoyancy air density for effective mass mEff (kg) and radius r (m):
+-- mEff / V (kg/m^3). Shared with observe's OB-229.
+export pure func floatDensity(mEff: float, r: float) -> float
+  requires { mEff >= 1.0e-12 && mEff <= 1.0e40 && r >= 1.0e-12 && r <= 1.0e40 }
+  ensures { result > 0.0 }
+{
+  if mEff != mEff || r != r then mEff + r
+  else mEff / displacedVolume(r)
+}
+
+-- Hydrostatic pressure at geopotential offset dh (m) above a layer base
+-- (pBase Pa, tBase K, lapse rate L in K/m). Exact closed form: exponential
+-- for L = 0, power law for L != 0.
+pure func layerPressure(pBase: float, tBase: float, lapse: float, dh: float) -> float {
+  let gMR = gStd() * mAir1976() / rGas();
+  if lapse == 0.0 then pBase * exp((0.0 - gMR) * dh / tBase)
+  else pBase * pow((tBase + lapse * dh) / tBase, (0.0 - gMR) / lapse)
+}
+
+pure func layerDensity(pBase: float, tBase: float, lapse: float, dh: float) -> float {
+  let t = tBase + lapse * dh;
+  let p = layerPressure(pBase, tBase, lapse, dh);
+  p * mAir1976() / (rGas() * t)
+}
+
+-- Exact US Standard Atmosphere 1976 density at geometric altitude zM (m),
+-- 0 <= zM <= 86,000 m, in kg/m^3. Uses geopotential H = r0 z / (r0 + z)
+-- (r0 = 6,356,766 m; g0 = 9.80665 m/s^2; R* = 8.31432 J/(mol K);
+-- M0 = 0.0289644 kg/mol; sea-level base 101,325 Pa and 288.15 K) and the
+-- seven standard layers at H = 0, 11, 20, 32, 47, 51, 71 km with lapse rates
+-- -6.5, 0, +1.0, +2.8, 0, -2.8, -2.0 K/km. No lookup table; no extrapolation
+-- above 86 km.
+export pure func standardDensity1976(zM: float) -> float
+  requires { zM >= 0.0 && zM <= 86000.0 }
+  ensures { result > 0.0 }
+{
+  if zM != zM then zM
+  else {
+    let h = rEarth1976() * zM / (rEarth1976() + zM);
+    let p0 = 101325.0;
+    let t0 = 288.15;
+    let l0 = -0.0065;
+    if h < 11000.0 then layerDensity(p0, t0, l0, h)
+    else {
+      let p1 = layerPressure(p0, t0, l0, 11000.0);
+      let t1 = 216.65;
+      if h < 20000.0 then layerDensity(p1, t1, 0.0, h - 11000.0)
+      else {
+        let p2 = layerPressure(p1, t1, 0.0, 9000.0);
+        let t2 = 216.65;
+        let l2 = 0.001;
+        if h < 32000.0 then layerDensity(p2, t2, l2, h - 20000.0)
+        else {
+          let p3 = layerPressure(p2, t2, l2, 12000.0);
+          let t3 = 228.65;
+          let l3 = 0.0028;
+          if h < 47000.0 then layerDensity(p3, t3, l3, h - 32000.0)
+          else {
+            let p4 = layerPressure(p3, t3, l3, 15000.0);
+            let t4 = 270.65;
+            if h < 51000.0 then layerDensity(p4, t4, 0.0, h - 47000.0)
+            else {
+              let p5 = layerPressure(p4, t4, 0.0, 4000.0);
+              let t5 = 270.65;
+              let l5 = -0.0028;
+              if h < 71000.0 then layerDensity(p5, t5, l5, h - 51000.0)
+              else {
+                let p6 = layerPressure(p5, t5, l5, 20000.0);
+                let t6 = 214.65;
+                let l6 = -0.002;
+                layerDensity(p6, t6, l6, h - 71000.0)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func bisect1976(lo: float, hi: float, steps: int, target: float) -> float =
+  if steps <= 0 then 0.5 * (lo + hi)
+  else {
+    let mid = 0.5 * (lo + hi);
+    if standardDensity1976(mid) > target
+    then bisect1976(mid, hi, steps - 1, target)
+    else bisect1976(lo, mid, steps - 1, target)
+  }
+
+-- Geometric float altitude (m) in the exact US Standard Atmosphere 1976
+-- (native 101,325 Pa, 288.15 K, no biosphere scaling), inverted by 60-step
+-- bisection (< 1e-13 m residual). Clamps to 0 m on ground contact
+-- (floatDensity >= rho(0)). Valid up to 86,000 m; requires
+-- floatDensity(mEff, r) >= standardDensity1976(86000.0).
+-- HB-151 (1 t): 62.06 km; HB-152 (200 t): 23.89 km; HB-153 (6,892 kg): 46.30 km.
+export pure func standardFloatAltitude1976(mEff: float, r: float) -> float
+  requires {
+    mEff >= 1.0e-12 && mEff <= 1.0e40
+    && r >= 1.0e-12 && r <= 1.0e40
+    && floatDensity(mEff, r) >= standardDensity1976(86000.0)
+  }
+  ensures { result >= 0.0 && result <= 86000.0 }
+{
+  if mEff != mEff || r != r then mEff + r
+  else {
+    let target = floatDensity(mEff, r);
+    let rho0 = standardDensity1976(0.0);
+    let rhoTop = standardDensity1976(86000.0);
+    if !(target < rho0) then 0.0
+    else if !(target > rhoTop) then 86000.0
+    else bisect1976(0.0, 86000.0, 60, target)
+  }
+}
+
+-- Isothermal float altitude (m) for alien atmospheres:
+-- H = R* T / (mu g), z = max(0, H ln(rhoGround / floatDensity(mEff, r))).
+-- rhoGround in kg/m^3, tK in K, g in m/s^2, mu in kg/mol, mEff in kg, r in m.
+-- Clamps to 0 m on ground contact.
+export pure func isothermalFloatAltitude(rhoGround: float, tK: float, g: float, mu: float, mEff: float, r: float) -> float
+  requires {
+    rhoGround >= 1.0e-12 && rhoGround <= 1.0e40
+    && tK >= 1.0e-12 && tK <= 1.0e40
+    && g >= 1.0e-12 && g <= 1.0e40
+    && mu >= 1.0e-12 && mu <= 1.0e40
+    && mEff >= 1.0e-12 && mEff <= 1.0e40
+    && r >= 1.0e-12 && r <= 1.0e40
+  }
+  ensures { result >= 0.0 }
+{
+  if rhoGround != rhoGround || tK != tK || g != g || mu != mu || mEff != mEff || r != r
+  then rhoGround + tK + g + mu + mEff + r
+  else {
+    let rhoFloat = floatDensity(mEff, r);
+    if !(rhoFloat < rhoGround) then 0.0
+    else {
+      let scaleH = rGas() * tK / (mu * g);
+      scaleH * log(rhoGround / rhoFloat)
+    }
+  }
+}
+
+-- Vertical bobbing period (s) around neutral buoyancy including 1/2 displaced
+-- air added mass: 2 pi sqrt(1.5 hRho / g). hRho is density scale height (m),
+-- g is local gravity (m/s^2). HB-154: H_rho = 10,420 m gives 251 s.
+export pure func bobPeriod(hRho: float, g: float) -> float
+  requires { hRho >= 0.0 && hRho <= 1.0e40 && g >= 1.0e-12 && g <= 1.0e40 }
+  ensures { result >= 0.0 }
+{
+  if hRho != hRho || g != g then hRho + g
+  else if hRho == 0.0 then 0.0
+  else 2.0 * pi() * sqrt(1.5 * hRho / g)
+}
+
+-- Vertical terminal speed (m/s) under canon C_d = 2 specular-sphere drag for
+-- absolute buoyancy imbalance overweightFrac = |m_eff - rho V| / (rho V)
+-- (unit deficit 1.0 for lift-off at m_eff << rho V): sqrt(delta * 4 r g / 3).
+-- HB-155 (delta = 1): 36.2 m/s; HB-156 (delta = 0.02): 5.11 m/s.
+export pure func terminalSpeed(overweightFrac: float, r: float, g: float) -> float
+  requires {
+    overweightFrac >= 0.0 && overweightFrac <= 1.0e40
+    && r >= 1.0e-12 && r <= 1.0e40
+    && g >= 1.0e-12 && g <= 1.0e40
+  }
+  ensures { result >= 0.0 }
+{
+  if overweightFrac != overweightFrac || r != r || g != g then overweightFrac + r + g
+  else if overweightFrac == 0.0 then 0.0
+  else sqrt(overweightFrac * (4.0 / 3.0) * r * g)
+}
+
+-- Lateral wind force (N) on the landed specular sphere (C_d = 2):
+-- rho w^2 pi r^2. Takes signed wind speed w (m/s) by magnitude; permits zero
+-- wind or density. HB-157: rho = 1.225 kg/m^3, w = 10 m/s, r = 100 m -> 3.85e6 N.
+export pure func windForce(rho: float, w: float, r: float) -> float
+  requires {
+    rho >= 0.0 && rho <= 1.0e40
+    && absf(w) <= 1.0e40
+    && r >= 1.0e-12 && r <= 1.0e40
+  }
+  ensures { result >= 0.0 }
+{
+  if rho != rho || w != w || r != r then rho + w + r
+  else {
+    let speed = absf(w);
+    rho * speed * speed * pi() * r * r
+  }
+}
+
+-- Horizontal crush disc radius (m) on flat ground for an obstacle of height h
+-- (m, 0 <= h <= 2r) beneath a sphere of radius r (m): sqrt(h (2r - h)).
+-- HB-158: r = 100 m, h = 20 m -> 60.0 m.
+export pure func crushRadius(r: float, h: float) -> float
+  requires { r >= 1.0e-12 && r <= 1.0e40 && h >= 0.0 && h <= 2.0 * r }
+  ensures { result >= 0.0 }
+{
+  if r != r || h != h then r + h
+  else {
+    let rad = h * (2.0 * r - h);
+    if rad > 0.0 then sqrt(rad) else 0.0
+  }
+}
+
+-- Relativistic strike kinetic energy (J) of a pocket with effective mass mEff
+-- (kg) at rapidity phi: 2 sinh^2(phi/2) mEff c^2, delegated to dust.grainKinetic
+-- so 1 - beta is never formed. HB-160..HB-166.
+export pure func strikeEnergy(mEff: float, phi: float) -> float
+  requires { mEff >= 0.0 && mEff <= 1.0e40 && phi >= 0.0 && phi <= 20.0 }
+  ensures { result >= 0.0 }
+{
+  if mEff != mEff || phi != phi then mEff + phi
+  else grainKinetic(mEff, phi)
+}
+
+-- Relativistic strike momentum (kg m/s) of a pocket with effective mass mEff
+-- (kg) at rapidity phi: mEff c sinh(phi). HB-170..HB-172, HB-241.
+export pure func strikeMomentum(mEff: float, phi: float) -> float
+  requires { mEff >= 0.0 && mEff <= 1.0e40 && phi >= 0.0 && phi <= 20.0 }
+  ensures { result >= 0.0 }
+{
+  if mEff != mEff || phi != phi then mEff + phi
+  else mEff * cSI() * sinh(phi)
+}
+
+-- Maximum effective mass (kg) bought by freeKg (kg) of free mass on a one-way
+-- photon-drive boost to rapidity phi (no brake): freeKg / phi. HB-164..HB-166.
+export pure func strikeMeffFor(freeKg: float, phi: float) -> float
+  requires { freeKg >= 0.0 && freeKg <= 1.0e40 && phi >= 1.0e-12 && phi <= 20.0 }
+  ensures { result >= 0.0 }
+{
+  if freeKg != freeKg || phi != phi then freeKg + phi
+  else freeKg / phi
+}
+
+-- Gravitational binding energy (J) of a uniform sphere of mass massKg (kg) and
+-- radius radiusM (m): 3 G M^2 / (5 R), G = 6.67430e-11 m^3/(kg s^2).
+-- HB-167..HB-169.
+export pure func uniformBindingEnergy(massKg: float, radiusM: float) -> float
+  requires { massKg >= 1.0e-12 && massKg <= 1.0e40 && radiusM >= 1.0e-12 && radiusM <= 1.0e40 }
+  ensures { result > 0.0 }
+{
+  if massKg != massKg || radiusM != radiusM then massKg + radiusM
+  else 3.0 * gNewton() * massKg * massKg / (5.0 * radiusM)
+}
+
+-- Thermal energy (J) to heat massKg (kg) by deltaK (K) at specificHeat
+-- (J/(kg K)) and vaporize it with latent heat latentJkg (J/kg):
+-- massKg (specificHeat * deltaK + latentJkg). HB-174.
+export pure func vaporizationEnergy(massKg: float, specificHeat: float, deltaK: float, latentJkg: float) -> float
+  requires {
+    massKg >= 1.0e-12 && massKg <= 1.0e40
+    && specificHeat >= 0.0 && specificHeat <= 1.0e40
+    && deltaK >= 0.0 && deltaK <= 1.0e40
+    && latentJkg >= 0.0 && latentJkg <= 1.0e40
+  }
+  ensures { result >= 0.0 }
+{
+  if massKg != massKg || specificHeat != specificHeat || deltaK != deltaK || latentJkg != latentJkg
+  then massKg + specificHeat + deltaK + latentJkg
+  else massKg * (specificHeat * deltaK + latentJkg)
+}
+
+-- Positive-argument asinh without cancellation (same identity as medium.ail:234):
+-- log1p(x + x^2 / (1 + sqrt(1 + x^2))) for x >= 0.
+pure func asinhPos(x: float) -> float =
+  log1p(x + x * x / (1.0 + sqrt(1.0 + x * x)))
+
+-- Atmospheric column density (kg/m^2) swept by a specular sphere of effective
+-- mass mEff (kg) and radius r (m) decelerating from proper-velocity u0 = gamma beta
+-- down to u1 (1e-12 <= u1 <= u0 <= 1e12):
+--   mEff / (pi r^2) * [asinh(1/u1) - asinh(1/u0)].
+-- Returns 0 when u0 == u1. HB-175..HB-178, HB-242..HB-246.
+export pure func stopColumn(mEff: float, r: float, u0: float, u1: float) -> float
+  requires {
+    mEff >= 1.0e-12 && mEff <= 1.0e40
+    && r >= 1.0e-12 && r <= 1.0e40
+    && u1 >= 1.0e-12 && u1 <= u0 && u0 <= 1.0e12
+  }
+  ensures { result >= 0.0 }
+{
+  if mEff != mEff || r != r || u0 != u0 || u1 != u1 then mEff + r + u0 + u1
+  else if u0 == u1 then 0.0
+  else (mEff / (pi() * r * r)) * (asinhPos(1.0 / u1) - asinhPos(1.0 / u0))
+}
+
+-- Mean inward strike-glow fluence (J/m^2) over the inner wall of radius r (m)
+-- from galaxy-frame strike energy e (J), inelastic glow fraction eps in [0, 1]
+-- and inward fraction fIn in [0, 1]: eps * fIn * e / (4 pi r^2).
+-- Bow fluence is 4x this mean; total inward energy is f * 4 pi r^2.
+-- HB-159, HB-179.
+export pure func strikeGlowFluence(eps: float, fIn: float, e: float, r: float) -> float
+  requires {
+    eps >= 0.0 && eps <= 1.0
+    && fIn >= 0.0 && fIn <= 1.0
+    && e >= 0.0 && e <= 1.0e40
+    && r >= 1.0e-12 && r <= 1.0e40
+  }
+  ensures { result >= 0.0 }
+{
+  if eps != eps || fIn != fIn || e != e || r != r then eps + fIn + e + r
+  else eps * fIn * e / (4.0 * pi() * r * r)
+}
+
+-- Kinetic energy (J) gained by a pocket of effective mass mEff (kg) falling
+-- from rest at infinity onto a world with escape speed vEsc (m/s):
+-- 0.5 * mEff * vEsc^2. HB-181: 6.256e7 J/kg at 11,186 m/s.
+export pure func gravityDropEnergy(mEff: float, vEsc: float) -> float
+  requires {
+    mEff >= 0.0 && mEff <= 1.0e40
+    && vEsc >= 0.0 && vEsc <= 1.0e40
+  }
+  ensures { result >= 0.0 }
+{
+  if mEff != mEff || vEsc != vEsc then mEff + vEsc
+  else 0.5 * mEff * vEsc * vEsc
+}
