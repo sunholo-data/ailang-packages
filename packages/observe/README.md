@@ -29,6 +29,9 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
   `planetBudget`, and the reference instrument.
 - `link`: `sefdWm2Hz`, `linkSnr`, `integratedSnr`, `reachM`, `eirpFromErpW`.
 - `wasteheat`: `wasteHeatFactor`, `wasteHeatExcess`, `wasteHeatFractionFor`.
+- `flash` (0.9.0): `solarLuminosityW`, `apparentMagnitude`, `fluxOverHost`,
+  `fluxOverSun`: Sun-referenced apparent magnitude and physical host-star flux
+  ratio of a transient strike flash (OB-233..OB-235).
 - `ladder`: `beamFraction`, `dwellTrackedS`, `onSignalS`, `litShare`,
   `expectedCrossings`, `codedReachM`, `beaconRevisitS`: how long and how often
   a transmitter's beam is on a receiver (OB-119..OB-150).

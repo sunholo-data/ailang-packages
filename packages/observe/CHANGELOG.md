@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.0
+
+Feature: additive `sunholo/observe/flash` module for relativistic strike-flash
+apparent magnitude and physical host-star contrast (Stapledon's Voyage
+R3-LOOP-LANDING-CONTACT M1.4; check rows OB-233..OB-235). Pure, zero effects,
+strict VM and interpreter byte parity (`_smoke.flashProbe`). Keeps
+`sunholo/relativity` pinned at `0.14.1`; all prior exports and tests are
+unchanged.
+
+- `solarLuminosityW()` (`3.828e26 W`, IAU 2015 nominal).
+- `apparentMagnitude(e, fRad, tau, dLy)` = `-26.74 - 2.5 log10(F / 1361)` with
+  `F = e fRad / [4 pi (dLy ly)^2 tau]` (W/m^2), returning the raw unrounded
+  Sun-referenced magnitude on the solar V scale, not a true bolometric one (OB-233: `15.9 mag` for `4.374e23 J` at `fRad = 0.30`,
+  `tau = 100 s`, `dLy = 10 ly`; OB-235: `25.5 mag` for `6.346e19 J` / `15 Gt`).
+- `fluxOverHost(e, fRad, tau, hostLumW)` and `fluxOverSun(e, fRad, tau)`: exact
+  distance-independent physical flux ratio `(e fRad / tau) / hostLumW` avoiding
+  display-rounded magnitude contrast drift (OB-234: `3.428e-6` over a Sun-like
+  host).
+
 ## 0.8.0
 
 Feature (stapledons-godot loop lab departure 19; ledger D-201, Mark 2026-12-16: the pure option,
