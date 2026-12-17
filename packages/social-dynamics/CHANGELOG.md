@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+Add pure, session-free integer-ppm group influence in `sunholo/social_dynamics/influence` (`S = 1,000,000`):
+- **Network construction & apportionment:** `scale`, `rowStochastic`, `coupled`, `similarityWeights`, and `withSources` (stubborn virtual agents with caller-chosen off-diagonal cap enforcement, largest-remainder apportionment breaking equal-remainder ties by lowest column index).
+- **Bounded iteration & support:** `step`, `settle` (`Converged` iff an unchanged step is observed within budget; `CapReached` returns exact `x_cap` with `rounds == cap`, handling integer cycles deterministically), and `weighted`.
+- **Appraisal & half-life decay:** `gain`, `hit`, `halfLifeTable` (256-entry table), and clamped `decay` (`whole >= 20` returns `0` without evaluating a shift, overflow-safe fractional indexing over signed 64-bit integers).
+- **Verification:** verified for bit-exact parity across interpreter and `--strict-bytecode` VM, plus pure `_smoke.influenceDigest`. All existing 0.4.1 modules, exports, and tests are unchanged.
+
 ## 0.4.1
 
 Encode each element once when sorting canonical JSON collections. This reduces
