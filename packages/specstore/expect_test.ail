@@ -1,0 +1,140 @@
+module sunholo/specstore/expect_test
+-- Expected values (0.5.0): a visit's `expect` block and a parameter's `from_url`. Invented data throughout.
+
+import std/result (Ok, Err)
+import std/option (Option, Some, None)
+import std/json (Json, JNull)
+import std/yaml (decode as yamlDecode)
+import std/list (map, filter, length, any)
+import std/string (find)
+import ./model (Std, Spec, Event, ParamRes, toStd, toSpec)
+import ./qa (seenOf, outcomeWith, visitsOf, visitChecks, visitResults, eventCounts)
+
+func y(s: string) -> Json = match yamlDecode(s) { Ok(j) => j, Err(_) => JNull }
+
+func std() -> Std = toStd(y("standard: {name: T, version: \"0.1\", status: draft, owner: Ana}
+rules: []
+vocab: {qa_states: [not tested, pass, fail, blocked], priority: [high, low], types: [text, number], statuses: [Internal]}
+patterns:
+  variable: \"\\\\{\\\\{([A-Za-z][A-Za-z0-9]*)\\\\}\\\\}\"
+fields: {}"))
+
+-- E01 a promotion applied (discount a number); E02 a model page viewed, its name derived from the URL;
+-- E03 items in a list, each named from the URL.
+func spec(e02extra: string, visits: string) -> Spec = toSpec(y("spec: {client: C, project: P, owner: Ana, version: \"1.0\", standard: \"0.1\"}
+site: {base_url: \"https://example.com\", checks: [datalayer]}
+dictionary:
+  - {name: discountAmount, definition: d, type: number, example: \"5\", source: s}
+  - {name: modelName, definition: d, type: text, example: x, source: s}
+events:
+  - {id: E01, eventName: promo_applied, priority: high, parameters: [{key: promo.discount, value: \"{{discountAmount}}\"}, {key: promo.kind, value: percent}]}
+  - {id: E02, eventName: view_model, priority: high, parameters: [{key: model.name, value: \"{{modelName}}\"${e02extra}}]}
+  - {id: E03, eventName: view_list, priority: low, parameters: [{key: \"items[].name\", value: \"{{modelName}}\", from_url: \"/models/([^/?#]+)\"}]}
+visits:
+${visits}"), [])
+
+func vPromo() -> string = "  - {id: V01, url: /promo, consent: none, expects: [E01], expect: {E01: {promo.discount: 20}}}"
+
+func vModel() -> string = "  - {id: V01, url: /models/rav4, consent: none, expects: [E02, E03]}"
+
+func run(url: string, item: string) -> Json =
+  y("{visits: [{id: V01, status: ok, reason: r, datalayer: [{url: \"${url}\", item: ${item}}], hits: []}]}")
+
+func ev(sp: Spec, id: string) -> Event = match filter(\e. e.id == id, sp.events) { [e, ..._] => e, [] => ev(sp, "E01") }
+
+-- E02's from_url, and with ignore_case.
+func fu() -> string = ", from_url: \"/models/([^/?#]+)\""
+func fuIc() -> string = "${fu()}, ignore_case: true"
+
+func outcome(sp: Spec, o: Json, id: string) -> (int, string) = outcomeWith(std(), false, visitsOf(sp), seenOf(o), ev(sp, id))
+
+func sev(r: (int, string)) -> int = match r { (s, _) => s }
+func note(r: (int, string)) -> string = match r { (_, n) => n }
+
+func promo(d: string) -> Json = run("https://example.com/promo", "{event: promo_applied, promo: {discount: ${d}, kind: percent}}")
+
+func model(path: string, name: string) -> Json = run("https://example.com${path}", "{event: view_model, model: {name: ${name}}}")
+
+-- ── the visit's expect block ────────────────────────────────────────────────
+
+test "a discount that differs from what the visit expects fails, saying where the expectation came from" {
+  let r = outcome(spec("", vPromo()), promo("10"), "E01");
+  sev(r) == 2 && find(note(r), "promo.discount is \"10\"; the visit expects \"20\"") >= 0
+}
+
+test "the expected discount matches, as a number (20.0 is 20)" {
+  sev(outcome(spec("", vPromo()), promo("20"), "E01")) == 0 && sev(outcome(spec("", vPromo()), promo("20.0"), "E01")) == 0
+}
+
+test "without an expectation a wrong-but-valid value still passes, as before (opt-in)" {
+  sev(outcome(spec("", "  - {id: V01, url: /promo, consent: none, expects: [E01]}"), promo("10"), "E01")) == 0
+}
+
+test "a checked expectation reads as the spec says, not only present" {
+  match visitResults(std(), false, visitsOf(spec("", vPromo())), seenOf(promo("20")), ev(spec("", vPromo()), "E01")) {
+    [r] => any(\p. p.key == "promo.discount" && p.status == "as the spec says", r.params),
+    _ => false
+  }
+}
+
+test "a failed expectation counts as a parameter that does not match" {
+  eventCounts(std(), visitsOf(spec("", vPromo())), seenOf(promo("10")), ev(spec("", vPromo()), "E01")) == (1, 2)
+}
+
+-- ── from_url ────────────────────────────────────────────────────────────────
+
+test "a model that is not the page's model fails, naming the path (never the query string)" {
+  let r = outcome(spec(fu(), vModel()), model("/models/rav4?utm_source=mail", "Yaris"), "E02");
+  sev(r) == 2 && find(note(r), "model.name is \"Yaris\"; from the URL /models/rav4 it should be \"rav4\"") >= 0
+    && find(note(r), "utm_source") < 0
+}
+
+test "the page's own model matches" { sev(outcome(spec(fu(), vModel()), model("/models/rav4", "rav4"), "E02")) == 0 }
+
+test "case differs: fails by default, matches with ignore_case" {
+  sev(outcome(spec(fu(), vModel()), model("/models/rav4", "RAV4"), "E02")) == 2
+    && sev(outcome(spec(fuIc(), vModel()), model("/models/rav4", "RAV4"), "E02")) == 0
+}
+
+test "a page the pattern is not about is not judged on it" {
+  sev(outcome(spec(fu(), vModel()), model("/compare", "Yaris"), "E02")) == 0
+}
+
+test "the visit's expectation wins over from_url" {
+  let vs = "  - {id: V01, url: /models/rav4, consent: none, expects: [E02], expect: {E02: {model.name: Corolla}}}";
+  sev(outcome(spec(fu(), vs), model("/models/rav4", "Corolla"), "E02")) == 0
+    && sev(outcome(spec(fu(), vs), model("/models/rav4", "rav4"), "E02")) == 2
+}
+
+test "every item of a list is held to the page's model; the first wrong one is named" {
+  let r = outcome(spec(fu(), vModel()), run("https://example.com/models/rav4", "{event: view_list, items: [{name: rav4}, {name: yaris}]}"), "E03");
+  sev(r) == 2 && find(note(r), "items[1].name is \"yaris\"") >= 0
+}
+
+-- ── the plan is checked ─────────────────────────────────────────────────────
+
+func problems(e02extra: string, visits: string) -> [string] =
+  map(\p. match p { (_, m) => m }, filter(\p. match p { (k, _) => k == "expected-values" }, visitChecks(spec(e02extra, visits))))
+
+func says(ps: [string], s: string) -> bool = any(\m. find(m, s) >= 0, ps)
+
+test "a well-formed plan has no expected-values problems" { length(problems("", vPromo())) == 0 && length(problems(fu(), vModel())) == 0 }
+
+test "expect on an event the visit does not expect" {
+  says(problems("", "  - {id: V01, url: /, consent: none, expects: [E02], expect: {E01: {promo.discount: 20}}}"), "the visit does not expect it")
+}
+
+test "expect on an unknown parameter, and on a fixed one" {
+  says(problems("", "  - {id: V01, url: /, consent: none, expects: [E01], expect: {E01: {promo.amount: 20}}}"), "has no such parameter")
+    && says(problems("", "  - {id: V01, url: /, consent: none, expects: [E01], expect: {E01: {promo.kind: fixed}}}"), "expect only {{variable}} parameters")
+}
+
+test "expect on an event not in the spec" {
+  says(problems("", "  - {id: V01, url: /, consent: none, expects: [E01], expect: {E09: {x: 1}}}"), "E09, which is not in the spec")
+}
+
+test "from_url must be a valid pattern with a group" {
+  says(problems(", from_url: \"/models/[\"", vModel()), "not a valid pattern")
+    && says(problems(", from_url: \"/models/\"", vModel()), "has no group")
+    && says(problems("", "  - {id: V01, url: /promo, consent: none, expects: [E01]}") , "") == false
+}
