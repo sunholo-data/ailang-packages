@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.5.0
+
+Expected values: a `{{variable}}` parameter can now be held to the value it must carry on a given page,
+not only to being present, of the right type and one of its allowed values. A wrong-but-valid value (a
+discount of 10 where the promotion is worth 20; another model's name on a model page) used to pass.
+
+Two ways, both written in the tagging plan, both opt-in. A plan that uses neither is judged exactly as
+before.
+
+- **On the visit**, `expect`, for the result of the visit's own test inputs, by event and parameter key:
+
+      - {id: V03, url: /promo, consent: accept, expects: [E07], expect: {E07: {promo.discount: 20}}}
+
+- **On the parameter**, `from_url`: an RE2 pattern whose first group, matched on the URL of the page that
+  pushed, is the value. Written once per parameter, not once per page. `ignore_case: true` where only the
+  case may differ. A page the pattern does not match is not judged on it.
+
+      - {key: model.name, value: "{{modelName}}", from_url: "/models/([^/?#]+)", ignore_case: true}
+
+The visit's expectation wins over `from_url`. Numbers compare as numbers (20.0 is 20). An array key
+(`items[].name`) holds every element to the value. A mismatch is a failure, like a missing event; its line
+says where the expectation came from, naming only the path of the URL, never the query string:
+
+    service.name is "Consulting"; from the URL /services/analytics it should be "analytics"
+    cta.location is "footer"; the visit expects "header"
+
+A parameter checked against an expectation reads "as the spec says" in the round, not "present".
+
+`specstore check` gains the check key `expected-values` (switch it on with a rule in the standard; the
+template carries one, proposed): `expect` names events the visit expects and their `{{variable}}`
+parameters, not fixed ones or unknown keys; `from_url` is on a `{{variable}}`, compiles, and has a group.
+
+How: `seenOf` keeps each push's page URL on the push under a reserved key (`__specstore_page`), so the
+judging functions see it without a new argument. `oneParam`, `paramProblems`, `paramsMatched`,
+`paramResults` and `inVisitWith` take the visit's expectations for the event (`expectOf`); `bestPush` keeps
+its signature (no expectations) beside `bestPushFor`.
+
+Toolchain: AILANG v1.0.0. The `sunholo/ailang_parse` dependency moves from 0.59.0 to 0.73.0, since 0.59.0
+uses `nth_or`, renamed `nthOr` in v1.0.0, so 0.4.1's CLI no longer loads on a current compiler. Tests:
+`expect_test.ail` (16, new), `check_test.ail` (23), `qa_test.ail` (49), `view_test.ail` (13),
+`deliver_test.ail` (10): 111 passed on v1.0.0.
+
 ## 0.4.1
 
 Fix: the implementation guide's tables were unreadable in Apple Pages (every column one character
