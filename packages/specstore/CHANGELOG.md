@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+Fix: the `specstore` launcher did not start on AILANG v1.0.0. Its `[bin]` caps were `IO,FS,Env`, but
+`main` declares `Declassify` as well (the audit's information-flow checks), and v1.0.0 refuses an entry
+point granted less than it declares (`E_CAPS_MISSING`). The caps are now `IO,FS,Env,Declassify`, the
+package's own `[effects] max`. 0.5.0's code is unchanged.
+
 ## 0.5.0
 
 Expected values: a `{{variable}}` parameter can now be held to the value it must carry on a given page,
