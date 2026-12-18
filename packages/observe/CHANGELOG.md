@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0
+
+Feature: additive pure imaging and survey APIs for OB-218..OB-232
+(Stapledon’s Voyage R3-LOOP-VIEW-BANK-IMAGING). Relativity is pinned to
+0.15.0 for direct reuse of bubble.floatDensity and bubble.windForce.
+
+- Imaging: Rayleigh disc resolution, deconvolution penalty, exposure inversion,
+  continuous sampling-capped pixels and WholeDisc/Resolved classification.
+- One-hour photometry and complete turns, illumination kernel and FWHM,
+  diffraction/seeing resolution and master pixel scales.
+- Survey: explicit-density orbit drag and wind loads, log-interpolated float
+  altitude, and impulsive deorbit and climb burns with supplied GM and air speed.
+- Independent stdlib Python game oracle and 54 named package checks, with
+  strict VM/interpreter tests and byte parity via _smoke.imagingProbe.
+  Physics remains unrounded; atmosphere anchors are caller inputs.
+
 ## 0.9.0
 
 Feature: additive `sunholo/observe/flash` module for relativistic strike-flash
