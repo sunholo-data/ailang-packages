@@ -372,6 +372,17 @@ Validation commands: `ailang lock`, `ailang check --package .`,
 that involve transcendental functions are runtime assertions, not claimed
 SMT proofs. Packages remain unpublished until the attended release handoff.
 
+Validation of 0.7.0 on AILANG v1.0.0, 2026-12-18: check 29 files; strict-VM
+suite and native suite 195 passed, 0 failed, 0 skipped (`upheaval_test.ail`:
+37 named tests); `tools/world_upheavals_ref.py --check` in the game repo is the
+independent oracle (33 checks). Seven deliberate faults in `history.ail` were
+killed (float cell bound, 2^20 span, clamped unrest, swapped merge order,
+same-grid-point slot order, injected record fields, the history's end clip).
+The upheaval `ensures` clauses are documentation checked by the verifier where
+it can: `ailang test` does not evaluate them, and `ailang run
+--verify-contracts` checks them only on the interpreter, so the named tests,
+not the contracts, are the behavioural gate.
+
 Validation of 0.3.0 on AILANG v0.56.1 (`05c860a`), 2026-11-12: check 24 files;
 native 129 passed, 0 failed, 0 skipped; strict-VM suite 129 passed with 126
 named-test bodies on the VM and none falling back. `acceptanceProbability`
