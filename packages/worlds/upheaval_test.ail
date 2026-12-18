@@ -1,0 +1,258 @@
+module sunholo/worlds/upheaval_test
+-- Tests for sunholo/worlds 0.7.0 keyed upheaval stream and unrest thinning (LL-5, D-208).
+-- Private SplitMix64 helpers below are copied from sim/rng.ail for deterministic testing
+-- only; no RNG lives in public package modules.
+import ./history (
+  UpheavalKind, Disaster, Revolution, Schism, Coup, Strike,
+  Origin, BaseStream, UnrestStream, Injected,
+  Upheaval, Candidate,
+  Draw, CountDraw, PositionDraw, KindDraw, KeepDraw,
+  Endpoint, Start, End,
+  StreamError, InvalidUniform, NonFiniteEndpoint, ReversedWindow, BadRate, OversizedWindow, BadUnrest,
+  upheavalCellYr, upheavalCap, upheavalGrid, upheavalDomainYr, maxUpheavalSpanYr,
+  maxUpheavalRatePerYr, referenceUpheavalRatePerYr, unrestFactor, unrestScale,
+  revolutionShare, disasterHitPpm, revolutionHitPpm,
+  upheavalStream, unrestCandidates, keeps
+)
+import std/result (Result, Ok, Err)
+import std/math (intToFloat, pow)
+import std/list (length, foldl)
+
+-- ---- Private test-only SplitMix64 (copied verbatim from sim/rng.ail) -------------
+pure func golden() -> int = 0 - 7046029254386353131 -- 0x9e3779b97f4a7c15
+pure func mulA() -> int = 0 - 4658895280553007687   -- 0xbf58476d1ce4e5b9
+pure func mulB() -> int = 0 - 7723592293110705685   -- 0x94d049bb133111eb
+pure func shr(x: int, k: int) -> int = (x >> k) & ((1 << (64 - k)) - 1)
+pure func mix64(z0: int) -> int {
+  let z1 = (z0 ^ shr(z0, 30)) * mulA();
+  let z2 = (z1 ^ shr(z1, 27)) * mulB();
+  z2 ^ shr(z2, 31)
+}
+pure func splitmix64(state: int, n: int) -> int = mix64(state + (n + 1) * golden())
+pure func top53(v: int) -> int = shr(v, 11)
+pure func unit53(v: int) -> float = intToFloat(top53(v)) / 9007199254740992.0
+pure func testSource(key: int) -> (int) -> float {
+  let st = mix64(key);
+  \i. unit53(splitmix64(st, i))
+}
+
+-- ---- Shared test helpers and exact fixtures --------------------------------------
+pure func nanF() -> float = 0.0 / 0.0
+pure func posInf() -> float = 1.0 / 0.0
+pure func negInf() -> float = (0.0 - 1.0) / 0.0
+pure func domD() -> float = 1099511627776.0
+pure func spanL() -> float = 524288.0
+pure func gridG() -> float = 1.0 / 8192.0
+pure func subS() -> float = pow(2.0, 0.0 - 1074.0)
+pure func oneMinusUlp() -> float = 1.0 - 1.0 / 9007199254740992.0
+
+pure func patch1(u: (int) -> float, idx: int, v: float) -> (int) -> float =
+  \i. if i == idx then v else u(i)
+
+pure func patch2(u: (int) -> float, i1: int, v1: float, i2: int, v2: float) -> (int) -> float =
+  \i. if i == i1 then v1 else if i == i2 then v2 else u(i)
+
+pure func ev(t: float, k: UpheavalKind, o: Origin) -> Upheaval =
+  { t: t, kind: k, hPpm: if k == Revolution then 500000 else 300000, origin: o }
+
+pure func cand(t: float, k: UpheavalKind, kp: int) -> Candidate =
+  { t: t, kind: k, hPpm: if k == Revolution then 500000 else 300000, keepPpm: kp }
+
+pure func eqUpheaval(a: Upheaval, b: Upheaval) -> bool =
+  a.t == b.t && a.kind == b.kind && a.hPpm == b.hPpm && a.origin == b.origin
+
+pure func eqCandidate(a: Candidate, b: Candidate) -> bool =
+  a.t == b.t && a.kind == b.kind && a.hPpm == b.hPpm && a.keepPpm == b.keepPpm
+
+pure func eqUpheavals(xs: [Upheaval], ys: [Upheaval]) -> bool = match xs {
+  [] => match ys { [] => true, _ => false },
+  a :: ar => match ys { [] => false, b :: br => eqUpheaval(a, b) && eqUpheavals(ar, br) }
+}
+
+pure func eqCandidates(xs: [Candidate], ys: [Candidate]) -> bool = match xs {
+  [] => match ys { [] => true, _ => false },
+  a :: ar => match ys { [] => false, b :: br => eqCandidate(a, b) && eqCandidates(ar, br) }
+}
+
+pure func isOkU(r: Result[[Upheaval], StreamError], exp: [Upheaval]) -> bool = match r {
+  Ok(xs) => eqUpheavals(xs, exp),
+  Err(_) => false
+}
+
+pure func isOkULen(r: Result[[Upheaval], StreamError], n: int) -> bool = match r {
+  Ok(xs) => length(xs) == n,
+  Err(_) => false
+}
+
+pure func isOkC(r: Result[[Candidate], StreamError], exp: [Candidate]) -> bool = match r {
+  Ok(xs) => eqCandidates(xs, exp),
+  Err(_) => false
+}
+
+pure func isOkBool(r: Result[bool, StreamError], exp: bool) -> bool = match r {
+  Ok(b) => b == exp,
+  Err(_) => false
+}
+
+pure func isErr[a](r: Result[a, StreamError], exp: StreamError) -> bool = match r {
+  Ok(_) => false,
+  Err(e) => e == exp
+}
+
+pure func allUpheavals(p: (Upheaval) -> bool, xs: [Upheaval]) -> bool =
+  foldl(\acc x. acc && p(x), true, xs)
+
+pure func expectedUH3() -> [Upheaval] = [
+  ev(181.5513916015625, Revolution, BaseStream),
+  ev(301.3450927734375, Disaster, BaseStream),
+  ev(505.6673583984375, Revolution, BaseStream),
+  ev(585.2152099609375, Disaster, BaseStream),
+  ev(701.6497802734375, Disaster, BaseStream),
+  ev(999.13671875, Revolution, BaseStream)
+]
+
+pure func expectedUH7() -> [Candidate] = [
+  cand(31.9552001953125, Revolution, 887847),
+  cand(132.9930419921875, Revolution, 738684),
+  cand(169.6968994140625, Disaster, 574861),
+  cand(211.4378662109375, Disaster, 233264),
+  cand(236.2086181640625, Disaster, 854253),
+  cand(261.076416015625, Revolution, 841340),
+  cand(324.3480224609375, Disaster, 228885),
+  cand(412.268798828125, Revolution, 428742),
+  cand(423.083740234375, Disaster, 919698),
+  cand(570.0528564453125, Disaster, 8878),
+  cand(598.56982421875, Disaster, 316174),
+  cand(600.5240478515625, Revolution, 230660),
+  cand(798.0426025390625, Disaster, 831061)
+]
+
+-- ---- M1.2 named tests (12) -------------------------------------------------------
+
+test "UH-1 constants" {
+  upheavalCellYr() == 128.0
+  && upheavalCap() == 64
+  && upheavalGrid() == 1048576
+  && upheavalDomainYr() == 1099511627776.0
+  && maxUpheavalSpanYr() == 524288.0
+  && maxUpheavalRatePerYr() == 0.03125
+  && referenceUpheavalRatePerYr() == 0.005
+  && unrestFactor() == 3
+  && unrestScale() == 1000000
+  && revolutionShare() == 0.5
+  && disasterHitPpm() == 300000
+  && revolutionHitPpm() == 500000
+}
+
+test "UH-2 endpoints" {
+  let u = testSource(185);
+  isOkU(upheavalStream(u, 0.005, 10.0, 10.0), [])
+  && isErr(upheavalStream(u, 0.005, 10.0, 5.0), ReversedWindow(10.0, 5.0))
+  && isErr(upheavalStream(u, 0.005, nanF(), 10.0), NonFiniteEndpoint(Start))
+  && isErr(upheavalStream(u, 0.005, negInf(), 0.0), NonFiniteEndpoint(Start))
+  && isErr(upheavalStream(u, 0.005, nanF(), nanF()), NonFiniteEndpoint(Start))
+  && isErr(upheavalStream(u, 0.005, 0.0, posInf()), NonFiniteEndpoint(End))
+  && isErr(upheavalStream(u, 0.005, 5.0, nanF()), NonFiniteEndpoint(End))
+  && isErr(upheavalStream(u, nanF(), nanF(), 5.0), NonFiniteEndpoint(Start))
+  && isErr(upheavalStream(u, nanF(), 10.0, 5.0), ReversedWindow(10.0, 5.0))
+}
+
+pure func checkBadRate(u: (int) -> float, r: float) -> bool =
+  isErr(upheavalStream(u, r, 0.0, 1024.0), BadRate)
+  && isErr(upheavalStream(u, r, 10.0, 10.0), BadRate)
+
+test "UH-2 rates" {
+  let u = testSource(185);
+  checkBadRate(u, 0.0)
+  && checkBadRate(u, 0.0 - 0.005)
+  && checkBadRate(u, nanF())
+  && checkBadRate(u, posInf())
+  && checkBadRate(u, 0.03125000001)
+}
+
+test "UH-2 span" {
+  let u = testSource(185);
+  -- Poison cell 4096 (index 256*4096 = 1048576) and cell -2 (index -512) to verify cell bounds
+  let u1 = patch1(u, 1048576, nanF());
+  let u2 = patch2(u, 0 - 512, nanF(), 1048576, nanF());
+  isOkULen(upheavalStream(u1, 0.005, 0.0, spanL()), 2667)
+  && isOkULen(upheavalStream(u2, 0.005, 0.0 - 0.5, spanL() - 0.5), 2667)
+  && isErr(upheavalStream(u, 0.005, 0.0, spanL() + 1.0), OversizedWindow(524289.0))
+}
+
+test "UH-2 clamp" {
+  let u = testSource(185);
+  isErr(upheavalStream(u, 0.005, 0.0, 1e300), OversizedWindow(domD()))
+  && isOkULen(upheavalStream(u, 0.005, domD() - spanL(), domD() + 1000.0), 2615)
+  && isErr(upheavalStream(u, 0.005, domD() - spanL() - 1.0, domD() + 1000.0), OversizedWindow(524289.0))
+  && isOkU(upheavalStream(u, 0.005, 2.0 * domD(), 4.0 * domD()), [])
+}
+
+test "UH-9(a) base draws" {
+  let u = testSource(185);
+  isErr(upheavalStream(patch1(u, 256, nanF()), 0.005, 0.0, 1024.0), InvalidUniform(1, 256, CountDraw))
+  && isErr(upheavalStream(patch1(u, 256, 1.0), 0.005, 0.0, 1024.0), InvalidUniform(1, 256, CountDraw))
+  && isErr(upheavalStream(patch1(u, 257, nanF()), 0.005, 0.0, 1024.0), InvalidUniform(1, 257, PositionDraw))
+  && isErr(upheavalStream(patch1(u, 321, 0.0 - 0.25), 0.005, 0.0, 1024.0), InvalidUniform(1, 321, KindDraw))
+  && isErr(upheavalStream(\i. 1.0, 0.005, 0.0, 1024.0), InvalidUniform(0, 0, CountDraw))
+}
+
+test "UH-9(b) candidate draws" {
+  let u = testSource(186);
+  isErr(unrestCandidates(patch1(u, 0, nanF()), 0.005, 0.0, 1024.0), InvalidUniform(0, 0, CountDraw))
+  && isErr(unrestCandidates(patch1(u, 1, nanF()), 0.005, 0.0, 1024.0), InvalidUniform(0, 1, PositionDraw))
+  && isErr(unrestCandidates(patch1(u, 65, 2.0), 0.005, 0.0, 1024.0), InvalidUniform(0, 65, KindDraw))
+  && isErr(unrestCandidates(patch1(u, 129, nanF()), 0.005, 0.0, 1024.0), InvalidUniform(0, 129, KeepDraw))
+  && isErr(unrestCandidates(patch1(u, 129, 1.0), 0.005, 0.0, 1024.0), InvalidUniform(0, 129, KeepDraw))
+}
+
+test "UH-9(c) unread" {
+  let u185 = testSource(185);
+  let u186 = testSource(186);
+  let exp3 = expectedUH3();
+  isOkU(upheavalStream(patch1(u185, 258, nanF()), 0.005, 0.0, 1024.0), exp3)
+  && isOkU(upheavalStream(patch1(u185, 322, nanF()), 0.005, 0.0, 1024.0), exp3)
+  && isOkU(upheavalStream(patch1(u185, 385, nanF()), 0.005, 0.0, 1024.0), exp3)
+  && isOkU(upheavalStream(patch1(u185, 456, nanF()), 0.005, 0.0, 1024.0), exp3)
+  && isOkC(unrestCandidates(patch1(u186, 130, nanF()), 0.005, 0.0, 1024.0), expectedUH7())
+}
+
+test "UH-9(d) boundary" {
+  let p = patch1(testSource(185), 256, nanF());
+  isOkU(upheavalStream(p, 0.005, 0.0, 128.0), [])
+  && isErr(upheavalStream(p, 0.005, 0.0, 128.0 + gridG()), InvalidUniform(1, 256, CountDraw))
+}
+
+test "UH-9(d) tiny" {
+  let s = subS();
+  let p = patch1(testSource(185), 0, nanF());
+  s > 0.0 && s / 128.0 == 0.0
+  && isErr(upheavalStream(p, 0.005, 0.0, s), InvalidUniform(0, 0, CountDraw))
+  && isErr(upheavalStream(p, 0.005, 0.0 - 1.0, s), InvalidUniform(0, 0, CountDraw))
+}
+
+test "UH-9(f) keeps" {
+  let c0 = cand(31.9552001953125, Revolution, 887847);
+  isErr(keeps(c0, 1000001), BadUnrest(31.9552001953125, 1000001))
+  && isErr(keeps(c0, 0 - 1), BadUnrest(31.9552001953125, 0 - 1))
+  && isOkBool(keeps(c0, 1000000), true)
+  && isOkBool(keeps(c0, 887847), false)
+  && isOkBool(keeps(c0, 887848), true)
+}
+
+pure func checkCraftedCount(u0: float, rate: float, expN: int) -> bool {
+  let src = \i. if i == 0 then u0 else if i == 256 then nanF() else 0.5;
+  match upheavalStream(src, rate, 0.0, 128.0) {
+    Err(_) => false,
+    Ok(xs) => length(xs) == expN && allUpheavals(\e. eqUpheaval(e, ev(64.0, Disaster, BaseStream)), xs)
+  }
+}
+
+test "UH-11 counts" {
+  checkCraftedCount(0.0, 0.005, 0)
+  && checkCraftedCount(0.6, 0.005, 1)
+  && checkCraftedCount(0.9, 0.005, 2)
+  && checkCraftedCount(0.99, 0.005, 3)
+  && checkCraftedCount(0.999999999, 0.03125, 21)
+  && checkCraftedCount(oneMinusUlp(), 0.03125, 64)
+}
