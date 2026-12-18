@@ -1,0 +1,546 @@
+module sunholo/social_dynamics/influence
+
+import std/list (length)
+import std/result (Result, Ok, Err)
+
+-- Pure integer-ppm Friedkin-Johnsen / DeGroot group influence (S = 1,000,000).
+-- Separate numeric domain from the session engine's +/- 10^9 limit:
+-- signed 64-bit intermediates on the pinned arm64 evaluator and VM;
+-- planned sizing envelope is 1..15 agents including virtual sources (design §4.3),
+-- with overflow-safe helpers and no artificial 15-agent rejection.
+--
+-- [C183] §15 settle status contract:
+--   Converged  iff an unchanged step was observed within the cap budget
+--              (rounds < cap and step(net, u, result.x) == result.x).
+--   CapReached iff all `cap` evaluations changed x (rounds == cap and
+--              result.x is the exact iterate x_cap; even a fixed start at
+--              cap 0 returns CapReached without spending an evaluation).
+--
+-- [C183] §15 apportionment & source rules:
+--   Largest-remainder apportionment breaks equal-remainder ties by lowest
+--   original column index j and never awards to excluded cells.
+--   Raw scores up to S^2 use direct 64-bit products (target * score <= S^3);
+--   larger raw proportions use overflow-safe binary quotient/remainder doubling.
+
+export type Net = { n: int, w: [[int]], lambda: [int] } deriving (Eq)
+export type Sourced = { net: Net, u: [int], x: [int] } deriving (Eq)
+export type SettleStatus = Converged | CapReached deriving (Eq)
+export type Settled = { x: [int], rounds: int, status: SettleStatus } deriving (Eq)
+
+type DivRem = { q: int, r: int }
+type RemEntry = { idx: int, rem: int }
+
+pure func ppmScale() -> int = 1000000
+pure func maxInt64() -> int = 9223372036854775807
+
+pure func inPpm(v: int) -> bool = v >= 0 && v <= ppmScale()
+
+pure func allPpm(xs: [int]) -> bool = match xs {
+  [] => true,
+  h :: t => inPpm(h) && allPpm(t)
+}
+
+pure func sumAcc(xs: [int], acc: int) -> int = match xs {
+  [] => acc,
+  h :: t =>
+    if h >= 0 && acc <= maxInt64() - h then sumAcc(t, acc + h)
+    else if h < 0 && acc >= (0 - maxInt64()) - h then sumAcc(t, acc + h)
+    else acc
+}
+
+pure func sumList(xs: [int]) -> int = sumAcc(xs, 0)
+
+pure func checkedNonNegSumAcc(xs: [int], acc: int) -> Result[int, string] = match xs {
+  [] => Ok(acc),
+  h :: t =>
+    if h < 0 then Err("negative_weight")
+    else if acc > maxInt64() - h then Err("weight_sum_overflow")
+    else checkedNonNegSumAcc(t, acc + h)
+}
+
+pure func validRow(row: [int], n: int) -> bool =
+  length(row) == n && allPpm(row) && sumList(row) == ppmScale()
+
+pure func validRows(rows: [[int]], n: int) -> bool = match rows {
+  [] => true,
+  r :: rt => validRow(r, n) && validRows(rt, n)
+}
+
+pure func validSquareStochastic(w: [[int]]) -> bool =
+  length(w) > 0 && validRows(w, length(w))
+
+pure func validSquarePpmRows(rows: [[int]], n: int) -> bool = match rows {
+  [] => true,
+  r :: rt => length(r) == n && allPpm(r) && validSquarePpmRows(rt, n)
+}
+
+pure func validSquarePpm(m: [[int]]) -> bool =
+  length(m) > 0 && validSquarePpmRows(m, length(m))
+
+pure func nthInt(xs: [int], idx: int) -> int = match xs {
+  [] => 0,
+  h :: t => if idx == 0 then h else nthInt(t, idx - 1)
+}
+
+pure func repeatInt(val: int, count: int) -> [int] =
+  if count <= 0 then [] else val :: repeatInt(val, count - 1)
+
+pure func unitRowAt(len: int, pos: int, cur: int) -> [int] =
+  if cur >= len then []
+  else (if cur == pos then ppmScale() else 0) :: unitRowAt(len, pos, cur + 1)
+
+pure func setAt(xs: [int], idx: int, val: int) -> [int] = match xs {
+  [] => [],
+  h :: t => if idx == 0 then val :: t else h :: setAt(t, idx - 1, val)
+}
+
+pure func diagLambdas(rows: [[int]], idx: int) -> [int] = match rows {
+  [] => [],
+  r :: rt => (ppmScale() - nthInt(r, idx)) :: diagLambdas(rt, idx + 1)
+}
+
+pure func isCoupledRows(rows: [[int]], lambdas: [int], idx: int) -> bool = match (rows, lambdas) {
+  ([], []) => true,
+  (r :: rt, l :: lt) => l == ppmScale() - nthInt(r, idx) && isCoupledRows(rt, lt, idx + 1),
+  _ => false
+}
+
+pure func validNet(net: Net) -> bool =
+  net.n > 0 &&
+  length(net.w) == net.n &&
+  validRows(net.w, net.n) &&
+  length(net.lambda) == net.n &&
+  allPpm(net.lambda)
+
+pure func isCoupledNet(net: Net) -> bool =
+  validNet(net) && isCoupledRows(net.w, net.lambda, 0)
+
+pure func dotAcc(a: [int], b: [int], acc: int) -> int = match (a, b) {
+  ([], []) => acc,
+  (ha :: ta, hb :: tb) =>
+    let prod = ha * hb in
+    if prod >= 0 && acc <= maxInt64() - prod then dotAcc(ta, tb, acc + prod)
+    else acc,
+  _ => acc
+}
+
+pure func dot(a: [int], b: [int]) -> int = dotAcc(a, b, 0)
+
+pure func stepRows(rows: [[int]], lambdas: [int], us: [int], x: [int]) -> [int] = match (rows, lambdas, us) {
+  ([], [], []) => [],
+  (r :: rt, l :: lt, ui :: ut) =>
+    let mean = dot(r, x) / ppmScale() in
+    let nextVal = (l * mean + (ppmScale() - l) * ui) / ppmScale() in
+    nextVal :: stepRows(rt, lt, ut, x),
+  _ => []
+}
+
+pure func settleLoop(net: Net, u: [int], cur: [int], k: int, cap: int) -> Settled =
+  if k == cap then { x: cur, rounds: cap, status: CapReached }
+  else
+    let y = step(net, u, cur) in
+    if y == cur then { x: cur, rounds: k, status: Converged }
+    else settleLoop(net, u, y, k + 1, cap)
+
+-- Diagnostic ensures-only replay for CapReached postcondition; never used by settleLoop.
+pure func replaySteps(net: Net, u: [int], cur: [int], rem: int) -> [int] =
+  if rem <= 0 then cur else replaySteps(net, u, step(net, u, cur), rem - 1)
+
+-- Overflow-safe (target * score) divmod total for 0 <= target <= S and 0 <= score <= total.
+pure func mulDivModDoubling(target: int, score: int, total: int) -> DivRem =
+  if target <= 0 then { q: 0, r: 0 }
+  else
+    let half = mulDivModDoubling(target / 2, score, total) in
+    let dq = half.q * 2 in
+    let doubledQ = if half.r >= total - half.r then dq + 1 else dq in
+    let doubledR = if half.r >= total - half.r then half.r - (total - half.r) else half.r + half.r in
+    if target % 2 == 1 then
+      if doubledR >= total - score then { q: doubledQ + 1, r: doubledR - (total - score) }
+      else { q: doubledQ, r: doubledR + score }
+    else { q: doubledQ, r: doubledR }
+
+pure func mulDivMod(target: int, score: int, total: int) -> DivRem =
+  if target <= 0 || score <= 0 then { q: 0, r: 0 }
+  else if score <= maxInt64() / target then
+    let prod = target * score in
+    { q: prod / total, r: prod % total }
+  else mulDivModDoubling(target, score, total)
+
+pure func sumEligibleAcc(scores: [int], elig: [bool], acc: int) -> int = match (scores, elig) {
+  ([], []) => acc,
+  (s :: st, e :: et) =>
+    if e then sumEligibleAcc(st, et, acc + s)
+    else sumEligibleAcc(st, et, acc),
+  _ => acc
+}
+
+pure func baseShares(scores: [int], elig: [bool], target: int, total: int) -> [int] = match (scores, elig) {
+  ([], []) => [],
+  (s :: st, e :: et) =>
+    let q = if e then (mulDivMod(target, s, total)).q else 0 in
+    q :: baseShares(st, et, target, total),
+  _ => []
+}
+
+pure func remEntries(scores: [int], elig: [bool], target: int, total: int, idx: int) -> [RemEntry] = match (scores, elig) {
+  ([], []) => [],
+  (s :: st, e :: et) =>
+    if e then
+      let r = (mulDivMod(target, s, total)).r in
+      { idx: idx, rem: r } :: remEntries(st, et, target, total, idx + 1)
+    else remEntries(st, et, target, total, idx + 1),
+  _ => []
+}
+
+-- Rank higher remainder first; break equal-remainder ties by lowest original column index.
+pure func remComesBefore(a: RemEntry, b: RemEntry) -> bool =
+  a.rem > b.rem || (a.rem == b.rem && a.idx < b.idx)
+
+pure func insertRem(entry: RemEntry, sorted: [RemEntry]) -> [RemEntry] = match sorted {
+  [] => [entry],
+  h :: t => if remComesBefore(entry, h) then entry :: h :: t else h :: insertRem(entry, t)
+}
+
+pure func sortRems(entries: [RemEntry]) -> [RemEntry] = match entries {
+  [] => [],
+  h :: t => insertRem(h, sortRems(t))
+}
+
+pure func takeIndices(entries: [RemEntry], count: int) -> [int] =
+  if count <= 0 then []
+  else match entries {
+    [] => [],
+    h :: t => h.idx :: takeIndices(t, count - 1)
+  }
+
+pure func containsInt(xs: [int], target: int) -> bool = match xs {
+  [] => false,
+  h :: t => h == target || containsInt(t, target)
+}
+
+pure func addBonuses(base: [int], winners: [int], idx: int) -> [int] = match base {
+  [] => [],
+  h :: t => (if containsInt(winners, idx) then h + 1 else h) :: addBonuses(t, winners, idx + 1)
+}
+
+pure func apportion(scores: [int], elig: [bool], target: int) -> [int] =
+  if target <= 0 then repeatInt(0, length(scores))
+  else
+    let total = sumEligibleAcc(scores, elig, 0) in
+    if total <= 0 then repeatInt(0, length(scores))
+    else
+      let base = baseShares(scores, elig, target, total) in
+      let leftover = target - sumList(base) in
+      let ranked = sortRems(remEntries(scores, elig, target, total, 0)) in
+      let winners = takeIndices(ranked, leftover) in
+      addBonuses(base, winners, 0)
+
+pure func allTrue(n: int) -> [bool] =
+  if n <= 0 then [] else true :: allTrue(n - 1)
+
+pure func offDiagElig(n: int, diagIdx: int, cur: int) -> [bool] =
+  if cur >= n then [] else (cur != diagIdx) :: offDiagElig(n, diagIdx, cur + 1)
+
+pure func normalizeRows(rows: [[int]]) -> Result[[[int]], string] = match rows {
+  [] => Ok([]),
+  r :: rt =>
+    if length(r) == 0 then Err("empty_row")
+    else match checkedNonNegSumAcc(r, 0) {
+      Err(e) => Err(e),
+      Ok(total) =>
+        if total == 0 then Err("zero_sum_row")
+        else match normalizeRows(rt) {
+          Err(e) => Err(e),
+          Ok(rest) => Ok(apportion(r, allTrue(length(r)), ppmScale()) :: rest)
+        }
+    }
+}
+
+pure func validStochasticRowsLike(norm: [[int]], raw: [[int]]) -> bool = match (norm, raw) {
+  ([], []) => true,
+  (nr :: nrt, rr :: rrt) =>
+    length(nr) == length(rr) &&
+    length(nr) > 0 &&
+    allPpm(nr) &&
+    sumList(nr) == ppmScale() &&
+    validStochasticRowsLike(nrt, rrt),
+  _ => false
+}
+
+pure func simRowScores(kinRow: [int], power: [int], cut: int, selfIdx: int, col: int) -> [int] = match (kinRow, power) {
+  ([], []) => [],
+  (k :: kt, p :: pt) =>
+    let sc = if col == selfIdx || k <= cut then 0 else p * (k - cut) in
+    sc :: simRowScores(kt, pt, cut, selfIdx, col + 1),
+  _ => []
+}
+
+pure func simRowElig(kinRow: [int], power: [int], cut: int, selfIdx: int, col: int) -> [bool] = match (kinRow, power) {
+  ([], []) => [],
+  (k :: kt, p :: pt) =>
+    let ok = col != selfIdx && k > cut && p > 0 in
+    ok :: simRowElig(kt, pt, cut, selfIdx, col + 1),
+  _ => []
+}
+
+pure func simRowsBuild(kin: [[int]], power: [int], selves: [int], cut: int, n: int, rowIdx: int) -> [[int]] = match (kin, selves) {
+  ([], []) => [],
+  (kr :: krt, s :: st) =>
+    let scores = simRowScores(kr, power, cut, rowIdx, 0) in
+    let elig = simRowElig(kr, power, cut, rowIdx, 0) in
+    let total = sumEligibleAcc(scores, elig, 0) in
+    let row =
+      if total == 0 then unitRowAt(n, rowIdx, 0)
+      else setAt(apportion(scores, elig, ppmScale() - s), rowIdx, s) in
+    row :: simRowsBuild(krt, power, st, cut, n, rowIdx + 1),
+  _ => []
+}
+
+pure func simExcludedZero(outRow: [int], kinRow: [int], power: [int], cut: int, selfIdx: int, col: int) -> bool = match (outRow, kinRow, power) {
+  ([], [], []) => true,
+  (w :: wt, k :: kt, p :: pt) =>
+    (if col != selfIdx && (k <= cut || p == 0) then w == 0 else true) &&
+    simExcludedZero(wt, kt, pt, cut, selfIdx, col + 1),
+  _ => false
+}
+
+pure func simRowsValid(kin: [[int]], power: [int], selves: [int], cut: int, out: [[int]], n: int, rowIdx: int) -> bool = match (kin, selves, out) {
+  ([], [], []) => true,
+  (kr :: krt, s :: st, orow :: ort) =>
+    let scores = simRowScores(kr, power, cut, rowIdx, 0) in
+    let elig = simRowElig(kr, power, cut, rowIdx, 0) in
+    let total = sumEligibleAcc(scores, elig, 0) in
+    validRow(orow, n) &&
+    (if total == 0 then orow == unitRowAt(n, rowIdx, 0)
+     else nthInt(orow, rowIdx) == s && simExcludedZero(orow, kr, power, cut, rowIdx, 0)) &&
+    simRowsValid(krt, power, st, cut, ort, n, rowIdx + 1),
+  _ => false
+}
+
+-- Check each source weight against remaining allowance before accumulation.
+pure func validateSourceRow(reqRow: [int], maxAllowed: int, used: int) -> Result[int, string] = match reqRow {
+  [] => Ok(used),
+  wt :: wtRest =>
+    if wt < 0 then Err("negative_source_weight")
+    else if wt > maxAllowed - used then Err("source_cap_exceeded")
+    else validateSourceRow(wtRest, maxAllowed, used + wt)
+}
+
+pure func validateAllSourceRows(rows: [[int]], weights: [[int]], m: int, cap: int, rowIdx: int) -> Result[bool, string] = match (rows, weights) {
+  ([], []) => Ok(true),
+  (r :: rt, wr :: wrt) =>
+    if length(wr) != m then Err("weights_col_count_mismatch")
+    else
+      let budget = ppmScale() - nthInt(r, rowIdx) in
+      let maxAllowed = (cap * budget) / ppmScale() in
+      match validateSourceRow(wr, maxAllowed, 0) {
+        Err(e) => Err(e),
+        Ok(totalRequested) =>
+          if totalRequested > maxAllowed then Err("source_cap_exceeded")
+          else validateAllSourceRows(rt, wrt, m, cap, rowIdx + 1)
+      },
+  _ => Err("weights_row_count_mismatch")
+}
+
+pure func buildSourcedOrigRows(rows: [[int]], weights: [[int]], n: int, rowIdx: int) -> [[int]] = match (rows, weights) {
+  ([], []) => [],
+  (r :: rt, wr :: wrt) =>
+    let diag = nthInt(r, rowIdx) in
+    let budget = ppmScale() - diag in
+    let totalRequested = sumList(wr) in
+    let inWorldBudget = budget - totalRequested in
+    let scaledInWorld =
+      if inWorldBudget == 0 then setAt(repeatInt(0, n), rowIdx, diag)
+      else setAt(apportion(r, offDiagElig(n, rowIdx, 0), inWorldBudget), rowIdx, diag) in
+    (scaledInWorld ++ wr) :: buildSourcedOrigRows(rt, wrt, n, rowIdx + 1),
+  _ => []
+}
+
+pure func buildStubbornRows(n: int, m: int, sIdx: int) -> [[int]] =
+  if sIdx >= m then []
+  else unitRowAt(n + m, n + sIdx, 0) :: buildStubbornRows(n, m, sIdx + 1)
+
+pure func takeIntPrefix(xs: [int], k: int) -> [int] =
+  if k <= 0 then []
+  else match xs {
+    [] => [],
+    h :: t => h :: takeIntPrefix(t, k - 1)
+  }
+
+pure func dropIntPrefix(xs: [int], k: int) -> [int] =
+  if k <= 0 then xs
+  else match xs {
+    [] => [],
+    _ :: t => dropIntPrefix(t, k - 1)
+  }
+
+pure func takeRowPrefix(rows: [[int]], k: int) -> [[int]] =
+  if k <= 0 then []
+  else match rows {
+    [] => [],
+    h :: t => h :: takeRowPrefix(t, k - 1)
+  }
+
+pure func dropRowPrefix(rows: [[int]], k: int) -> [[int]] =
+  if k <= 0 then rows
+  else match rows {
+    [] => [],
+    _ :: t => dropRowPrefix(t, k - 1)
+  }
+
+pure func validSourcedOrigRows(origRows: [[int]], newOrigRows: [[int]], weights: [[int]], n: int, cap: int, rowIdx: int) -> bool = match (origRows, newOrigRows, weights) {
+  ([], [], []) => true,
+  (orow :: ort, nrow :: nrt, wr :: wrt) =>
+    let diag = nthInt(orow, rowIdx) in
+    let budget = ppmScale() - diag in
+    let maxAllowed = (cap * budget) / ppmScale() in
+    nthInt(nrow, rowIdx) == diag &&
+    dropIntPrefix(nrow, n) == wr &&
+    sumList(wr) <= maxAllowed &&
+    validSourcedOrigRows(ort, nrt, wrt, n, cap, rowIdx + 1),
+  _ => false
+}
+
+pure func validSourcedResult(net: Net, u: [int], x: [int], values: [int], weights: [[int]], cap: int, s: Sourced) -> bool =
+  let m = length(values) in
+  s.net.n == net.n + m &&
+  isCoupledNet(s.net) &&
+  s.u == u ++ values &&
+  s.x == x ++ values &&
+  s.net.lambda == net.lambda ++ repeatInt(0, m) &&
+  validSourcedOrigRows(net.w, takeRowPrefix(s.net.w, net.n), weights, net.n, cap, 0) &&
+  dropRowPrefix(s.net.w, net.n) == buildStubbornRows(net.n, m, 0)
+
+export pure func scale() -> int
+ensures { result == 1000000 } = 1000000
+
+export pure func rowStochastic(weights: [[int]]) -> Result[[[int]], string]
+ensures { match result {
+  Ok(m) => length(m) == length(weights) && validStochasticRowsLike(m, weights),
+  Err(_) => true
+} } =
+  if length(weights) == 0 then Err("empty_matrix")
+  else normalizeRows(weights)
+
+export pure func coupled(w: [[int]]) -> Net
+requires { validSquareStochastic(w) }
+ensures { result.n == length(w) && result.w == w && length(result.lambda) == length(w) && allPpm(result.lambda) && isCoupledNet(result) } =
+  { n: length(w), w: w, lambda: diagLambdas(w, 0) }
+
+export pure func similarityWeights(kin: [[int]], power: [int], self: [int], cut: int) -> [[int]]
+requires { validSquarePpm(kin) && length(power) == length(kin) && length(self) == length(kin) && allPpm(power) && allPpm(self) && inPpm(cut) }
+ensures { length(result) == length(kin) && simRowsValid(kin, power, self, cut, result, length(kin), 0) } =
+  simRowsBuild(kin, power, self, cut, length(kin), 0)
+
+export pure func withSources(net: Net, u: [int], x: [int], values: [int], weights: [[int]], cap: int) -> Result[Sourced, string]
+ensures { match result {
+  Ok(s) => validSourcedResult(net, u, x, values, weights, cap, s),
+  Err(_) => true
+} } =
+  if not isCoupledNet(net) then Err("invalid_coupled_net")
+  else if length(u) != net.n || length(x) != net.n then Err("vector_length_mismatch")
+  else if not allPpm(u) || not allPpm(x) || not allPpm(values) then Err("value_out_of_range")
+  else if not inPpm(cap) then Err("cap_out_of_range")
+  else if length(weights) != net.n then Err("weights_row_count_mismatch")
+  else
+    let m = length(values) in
+    match validateAllSourceRows(net.w, weights, m, cap, 0) {
+      Err(e) => Err(e),
+      Ok(_) =>
+        if m == 0 then Ok({ net: net, u: u, x: x })
+        else
+          let origRows = buildSourcedOrigRows(net.w, weights, net.n, 0) in
+          let stubbornRows = buildStubbornRows(net.n, m, 0) in
+          let extNet = { n: net.n + m, w: origRows ++ stubbornRows, lambda: net.lambda ++ repeatInt(0, m) } in
+          Ok({ net: extNet, u: u ++ values, x: x ++ values })
+    }
+
+export pure func step(net: Net, u: [int], x: [int]) -> [int]
+requires { validNet(net) && length(u) == net.n && length(x) == net.n && allPpm(u) && allPpm(x) }
+ensures { length(result) == net.n && allPpm(result) } =
+  stepRows(net.w, net.lambda, u, x)
+
+export pure func settle(net: Net, u: [int], x: [int], cap: int) -> Settled
+requires { validNet(net) && length(u) == net.n && length(x) == net.n && allPpm(u) && allPpm(x) && cap >= 0 }
+ensures {
+  length(result.x) == net.n &&
+  allPpm(result.x) &&
+  result.rounds >= 0 &&
+  result.rounds <= cap &&
+  (match result.status {
+    Converged => result.rounds < cap && step(net, u, result.x) == result.x,
+    CapReached => result.rounds == cap && result.x == replaySteps(net, u, x, cap)
+  })
+} =
+  settleLoop(net, u, x, 0, cap)
+
+export pure func weighted(p: [int], x: [int]) -> int
+requires { length(p) > 0 && length(p) == length(x) && allPpm(p) && allPpm(x) && sumList(p) == ppmScale() }
+ensures { inPpm(result) } =
+  dot(p, x) / ppmScale()
+
+pure func validHalfLifeTableEntries(xs: [int]) -> bool = match xs {
+  [] => true,
+  [x] => x > 0 && x <= ppmScale(),
+  a :: b :: rest => a > 0 && a <= ppmScale() && a > b && validHalfLifeTableEntries(b :: rest)
+}
+
+-- Overflow-safe floor(256 * rem / halfLifeDays) over the full int64 domain.
+pure func fracIndex256(rem: int, halfLifeDays: int, bitsLeft: int, acc: int) -> int =
+  if bitsLeft <= 0 then acc
+  else
+    let gap = halfLifeDays - rem in
+    if rem >= gap then fracIndex256(rem - gap, halfLifeDays, bitsLeft - 1, acc * 2 + 1)
+    else fracIndex256(rem + rem, halfLifeDays, bitsLeft - 1, acc * 2)
+
+pure func decayRaw(v: int, days: int, halfLifeDays: int) -> int =
+  let whole = days / halfLifeDays in
+  if whole >= 20 then 0
+  else
+    let idx = fracIndex256(days % halfLifeDays, halfLifeDays, 8, 0) in
+    ((v * nthInt(halfLifeTable(), idx)) / ppmScale()) >> whole
+
+export pure func hit(v: int, h: int) -> int
+requires { inPpm(v) && inPpm(h) }
+ensures { inPpm(result) && result <= v && (if h == 0 then result == v else true) && (if h == ppmScale() then result == 0 else true) } =
+  v - (h * v) / ppmScale()
+
+export pure func gain(v: int, g: int, r: int) -> int
+requires { inPpm(v) && inPpm(g) && r >= 0 - ppmScale() && r <= ppmScale() }
+ensures {
+  inPpm(result) &&
+  (if r == 0 then result == v else if r > 0 then result >= v else result <= v) &&
+  (if r == 0 - ppmScale() then result == hit(v, g) else true)
+} =
+  if r >= 0 then v + (g * r * (ppmScale() - v)) / (ppmScale() * ppmScale())
+  else v - (g * (0 - r) * v) / (ppmScale() * ppmScale())
+
+export pure func halfLifeTable() -> [int]
+ensures { length(result) == 256 && validHalfLifeTableEntries(result) && nthInt(result, 0) == 1000000 && nthInt(result, 255) == 501356 } = [
+  1000000, 997296, 994599, 991910, 989228, 986553, 983886, 981225, 978572, 975926, 973287, 970655, 968031, 965413, 962803, 960200,
+  957603, 955014, 952432, 949856, 947288, 944727, 942172, 939625, 937084, 934550, 932023, 929503, 926990, 924483, 921983, 919490,
+  917004, 914525, 912052, 909586, 907126, 904673, 902227, 899788, 897355, 894928, 892508, 890095, 887688, 885288, 882894, 880507,
+  878126, 875752, 873384, 871022, 868667, 866318, 863976, 861639, 859310, 856986, 854669, 852358, 850053, 847755, 845462, 843176,
+  840896, 838623, 836355, 834094, 831838, 829589, 827346, 825109, 822878, 820653, 818434, 816221, 814014, 811813, 809618, 807428,
+  805245, 803068, 800896, 798731, 796571, 794417, 792269, 790127, 787990, 785860, 783735, 781616, 779502, 777394, 775292, 773196,
+  771105, 769020, 766941, 764867, 762799, 760737, 758680, 756628, 754582, 752542, 750507, 748478, 746454, 744435, 742423, 740415,
+  738413, 736416, 734425, 732439, 730459, 728484, 726514, 724550, 722590, 720637, 718688, 716745, 714807, 712874, 710946, 709024,
+  707107, 705195, 703288, 701386, 699490, 697598, 695712, 693831, 691955, 690084, 688218, 686357, 684501, 682650, 680805, 678964,
+  677128, 675297, 673471, 671650, 669834, 668023, 666216, 664415, 662618, 660827, 659040, 657258, 655481, 653708, 651941, 650178,
+  648420, 646666, 644918, 643174, 641435, 639701, 637971, 636246, 634525, 632810, 631099, 629392, 627690, 625993, 624300, 622612,
+  620929, 619250, 617576, 615906, 614240, 612579, 610923, 609271, 607624, 605981, 604342, 602708, 601078, 599453, 597832, 596216,
+  594604, 592996, 591392, 589793, 588198, 586608, 585022, 583440, 581862, 580289, 578720, 577155, 575595, 574038, 572486, 570938,
+  569394, 567855, 566319, 564788, 563261, 561738, 560219, 558704, 557193, 555687, 554184, 552686, 551191, 549701, 548215, 546732,
+  545254, 543780, 542309, 540843, 539380, 537922, 536467, 535017, 533570, 532127, 530689, 529254, 527823, 526395, 524972, 523553,
+  522137, 520725, 519317, 517913, 516512, 515116, 513723, 512334, 510949, 509567, 508189, 506815, 505445, 504078, 502715, 501356
+]
+
+export pure func decay(v: int, days: int, halfLifeDays: int) -> int
+requires { inPpm(v) && days >= 0 && halfLifeDays >= 1 }
+ensures {
+  inPpm(result) &&
+  result <= v &&
+  (if days / halfLifeDays >= 20 then result == 0 else true) &&
+  (if days > 0 then result <= decayRaw(v, days - 1, halfLifeDays) else result == v)
+} =
+  decayRaw(v, days, halfLifeDays)
