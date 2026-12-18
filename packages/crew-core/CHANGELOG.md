@@ -50,6 +50,7 @@ reusing one copy of the Friedkin–Johnsen maths).
   on strict VM: 16-cohort settle averages 13.4 rounds (max 15; 6,994 rounds over
   520 deterministic starts), adding about +1.27 ms/week at 16 cohorts and
   +0.40 ms/week at 8 cohorts.
+- Pins the published sunholo/social_dynamics 0.5.0 (registry), replacing the development path dependency.
 
 ## 0.7.0
 

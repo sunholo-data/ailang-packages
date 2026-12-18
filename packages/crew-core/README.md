@@ -11,7 +11,7 @@ In `ailang.toml`:
 "sunholo/crew_core" = "0.8.0"
 ```
 
-`sunholo/crew_core` 0.8.0 depends on `sunholo/social_dynamics` 0.5.0 (path form `../social-dynamics` during development until `social_dynamics` 0.5.0 is published; registry form `"0.5.0"` at release).
+`sunholo/crew_core` 0.8.0 pins the published `sunholo/social_dynamics` 0.5.0 (registry).
 
 ## Cohort influence networks (`cohorts`, 0.8.0)
 
