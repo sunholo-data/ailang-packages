@@ -19,7 +19,7 @@ import ./history (
 import ./dial (Params)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/math (intToFloat, pow, floor)
+import std/math (intToFloat, pow, floor, exp, sqrt, absFloat)
 import std/list (length, foldl, map)
 
 -- ---- Private test-only SplitMix64 (copied verbatim from sim/rng.ail) -------------
@@ -607,4 +607,104 @@ test "UH-13 injection" {
   length(merged) == 8
   && eqUpheavals(merged, exp8)
   && isOkU(mergeStreams(Ok(u3), Ok(inj)), exp8)
+}
+
+-- ---- M1.4 statistical rows and backend sentinel (7) ------------------------------
+
+pure func sumBaseLoop(k: int, hi: int, t0: float, t1: float, acc: int) -> (bool, int) =
+  if k > hi then (true, acc)
+  else match upheavalStream(testSource(k), 0.005, t0, t1) {
+    Err(_) => (false, acc),
+    Ok(xs) => sumBaseLoop(k + 1, hi, t0, t1, acc + length(xs))
+  }
+
+pure func countEmptyLoop(k: int, hi: int, t0: float, t1: float, acc: int) -> (bool, int) =
+  if k > hi then (true, acc)
+  else match upheavalStream(testSource(k), 0.005, t0, t1) {
+    Err(_) => (false, acc),
+    Ok(xs) => countEmptyLoop(k + 1, hi, t0, t1, acc + (if length(xs) == 0 then 1 else 0))
+  }
+
+pure func sumFullLoop(k: int, hi: int, t0: float, t1: float, acc: int) -> (bool, int) =
+  if k > hi then (true, acc)
+  else match upheavalsWithUnrest(testSource(k), testSource(k + 1000000), 0.005, \t. 1000000, t0, t1) {
+    Err(_) => (false, acc),
+    Ok(xs) => sumFullLoop(k + 1, hi, t0, t1, acc + length(xs))
+  }
+
+pure func countKeptInList(cs: [Candidate], uPpm: int, acc: int) -> (bool, int) = match cs {
+  [] => (true, acc),
+  c :: rest => match keeps(c, uPpm) {
+    Err(_) => (false, acc),
+    Ok(b) => countKeptInList(rest, uPpm, acc + (if b then 1 else 0))
+  }
+}
+
+pure func sumKeptLoop(k: int, hi: int, mAcc: int, kAcc: int) -> (bool, int, int) =
+  if k > hi then (true, mAcc, kAcc)
+  else match unrestCandidates(testSource(k), 0.005, 0.0, 1000.0) {
+    Err(_) => (false, mAcc, kAcc),
+    Ok(cs) => match countKeptInList(cs, 250000, 0) {
+      (ok, kept) => if ok then sumKeptLoop(k + 1, hi, mAcc + length(cs), kAcc + kept) else (false, mAcc, kAcc)
+    }
+  }
+
+pure func countRevs(xs: [Upheaval], acc: int) -> int = match xs {
+  [] => acc,
+  x :: rest => countRevs(rest, acc + (if x.kind == Revolution then 1 else 0))
+}
+
+pure func sumKindsLoop(k: int, hi: int, mAcc: int, rAcc: int) -> (bool, int, int) =
+  if k > hi then (true, mAcc, rAcc)
+  else match upheavalStream(testSource(k), 0.005, 0.0, 1000.0) {
+    Err(_) => (false, mAcc, rAcc),
+    Ok(xs) => sumKindsLoop(k + 1, hi, mAcc + length(xs), rAcc + countRevs(xs, 0))
+  }
+
+test "UH-S1 mean" {
+  match sumBaseLoop(1, 10000, 0.0, 200.0, 0) {
+    (ok, total) => ok && absFloat(intToFloat(total) / 10000.0 - 1.0) <= 0.04
+  }
+}
+
+test "UH-S2 empty" {
+  match countEmptyLoop(1, 10000, 0.0, 200.0, 0) {
+    (ok, empty) => ok && absFloat(intToFloat(empty) / 10000.0 - exp(0.0 - 1.0)) <= 0.01929
+  }
+}
+
+test "UH-S3 full" {
+  match sumFullLoop(1, 10000, 0.0, 200.0, 0) {
+    (ok, total) => ok && absFloat(intToFloat(total) / 10000.0 - 4.0) <= 0.08
+  }
+}
+
+test "UH-S4 kept" {
+  match sumKeptLoop(1000001, 1002000, 0, 0) {
+    (ok, m, kept) =>
+      ok && m > 0
+      && absFloat(intToFloat(kept) - 0.25 * intToFloat(m)) <= 4.0 * sqrt(0.1875 * intToFloat(m))
+  }
+}
+
+test "UH-S5 kinds" {
+  match sumKindsLoop(1, 2000, 0, 0) {
+    (ok, m, revs) =>
+      ok && m > 0
+      && absFloat(intToFloat(revs) - 0.5 * intToFloat(m)) <= 4.0 * sqrt(0.25 * intToFloat(m))
+  }
+}
+
+test "UH-S6 straddle" {
+  match sumBaseLoop(1, 10000, 100.0, 156.0, 0) {
+    (ok, total) => ok && absFloat(intToFloat(total) / 10000.0 - 0.28) <= 0.02117
+  }
+}
+
+test "UH-14 backend sentinel" {
+  let u185 = testSource(185);
+  let u186 = testSource(186);
+  checkCraftedCount(oneMinusUlp(), 0.03125, 64)
+  && isErr(upheavalStream(u185, 0.005, nanF(), 10.0), NonFiniteEndpoint(Start))
+  && isErr(unrestCandidates(patch1(u186, 129, nanF()), 0.005, 0.0, 1024.0), InvalidUniform(0, 129, KeepDraw))
 }

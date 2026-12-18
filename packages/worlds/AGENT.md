@@ -78,6 +78,25 @@ runtime assertions, not proofs. Celestial has no further dependencies.
   assumptions. State boundaries are half-open [start,nextStart). `epochs`
   returns timed changes only, including collapse trace expiry, not an invented
   start for the long-lived background. It is not a model of repeated epochs.
+  Added in 0.7.0 (D-208, LL-5): pure keyed upheaval streams and unrest thinning
+  (`UpheavalKind`, `Origin`, `Upheaval`, `Candidate`, `Draw`, `Endpoint`,
+  `StreamError`, 12 constants, `upheavalStream`, `upheavalsIn`, `mindSpan`,
+  `unrestCandidates`, `keeps`, `keptUpheaval`, `upheavalsWithUnrest`,
+  `injected`, `mergeUpheavals`, `mergeStreams`, `appendStreams`). Callers supply
+  pure uniform sources `u: (int) -> float` in `[0,1)` for all integer indices,
+  including negative cells (`-2^33 <= c <= 2^33 - 1`, covering `[-2^40, 2^40]`).
+  Each 128-year cell `c` reads fixed indices in order: `256c` (Poisson count,
+  capped at 64), `256c + k` (position on a 2^20 grid, `k = 1..count`),
+  `256c + 64 + k` (kind: `Revolution` if `< 0.5` else `Disaster`), and for
+  `unrestCandidates` only `256c + 128 + k` (`keepPpm` in `0..999,999`, retained
+  iff `keepPpm < U` for `U` in `[0, 1,000,000]`). Offsets `256c + 193 ..
+  256c + 255` are reserved and never read. Clamped spans above
+  `maxUpheavalSpanYr()` (2^19 = 524,288 yr, at most 4,097 cells per call) return
+  `Err(OversizedWindow(span))`; split longer spans into consecutive half-open
+  windows joined with `appendStreams`. **Error contract:** `Ok([])` means no
+  event in a valid window (or a barren history / empty clipped intersection) and
+  never masks a fault; callers must propagate every `Err(StreamError)` and never
+  substitute an empty list.
 
 - `planet_model`: explicitly inferred synthesis priors, not measured values.
   `dwarfInTable` / `dwarfMassSun` linearly interpolate a selected 18-knot subset
