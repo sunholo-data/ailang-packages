@@ -78,6 +78,25 @@ runtime assertions, not proofs. Celestial has no further dependencies.
   assumptions. State boundaries are half-open [start,nextStart). `epochs`
   returns timed changes only, including collapse trace expiry, not an invented
   start for the long-lived background. It is not a model of repeated epochs.
+  Added in 0.7.0 (D-208, LL-5): pure keyed upheaval streams and unrest thinning
+  (`UpheavalKind`, `Origin`, `Upheaval`, `Candidate`, `Draw`, `Endpoint`,
+  `StreamError`, 12 constants, `upheavalStream`, `upheavalsIn`, `mindSpan`,
+  `unrestCandidates`, `keeps`, `keptUpheaval`, `upheavalsWithUnrest`,
+  `injected`, `mergeUpheavals`, `mergeStreams`, `appendStreams`). Callers supply
+  pure uniform sources `u: (int) -> float` in `[0,1)` for all integer indices,
+  including negative cells (`-2^33 <= c <= 2^33 - 1`, covering `[-2^40, 2^40]`).
+  Each 128-year cell `c` reads fixed indices in order: `256c` (Poisson count,
+  capped at 64), `256c + k` (position on a 2^20 grid, `k = 1..count`),
+  `256c + 64 + k` (kind: `Revolution` if `< 0.5` else `Disaster`), and for
+  `unrestCandidates` only `256c + 128 + k` (`keepPpm` in `0..999,999`, retained
+  iff `keepPpm < U` for `U` in `[0, 1,000,000]`). Offsets `256c + 193 ..
+  256c + 255` are reserved and never read. Clamped spans above
+  `maxUpheavalSpanYr()` (2^19 = 524,288 yr, at most 4,097 cells per call) return
+  `Err(OversizedWindow(span))`; split longer spans into consecutive half-open
+  windows joined with `appendStreams`. **Error contract:** `Ok([])` means no
+  event in a valid window (or a barren history / empty clipped intersection) and
+  never masks a fault; callers must propagate every `Err(StreamError)` and never
+  substitute an empty list.
 
 - `planet_model`: explicitly inferred synthesis priors, not measured values.
   `dwarfInTable` / `dwarfMassSun` linearly interpolate a selected 18-knot subset
@@ -352,6 +371,17 @@ Validation commands: `ailang lock`, `ailang check --package .`,
 `--strict-bytecode` and with the interpreter and compare stdout. Contracts
 that involve transcendental functions are runtime assertions, not claimed
 SMT proofs. Packages remain unpublished until the attended release handoff.
+
+Validation of 0.7.0 on AILANG v1.0.0, 2026-12-18: check 29 files; strict-VM
+suite and native suite 195 passed, 0 failed, 0 skipped (`upheaval_test.ail`:
+37 named tests); `tools/world_upheavals_ref.py --check` in the game repo is the
+independent oracle (33 checks). Seven deliberate faults in `history.ail` were
+killed (float cell bound, 2^20 span, clamped unrest, swapped merge order,
+same-grid-point slot order, injected record fields, the history's end clip).
+The upheaval `ensures` clauses are documentation checked by the verifier where
+it can: `ailang test` does not evaluate them, and `ailang run
+--verify-contracts` checks them only on the interpreter, so the named tests,
+not the contracts, are the behavioural gate.
 
 Validation of 0.3.0 on AILANG v0.56.1 (`05c860a`), 2026-11-12: check 24 files;
 native 129 passed, 0 failed, 0 skipped; strict-VM suite 129 passed with 126

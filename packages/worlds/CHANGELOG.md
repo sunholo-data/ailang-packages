@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.7.0
+
+Keyed upheaval stream and unrest thinning in module `history` (Stapledon's Voyage
+ledger D-208, LL-5, OQ-S4, SD-14). Additive: every 0.6.0 export keeps its
+signature and returns the same bits (`unchanged_probe_test` and `_smoke`
+unchanged; `sunholo/celestial` remains 0.7.1).
+
+Additions to module `history` (7 types, 23 pure functions, no RNG or I/O):
+
+- **Record and types:** `UpheavalKind` (`Disaster | Revolution | Schism | Coup |
+  Strike`), `Origin` (`BaseStream | UnrestStream | Injected`), `Upheaval = { t,
+  kind, hPpm, origin }`, `Candidate = { t, kind, hPpm, keepPpm }`, `Draw`
+  (`CountDraw | PositionDraw | KindDraw | KeepDraw`), `Endpoint` (`Start | End`),
+  and `StreamError`. The package draws `Disaster` (`disasterHitPpm` = 300,000,
+  D-198) and `Revolution` (`revolutionHitPpm` = 500,000, D-198) with a 50/50
+  split (`revolutionShare` = 0.5, Design, OQ-U1); the caller injects `Schism`,
+  `Coup` and `Strike` via `injected(t, kind, hPpm)`.
+- **Constants:** `upheavalCellYr` = 128.0 yr, `upheavalCap` = 64, `upheavalGrid`
+  = 1,048,576 (2^20 grid points per cell, 2^-13 yr ≈ 1.07 h step),
+  `upheavalDomainYr` = 2^40 = 1,099,511,627,776.0 yr, `maxUpheavalSpanYr` =
+  2^19 = 524,288.0 yr (at most 4,097 cells per call), `maxUpheavalRatePerYr` =
+  0.03125 (1/32 yr^-1), `referenceUpheavalRatePerYr` = 0.005 (1/200 yr^-1, Earth
+  Design rate, OQ-S4), `unrestFactor` = 3 (SD-14), `unrestScale` = 1,000,000 ppm,
+  `revolutionShare` = 0.5 (Design), `disasterHitPpm` = 300,000,
+  `revolutionHitPpm` = 500,000.
+- **Cap and tail probabilities:** Each 128-year cell draws a Poisson count capped
+  at K = 64 (`λ = (f × rate) × 128.0`). Tail probabilities `P(N >= 65)` across
+  the four regimes:
+  - Earth base (1/200 yr, λ = 0.64): `1.6 × 10^-104`
+  - Earth candidates (3/200 yr, λ = 1.92): `4.8 × 10^-74`
+  - Base at cap rate (1/32 yr, λ = 4): `3.2 × 10^-54`
+  - Candidates at cap rate (3/32 yr, λ = 12): `1.3 × 10^-26`
+- **Source contract:** Callers pass a pure uniform source `u: (int) -> float`
+  returning values in `[0, 1)` for every integer index, negative cells included.
+  Fixed per-cell indices: `256c` count, `256c + k` position (`k = 1..64`),
+  `256c + 64 + k` kind, `256c + 128 + k` keep (candidates only), and
+  `256c + 193 .. 256c + 255` reserved and never read. Event times
+  `t = (c × 2^20 + q) / 2^13` are exact float64 grid points in `[128c, 128(c+1))`
+  for every cell `-2^33 <= c <= 2^33 - 1`.
+- **Streams, clipping and thinning:** `upheavalStream(u, ratePerYr, t0, t1)`
+  produces the base stream; `mindSpan(h)` and `upheavalsIn(h, u, ratePerYr, t0,
+  t1)` clip to a history's technological span `[techT, endT)` (Design, OQ-U3)
+  after validating the caller's window. `unrestCandidates(u, ratePerYr, t0, t1)`
+  draws candidates at `3 × rate` with `keepPpm = min(floor(u_keep × 10^6),
+  999,999)`; `keeps(c, unrestPpm)` retains iff `keepPpm < U` for `U` in
+  `[0, 10^6]` (`U = 0` preserves the base stream bit-for-bit; `U = 10^6` keeps
+  all candidates for 4× total rate); `keptUpheaval(c)` converts to `UnrestStream`;
+  `upheavalsWithUnrest(u, uUnrest, ratePerYr, unrestAt, t0, t1)` merges base and
+  kept candidates (`BaseStream` before `UnrestStream` on equal `t`).
+  `mergeUpheavals`, `mergeStreams` and `appendStreams` combine lists and results
+  (stable left-first on ties; first `Err` left-before-right).
+- **Errors (`StreamError`):** Every stream producer returns
+  `Result[_, StreamError]` with six causes: `InvalidUniform(cell, index, draw)`,
+  `NonFiniteEndpoint(Start | End)`, `ReversedWindow(t0, t1)`, `BadRate`,
+  `OversizedWindow(span)` and `BadUnrest(t, unrestPpm)`. `Ok([])` means no event
+  in a valid window (or a barren history / empty clipped intersection) and never
+  masks a fault; consumers must propagate `Err`.
+- **Long-span split:** Any clamped span above `maxUpheavalSpanYr()` (524,288 yr)
+  returns `Err(OversizedWindow(span))` rather than truncating. Longer spans are
+  evaluated as consecutive half-open windows `[t0, t0 + 2^19)`,
+  `[t0 + 2^19, t0 + 2^20)`, ... joined with `appendStreams`, exact under the
+  half-open window concatenation law.
+
 ## 0.6.0
 
 A star's age gates the stages of life on its worlds (Stapledon's Voyage ledger
