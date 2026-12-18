@@ -148,3 +148,14 @@ the escalation's detail as the id). Resume with the returned `AutoState`:
 it carries a pending mark, settled from the host's `report-standdown-<id>`,
 so the player's grant or denial sets the same cooldown (an undecided one
 that lapsed counts as a denial).
+
+## Cohort networks (0.8.0)
+
+`cohorts.driftWith(p, day, signals, short, net)` and `cohorts.trustTargets`
+settle weekly trust targets across cohorts through `social_dynamics` 0.5.0
+`influence` (`drift` and mood are unchanged). Hosts should rebuild
+`contactNet(p)` on each call so mid-run generation splits (`<dept>-shipborn`)
+never leave a stale network, and must propagate any `Err(NetError)` rather than
+falling back to `drift`. `driftWith` takes no virtual agents. Cohort ids must
+be unique: `decodePopulation` guarantees unique ids, while a hand-built
+`Population` with a repeated id fails closed with `Err(DuplicateCohort(id))`.
