@@ -8,6 +8,8 @@ Add pure, session-free integer-ppm group influence in `sunholo/social_dynamics/i
 - **Appraisal & half-life decay:** `gain`, `hit`, `halfLifeTable` (256-entry table), and clamped `decay` (`whole >= 20` returns `0` without evaluating a shift, overflow-safe fractional indexing over signed 64-bit integers).
 - **Verification:** verified for bit-exact parity across interpreter and `--strict-bytecode` VM, plus pure `_smoke.influenceDigest`. All existing 0.4.1 modules, exports, and tests are unchanged.
 
+The influence rule is tested here by SD-1..SD-8, SD-10..SD-13b, and SD-17..SD-19. SD-9, SD-14, SD-15, and SD-16 exercise the game kernel that consumes this rule (Stapledon's Voyage world minds WM1/WM2) and will be added with that kernel; publication of 0.5.0 with this test set was authorised by the owner's ruling D-215 (2026-12-18), amending D-210.
+
 ## 0.4.1
 
 Encode each element once when sorting canonical JSON collections. This reduces
