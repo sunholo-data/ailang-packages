@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.8.0
+
+Feature: **cohorts sway each other** (`cohorts.driftWith`, LL-6, D-208; pure,
+additive over 0.7.0). Every 0.7.0 export keeps its signature and returns the
+same bits; `drift`, `yearsTo` and `yearsToTrusting` are unchanged. Depends on
+`sunholo/social_dynamics` 0.5.0 (`influence.coupled` and `influence.settle`,
+reusing one copy of the Friedkin–Johnsen maths).
+
+- **Types:**
+  - `CohortNet = {ids: [string], w: [[int]]} deriving (Eq)`: listening weight
+    matrix in ppm (`S = 1,000,000`), keyed by cohort id so generation splits
+    never silently misalign rows.
+  - `NetError` (`deriving (Eq)`): fail-closed validation causes, checked in
+    order before any week drifts — `ShapeMismatch(int, int)`,
+    `DuplicateCohort(string)` (population ids first, then net ids, always
+    checked with no fast-path exception), `MissingCohort(string)`,
+    `UnknownCohort(string)`, `BadRowLength(string, int)`,
+    `NotStochastic(string)` (entry bounds `[0, 1000000]` checked before row sum
+    to prevent int64 wrap-around), and `SelfBelowFloor(string, int)` (floor
+    `200,000`). Callers must propagate `Err`; nothing falls back to `drift`.
+- **Constants and band helpers:** `settleCap() = 64`, `selfFloorPpm() = 200000`,
+  `contactSelfPpm() = 600000`, `contactTwinPpm() = 200000`, `bandCentrePpm(b)`
+  (`875000`, `625000`, `375000`, `125000`, clamped to `0..3`),
+  `trustBandOfPpm(v)` (`>= 750000 -> 0`, `>= 500000 -> 1`, `>= 250000 -> 2`,
+  else `3`), and `trustOpinionPpm(c, anchor)` (mean band in ppm, or `anchor`
+  when the cohort is empty).
+- **Networks:**
+  - `noInfluence(p) -> CohortNet`: identity matrix in population order. On
+    every population with unique cohort ids, `driftWith(..., noInfluence(p))`
+    reduces to `Ok(drift(...))` bit for bit.
+  - `contactNet(p) -> CohortNet`: total position-based Design network — self
+    `600,000`, founder/`-shipborn` twin `200,000` (or `400,000` when the only
+    contact), remaining budget apportioned by headcount over other adult
+    cohorts with people (`apportion`, largest remainder, ties to lowest index);
+    empty cohorts receive `0` contact weight; **children listen to adults but
+    never speak** (`0` in the `children` column of every adult row).
+- **Targets and weekly drift:**
+  - `trustTargets(p, signals, short, net) -> Result[[int], NetError]`: settled
+    trust target bands in population order for pre-confirm UI previews (D-21).
+  - `driftWith(p, day, signals, short, net) -> Result[Population, NetError]`:
+    settles cohort trust targets once per week boundary (`settle(..., 64)`,
+    using the resulting `x` for both `Converged` and `CapReached`) and drifts
+    trust toward them at the existing rate and shift keys. **Mood is unchanged**
+    (stays off the network so birth calm shares and unrest pressure are
+    untouched). Takes no virtual agents.
+- **Properties and cost:** with `contactNet` (self `600,000`, `lambda = 0.4`),
+  influence moves a target by **at most one band** (`<= 157,895` ppm). Measured
+  on strict VM: 16-cohort settle averages 13.4 rounds (max 15; 6,994 rounds over
+  520 deterministic starts), adding about +1.27 ms/week at 16 cohorts and
+  +0.40 ms/week at 8 cohorts.
+- Pins the published sunholo/social_dynamics 0.5.0 (registry), replacing the development path dependency.
+
 ## 0.7.0
 
 Feature: **births can follow trust in the captain** (opt-in; Mark, attended
