@@ -29,6 +29,8 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
   `planetBudget`, and the reference instrument.
 - `link`: `sefdWm2Hz`, `linkSnr`, `integratedSnr`, `reachM`, `eirpFromErpW`.
 - `wasteheat`: `wasteHeatFactor`, `wasteHeatExcess`, `wasteHeatFractionFor`.
+- `imaging` (0.10.0): continuous disc and lens resolution, reconstructed S/N,
+  light-curve photometry, kernel, ground resolution and pixel scale (OB-218..OB-227).
 - `flash` (0.9.0): `solarLuminosityW`, `apparentMagnitude`, `fluxOverHost`,
   `fluxOverSun`: Sun-referenced apparent magnitude and physical host-star flux
   ratio of a transient strike flash (OB-233..OB-235).
@@ -75,3 +77,57 @@ It was built for the Stapledon's Voyage rebuild (Earth's signal, R3), where
 every number on the comms console has to be physically right. The check values
 are the stapledons-design relativity spec's RS-26..RS-37. It is pure, with the
 same bits on the strict bytecode VM and the interpreter.
+
+
+## Imaging and altitude loads (0.10.0, OB-218–232)
+
+`imaging` is pure SI: lengths in metres, time in seconds, angles in radians.
+`discResolutionElements` uses Rayleigh diffraction. `deconvolutionPenalty`,
+`lensImageTimeS` and `snrPixels` implement the Toth & Turyshev 2021
+deconvolution model. `lensImagePixels` returns the continuous minimum of
+the sampling cap and S/N cap, including fractional and zero values. Supply
+the actual hold time (600 s for the short solar look) and S/N per root
+second from `lens.coronaLimitedSnrPerRootS` or `darkLensSnrPerRootS`.
+
+```ailang
+import pkg/sunholo/observe/imaging (imagingClass, Exposure, WholeDisc, Resolved)
+
+-- 5.423 m image within a 10 m sample gives WholeDisc.
+imagingClass({ seconds: 7776000.0, sPerRootS: 14455.0, snrR: 5.0 }, 5.423, 10.0)
+```
+
+Zero exposure also gives `WholeDisc`; at or above one sampling element a
+positive exposure gives `Resolved(n)`, even if the earned n is below one.
+Lengths, n for inversion, and target S/N must be positive; exposure time
+and S/N per root second are nonnegative (strictly positive S for time
+inversion).
+
+`lightCurve(Budget, targetSnr)` computes S/N in one hour, continuous turns
+to target, and complete turns with a minimum of three. A day corresponds
+to one turn in the 24-hour rotation fixtures. Use `photon.observable` to
+check the inner working angle independently. `kernelWeight` clips both
+visibility and illumination; `kernelFwhmRad` takes phase in [0, π].
+`groundResolution` returns Rayleigh diffraction and the root-sum-square
+with caller-supplied nonnegative seeing. Diffraction sets the processed
+limit. `pixelScaleM` divides a positive field by a positive pixel width.
+
+`survey` adds `floatDensityKgM3`, `floatAltitudeM`, `orbitDrag`,
+`holdAgainstWind`, `deorbitToFloat` and `climbFromFloat`. Density and force
+delegate to relativity 0.15.0's bubble module. Load fields are N, kg/s and W;
+burn fields are m/s, kg and J. Mass and radius are positive, density
+nonnegative, signed wind accepted. Float altitude uses log interpolation
+inside positive ordered 100/110 km anchors. U.S. Standard Atmosphere 1976,
+Table I geometric altitude, metric units supplies 5.604e-7, 9.708e-8,
+2.803e-12 and 3.561e-15 kg/m³ at 100, 110, 400 and 1000 km respectively.
+These are explicit inputs. The interpolation is a game definition. The
+transfer uses caller-supplied positive GM (Earth fixture 3.986004418e14
+m³/s²), radius, effective mass and nonnegative prograde air speed.
+The reference air co-rotates once per 86164 s; the unrounded float height
+is about 104867.4 m. Climb air speed cannot exceed local circular speed.
+
+Tests are `imaging_test.ail` and `imaging_surface_test.ail` (interpreter
+and `ailang test --strict-bytecode`). The independent stdlib oracle lives
+in the game workspace at `tools/view_bank_imaging_ref.py --check`.
+`_smoke.ail` exposes the pure `imagingProbe(n)` with 24 fixed values and
+four values per sample for byte-identical interpreter and strict VM output.
+Domain contracts are checked under `--verify-contracts`.

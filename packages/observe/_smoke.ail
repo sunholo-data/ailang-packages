@@ -24,12 +24,12 @@ module sunholo/observe/_smoke
 
 import std/io (println)
 import std/math (sqrt, sin, cos, intToFloat)
-import std/list (length)
+import std/list (length, nthOr)
 import pkg/sunholo/relativity/optics (Vec3)
 import pkg/sunholo/relativity/hyper (absf, atanh)
 import pkg/sunholo/relativity/kinematics (oneMinusBeta, rapidityOfOneMinusBeta)
 import ./lightcone (seenAt, catchUp, triangleExcess, onBeamLine, linkWindow, earthRate)
-import ./constants (pi, auM, parsecM, lightYearM, earthRadiusM, solarTeffK)
+import ./constants (pi, auM, parsecM, lightYearM, earthRadiusM, solarTeffK, solarRadiusM)
 import ./photon (Blackbody, Budget, sunBlackbody, planetContrast, planetBudget, referenceInstrument, referenceZodi, snr, timeToSnrS,
   iwaLimitDistanceM, photonFlux, bandOf)
 import ./link (linkSnr, integratedSnr, reachM, referenceDishAreaM2, referenceTsysK)
@@ -39,13 +39,14 @@ import ./belief (Observation, HostFGK, HostM, O2, O2CH4, RedEdge, Leakage, Waste
 import ./ladder (typicalRadarOnS)
 import ./seti (referenceLogLr)
 import ./lens (solarGmM3S2, focalDistanceAu, onAxisGain, averagedGain, solarPlasmaCriticalHz, solarPlasmaFocusM, solarPlasmaNearestFocusM, lensedLookSnr,
-  darkLensFocusImpactRs, darkLensGainAt, freeFallProperTimeS, freeFallStartRs, freeFallBetaAt, coronaLimitedSnrPerRootS, darkLensSnrPerRootS)
+  darkLensFocusImpactRs, darkLensGainAt, freeFallProperTimeS, freeFallStartRs, freeFallBetaAt, coronaLimitedSnrPerRootS, darkLensSnrPerRootS, focusAtImpactM, imageRadiusM, schwarzschildRadiusM)
 import ./encounter (tidalKickMs, earthKickFraction)
 import ./techno (CF4, CFC11, cf4Ppt, cf4SteadyPpt, cf4LastsYr, linDays, timeRelO2, gasReadS, lightsReadS)
-import ./survey (angleBetween, chordLength, tourOrder, tourLength, sunReflexSpeedMs, holdDvPerDayMs)
+import ./survey (angleBetween, chordLength, tourOrder, tourLength, sunReflexSpeedMs, holdDvPerDayMs, hoverAccelMs2, circularSpeedMs, orbitDrag, floatDensityKgM3, floatAltitudeM, holdAgainstWind, deorbitToFloat, climbFromFloat)
 import ./beacon (designBeaconTargets, designBeaconRevisitS, spotDiameterM, hearChance)
 import ./flash (solarLuminosityW, apparentMagnitude, fluxOverHost, fluxOverSun)
 import std/math (exp)
+import ./imaging (discResolutionElements, deconvolutionPenalty, lensImageTimeS, snrPixels, lensImagePixels, imagingClass, ImagingClass, WholeDisc, Resolved, lightCurve, kernelFwhmRad, kernelWeight, groundResolution, pixelScaleM)
 
 pure func v(x: float, y: float, z: float) -> Vec3 = { x: x, y: y, z: z }
 
@@ -221,6 +222,70 @@ export pure func flashProbe(n: int) -> [float] {
   tableRows ++ flashSweep(0, n, [])
 }
 
+-- OB-218–232, fixed values followed by a deterministic sweep.
+pure func classValues(c: ImagingClass) -> [float] = match c {
+  WholeDisc => [0.0, 0.0],
+  Resolved(n) => [1.0, n]
+}
+
+pure func imagingLensRows() -> [float] {
+  let l = 4.0 * lightYearM();
+  let z = focusAtImpactM(solarRadiusM(), solarGmM3S2(), 1.05);
+  let d = 2.0 * imageRadiusM(earthRadiusM(), z, l);
+  let s = coronaLimitedSnrPerRootS(z, 10.0, l, 1.0, 1.0);
+  let fall = 13617733.0 * schwarzschildRadiusM(10.0 * solarGmM3S2());
+  let small = 2.0 * imageRadiusM(earthRadiusM(), fall, 100.0 * lightYearM());
+  let dark = darkLensSnrPerRootS(10.0 * solarGmM3S2(), fall, 10.0, 100.0 * lightYearM(), 1.0, 1.0);
+  [discResolutionElements(earthRadiusM(), l, 550.0e-9, 10.0),
+    deconvolutionPenalty(10240.0, 1024.0, 10.0),
+    lensImageTimeS(128.0, d, s, 10.0, 5.0),
+    snrPixels(7776000.0, d, s, 10.0, 5.0),
+    lensImagePixels(600.0, d, s, 10.0, 5.0),
+    hoverAccelMs2(10.0 * solarGmM3S2(), z) * 7776000.0,
+    small / 10.0, dark]
+    ++ classValues(imagingClass({ seconds: 600.0, sPerRootS: s, snrR: 5.0 }, d, 10.0))
+    ++ classValues(imagingClass({ seconds: 7776000.0, sPerRootS: dark, snrR: 5.0 }, small, 10.0))
+}
+
+pure func imagingSurfaceRows() -> [float] {
+  let b = planetBudget(sunBlackbody(), planetContrast(0.2, earthRadiusM(), auM(), pi() / 2.0),
+    4.0 * lightYearM(), 551.0e-9, 551.0 / 88.0, referenceInstrument(), referenceZodi());
+  let curve = lightCurve(b, 50.0);
+  let g = groundResolution(400000.0, 550.0e-9, 10.0, 0.046);
+  [curve.hourSnr, curve.turns, kernelFwhmRad(pi() / 2.0), g.trueM, pixelScaleM(11.0, 1024.0)]
+}
+
+pure func imagingFlightRows() -> [float] {
+  let gm = 3.986004418e14;
+  let rho = floatDensityKgM3(1.0, 100.0);
+  let hf = floatAltitudeM(rho, 5.604e-7, 9.708e-8);
+  let air = 2.0 * pi() * (earthRadiusM() + hf) / 86164.0;
+  let drag = orbitDrag(2.803e-12, circularSpeedMs(gm, earthRadiusM() + 400000.0), 100.0);
+  let wind = holdAgainstWind(rho, 50.0, 100.0);
+  let down = deorbitToFloat(gm, earthRadiusM(), 1000000.0, hf, 1.0, air);
+  let up = climbFromFloat(gm, earthRadiusM(), hf, 1.0, air);
+  [drag.forceN, drag.beamW, rho, hf, down.burn.dvMs, wind.forceN, up.dvMs]
+}
+
+pure func imagingSweep(k: int, n: int, acc: [float]) -> [float] =
+  if k >= n then acc
+  else {
+    let u = (intToFloat(k) + 0.5) / intToFloat(n);
+    let b = { signal: 0.1 + u, background: 0.2 + u, dark: 0.00576 };
+    let g = groundResolution(100000.0 + 900000.0 * u, 550.0e-9, 10.0, 0.046);
+    let load = holdAgainstWind(2.4e-7, 20.0 + 30.0 * u, 100.0);
+    imagingSweep(k + 1, n, lensImagePixels(600.0 + 7776000.0 * u, 100.0 + 20000.0 * u, 10.0 + u, 10.0, 5.0)
+      :: lightCurve(b, 50.0).turns :: g.trueM :: load.beamW :: acc)
+  }
+
+export pure func imagingProbe(n: int) -> [float] =
+  imagingLensRows() ++ imagingSurfaceRows() ++ imagingFlightRows() ++ imagingSweep(0, n, [])
+
+pure func imagingOk() -> bool {
+  let values = imagingProbe(8);
+  length(values) == 56 && absf(nthOr(values, 0, 0.0) - 0.005024) < 0.0000005
+}
+
 export func main() -> () ! {IO} {
   let snrC = coronaLimitedSnrPerRootS(650.0 * auM(), 1.0, 30.0 * parsecM(), 1.0, 1.0);
   let cf4Ss = cf4SteadyPpt() / 75.0;
@@ -255,7 +320,7 @@ export func main() -> () ! {IO} {
   let a = v(40.0, 0.0, 0.0);
   let covered = linkWindow(a, v(60.0, 0.0, 0.0), 20.0, onBeamLine(a, v(60.0, 0.0, 0.0), 0.0000001));
   let ok = absf(rate - sqrt(0.000001 / 1.999999)) < 0.000000000001 && absf(catch - 10.0) < 0.000000001 &&
-    absf(excess - 60.0) < 0.000000001 && covered == 0.0 && length(linkProbe(8)) == 54 && ok2 && ok4 && ok5 && ok6;
+    absf(excess - 60.0) < 0.000000001 && covered == 0.0 && length(linkProbe(8)) == 54 && ok2 && ok4 && ok5 && ok6 && imagingOk();
   if ok then println("OK: sunholo/observe rate ${show(rate)} catch-up ${show(catch)} excess ${show(excess)} covered ${show(covered)} hint ${show(hintH)} h radar ${show(radarLy)} ly heat ${show(heat)} P(life) ${show(pLife(seen.p))} radar on ${show(onS)} s narrowband LR ${show(one)} confirmed minds ${show(sure)} lens ${show(lensF)} AU gain ${show(lensG)} radio focus ${show(radioF)} AU dark gain ${show(darkG)} fall ${show(fallR)} r_s kick ${show(kick)} corona S/N ${show(snrC)} CF4 ceiling ${show(cf4Ss)} PAL reflex ${show(reflex)} m/s")
   else println("FAIL: sunholo/observe rate ${show(rate)} catch-up ${show(catch)} excess ${show(excess)} covered ${show(covered)} hint ${show(hintH)} h radar ${show(radarLy)} ly heat ${show(heat)} P(life) ${show(pLife(seen.p))} radar on ${show(onS)} s narrowband LR ${show(one)} confirmed minds ${show(sure)} lens ${show(lensF)} AU gain ${show(lensG)} radio focus ${show(radioF)} AU dark gain ${show(darkG)} fall ${show(fallR)} r_s kick ${show(kick)} corona S/N ${show(snrC)} CF4 ceiling ${show(cf4Ss)} PAL reflex ${show(reflex)} m/s")
 }
