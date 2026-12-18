@@ -1,0 +1,271 @@
+-- sunholo/observe/microlens — finding a dark lens by the way it moves the stars
+-- behind it (0.11.0; stapledons-godot R3-LOOP-SEARCH §A3, §A5; OB-236..OB-242).
+--
+-- Angles in milliarcseconds (mas), proper motions in mas per Julian year,
+-- distances in parsecs, masses in solar masses, sky densities per mas^2.
+--
+-- * The Einstein angle theta_E = sqrt(kappa M pi_rel), kappa = 4 G M_sun / (c^2 AU)
+--   = 8.144 mas per solar mass (OB-236). Sahu et al. 2022 (ApJ 933, 83): OGLE-2011-BLG-0462,
+--   7.1 M_sun at 1.58 kpc behind a 5.9 kpc source, theta_E 5.18 +- 0.51 mas.
+-- * The centroid shift of an unresolved pair, theta_E u / (u^2 + 2) (Dominik & Sahu 2000,
+--   ApJ 534, 213), far out theta_E^2 / theta (OB-237). Sahu et al. 2014 (ApJ 782, 89) predicted
+--   Proxima Centauri would shift stars it passed at 1.6" and 0.5" by about 0.5 and 1.5 mas.
+-- * The photometric rate of a lens over a uniform sky, 2 theta_E mu Sigma for u0 < 1 (OB-238).
+-- * The expected number of background stars a lens shifts detectably during a watch
+--   (OB-239, a first estimate; the module's own model, see astrometricPassages).
+-- * The median distance to the nearest of a Poisson population (OB-240).
+-- * The lens mass from theta_E and pi_rel (OB-241); Sahu et al. 2017 (Science 356, 1046):
+--   Stein 2051 B, theta_E 31.53 mas, pi_rel 180.45 mas, 0.675 +- 0.051 M_sun.
+-- * The share of a sweep sphere not inside an earlier one of the same radius (OB-242).
+--
+-- Pure, deterministic across the interpreter and the strict bytecode VM. Out-of-domain
+-- inputs are the caller's to reject unless run with --verify-contracts.
+
+module sunholo/observe/microlens
+
+import std/math (sqrt, exp, log, pow, intToFloat)
+import ./constants (pi, auM, masRad, lightSpeedMs)
+import ./lens (solarGmM3S2)
+
+-- ---------- the Einstein angle ----------
+
+-- kappa = 4 G M_sun / (c^2 AU) in mas per solar mass: 8.144 (OB-236).
+export pure func kappaMasPerSun() -> float {
+  let c = lightSpeedMs();
+  4.0 * solarGmM3S2() / (c * c * auM()) / masRad()
+}
+
+-- theta_E = sqrt(kappa M pi_rel) in mas, pi_rel = 1/D_lens - 1/D_source in mas
+-- (a source at infinity: pi_rel = 1000 / D_pc). OB-236.
+export pure func einsteinAngleMas(massSun: float, piRelMas: float) -> float
+  requires { massSun > 0.0, piRelMas > 0.0 }
+  ensures { result > 0.0 }
+{
+  sqrt(kappaMasPerSun() * massSun * piRelMas)
+}
+
+-- The relative parallax of a lens at distancePc in front of a source at infinity, in mas.
+export pure func parallaxMas(distancePc: float) -> float
+  requires { distancePc > 0.0 }
+  ensures { result > 0.0 }
+{
+  1000.0 / distancePc
+}
+
+-- The lens mass from its Einstein angle and relative parallax, theta_E^2 / (kappa pi_rel):
+-- the inverse of einsteinAngleMas (OB-241).
+export pure func lensMassSun(thetaEMas: float, piRelMas: float) -> float
+  requires { thetaEMas > 0.0, piRelMas > 0.0 }
+  ensures { result > 0.0 }
+{
+  thetaEMas * thetaEMas / (kappaMasPerSun() * piRelMas)
+}
+
+-- 1 AU per Julian year in km/s: 4.74047.
+export pure func auPerYrKmS() -> float = auM() / (365.25 * 86400.0) / 1000.0
+
+-- The proper motion of a body moving at speedKmS across the line of sight at distancePc,
+-- in mas per year: v / (4.74047 D) * 1000.
+export pure func properMotionMasYr(speedKmS: float, distancePc: float) -> float
+  requires { speedKmS >= 0.0, distancePc > 0.0 }
+  ensures { result >= 0.0 }
+{
+  speedKmS / (auPerYrKmS() * distancePc) * 1000.0
+}
+
+-- ---------- the shift ----------
+
+-- The centroid shift of the two images at separation u (in theta_E):
+-- theta_E u / (u^2 + 2) (Dominik & Sahu 2000). Its maximum is theta_E / sqrt 8 at u = sqrt 2
+-- (OB-237).
+export pure func astrometricShiftMas(thetaEMas: float, u: float) -> float
+  requires { thetaEMas > 0.0, u >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  thetaEMas * u / (u * u + 2.0)
+}
+
+-- The far-field shift of a star thetaMas from the lens (theta >> theta_E): theta_E^2 / theta.
+export pure func farShiftMas(thetaEMas: float, thetaMas: float) -> float
+  requires { thetaEMas > 0.0, thetaMas > 0.0 }
+  ensures { result > 0.0 }
+{
+  thetaEMas * thetaEMas / thetaMas
+}
+
+-- ---------- the sky behind ----------
+
+-- Square mas in the whole sky: 4 pi sr / mas^2.
+export pure func skyMas2() -> float {
+  let m = masRad();
+  4.0 * pi() / (m * m)
+}
+
+-- The mean surface density, per mas^2, of count sources spread over the whole sky.
+export pure func skyDensityPerMas2(count: float) -> float
+  requires { count >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  count / skyMas2()
+}
+
+-- A magnitude band of background stars: how many on the whole sky, and the position
+-- precision of each over the watch (mas).
+export type StarBand = { count: float, sigmaMas: float }
+
+-- Gaia's sky by G magnitude: G < 15, 15-17, 17-19, 19-21. Counts are Gaia DR3's (about
+-- 1.8e9 sources); the precisions are the end-of-mission single-star astrometric
+-- uncertainties of Lindegren et al. 2021 (A&A 649, A2) rounded per band. The ship's
+-- default instrument: the pure option of R3-LOOP-SEARCH OQ-H2.
+export pure func gaiaBands() -> [StarBand] = [
+  { count: 4.0e7, sigmaMas: 0.02 },
+  { count: 1.1e8, sigmaMas: 0.04 },
+  { count: 3.5e8, sigmaMas: 0.12 },
+  { count: 1.3e9, sigmaMas: 0.5 }
+]
+
+-- The same stars measured factor times more precisely.
+export pure func sharperBands(bands: [StarBand], factor: float) -> [StarBand] = match bands {
+  [] => [],
+  b :: rest => { count: b.count, sigmaMas: b.sigmaMas / factor } :: sharperBands(rest, factor)
+}
+
+-- The same stars denser by factor (toward the Galactic plane, for instance).
+export pure func denserBands(bands: [StarBand], factor: float) -> [StarBand] = match bands {
+  [] => [],
+  b :: rest => { count: b.count * factor, sigmaMas: b.sigmaMas } :: denserBands(rest, factor)
+}
+
+-- ---------- rates ----------
+
+-- Brightenings per year at u0 < 1 over a uniform sky: 2 theta_E mu Sigma (OB-238).
+export pure func photometricRatePerYr(thetaEMas: float, muMasYr: float, sigmaPerMas2: float) -> float
+  requires { thetaEMas > 0.0, muMasYr >= 0.0, sigmaPerMas2 >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  2.0 * thetaEMas * muMasYr * sigmaPerMas2
+}
+
+-- The angular reach (mas) within which one band's star counts during a watch of years:
+-- its shift exceeds the threshold d = kSigma sigma when the star sits within
+-- theta_E^2 / d (the static reach). When that reach is longer than the track mu T, a
+-- steady shift is absorbed into the star's own position and only a change counts:
+-- theta_E^2 mu T / theta^2 > d, the dynamic reach sqrt(theta_E^2 mu T / d).
+export pure func bandReachMas(thetaEMas: float, muMasYr: float, years: float, kSigma: float, sigmaMas: float) -> float
+  requires { thetaEMas > 0.0, muMasYr >= 0.0, years >= 0.0, kSigma > 0.0, sigmaMas > 0.0 }
+  ensures { result >= 0.0 }
+{
+  let d = kSigma * sigmaMas;
+  let stat = thetaEMas * thetaEMas / d;
+  let track = muMasYr * years;
+  if stat > track then {
+    let dyn = sqrt(thetaEMas * thetaEMas * track / d);
+    if dyn < stat then dyn else stat
+  } else stat
+}
+
+pure func bandPassages(thetaEMas: float, muMasYr: float, years: float, kSigma: float, b: StarBand) -> float {
+  let r = bandReachMas(thetaEMas, muMasYr, years, kSigma, b.sigmaMas);
+  skyDensityPerMas2(b.count) * (pi() * r * r + 2.0 * r * muMasYr * years)
+}
+
+-- The expected number of background stars whose shift, or its change over the watch,
+-- exceeds kSigma times their precision: sum over bands of Sigma_b A_b(T), A_b = pi r_b^2
+-- + 2 r_b mu T, the area the lens's track sweeps within each band's reach (OB-239).
+-- A first estimate: the star's own motion is not fitted jointly, stars and lens are
+-- isolated, and the sky is uniform. In the static limit the rate of new passages,
+-- 2 r mu Sigma with r = theta_E^2 / d, is Dominik & Sahu 2000's astrometric rate: the
+-- photometric one times theta_E / d.
+export pure func astrometricPassages(thetaEMas: float, muMasYr: float, years: float, kSigma: float, bands: [StarBand]) -> float
+  requires { thetaEMas > 0.0, muMasYr >= 0.0, years >= 0.0, kSigma > 0.0 }
+  ensures { result >= 0.0 }
+{
+  sumPassages(thetaEMas, muMasYr, years, kSigma, bands, 0.0)
+}
+
+pure func sumPassages(thetaEMas: float, muMasYr: float, years: float, kSigma: float, bands: [StarBand], acc: float) -> float = match bands {
+  [] => acc,
+  b :: rest => sumPassages(thetaEMas, muMasYr, years, kSigma, rest, acc + bandPassages(thetaEMas, muMasYr, years, kSigma, b))
+}
+
+-- The same for a lens of massSun moving at speedKmS at distancePc (a source at infinity).
+export pure func passagesAt(massSun: float, speedKmS: float, distancePc: float, years: float, kSigma: float, bands: [StarBand]) -> float
+  requires { massSun > 0.0, speedKmS >= 0.0, distancePc > 0.0, years >= 0.0, kSigma > 0.0 }
+  ensures { result >= 0.0 }
+{
+  astrometricPassages(einsteinAngleMas(massSun, parallaxMas(distancePc)),
+    properMotionMasYr(speedKmS, distancePc), years, kSigma, bands)
+}
+
+pure func depthSearch(massSun: float, speedKmS: float, years: float, kSigma: float, bands: [StarBand], target: float, lo: float, hi: float, k: int) -> float =
+  if k <= 0 then sqrt(lo * hi)
+  else {
+    let mid = sqrt(lo * hi);
+    if passagesAt(massSun, speedKmS, mid, years, kSigma, bands) >= target
+    then depthSearch(massSun, speedKmS, years, kSigma, bands, target, mid, hi, k - 1)
+    else depthSearch(massSun, speedKmS, years, kSigma, bands, target, lo, mid, k - 1)
+  }
+
+-- The distance (pc) out to which a lens expects at least `target` passages during the watch:
+-- the watch's depth. Passages fall with distance, so a bisection in log distance over
+-- [0.01, 1e5] pc; 0.01 if even there it falls short, 1e5 if it never does.
+export pure func passageDepthPc(massSun: float, speedKmS: float, years: float, kSigma: float, bands: [StarBand], target: float) -> float
+  requires { massSun > 0.0, speedKmS >= 0.0, years >= 0.0, kSigma > 0.0, target > 0.0 }
+  ensures { result > 0.0 }
+{
+  if passagesAt(massSun, speedKmS, 0.01, years, kSigma, bands) < target then 0.01
+  else if passagesAt(massSun, speedKmS, 100000.0, years, kSigma, bands) >= target then 100000.0
+  else depthSearch(massSun, speedKmS, years, kSigma, bands, target, 0.01, 100000.0, 60)
+}
+
+pure func findsStep(nPerPc3: float, dD: float, massSun: float, speedKmS: float, years: float, kSigma: float, bands: [StarBand], i: int, steps: int, acc: float) -> float =
+  if i >= steps then acc
+  else {
+    let d = (intToFloat(i) + 0.5) * dD;
+    let n = passagesAt(massSun, speedKmS, d, years, kSigma, bands);
+    findsStep(nPerPc3, dD, massSun, speedKmS, years, kSigma, bands, i + 1, steps,
+      acc + nPerPc3 * 4.0 * pi() * d * d * dD * (1.0 - exp(0.0 - n)))
+  }
+
+-- Expected lenses with at least one passage within maxPc, for a uniform population of
+-- nPerPc3: the integral of n 4 pi D^2 (1 - exp(-N(D))) dD, by the midpoint rule over steps
+-- shells. Every lens of massSun at speedKmS (the ship's forecast fixes both).
+export pure func expectedFindsWithin(nPerPc3: float, maxPc: float, massSun: float, speedKmS: float, years: float, kSigma: float, bands: [StarBand], steps: int) -> float
+  requires { nPerPc3 >= 0.0, maxPc > 0.0, massSun > 0.0, speedKmS >= 0.0, years >= 0.0, kSigma > 0.0, steps >= 1 }
+  ensures { result >= 0.0 }
+{
+  findsStep(nPerPc3, maxPc / intToFloat(steps), massSun, speedKmS, years, kSigma, bands, 0, steps, 0.0)
+}
+
+-- ---------- population geometry ----------
+
+-- The median distance to the nearest member of a Poisson population of density nPerPc3:
+-- (3 ln 2 / (4 pi n))^(1/3) (OB-240).
+export pure func nearestMedianPc(nPerPc3: float) -> float
+  requires { nPerPc3 > 0.0 }
+  ensures { result > 0.0 }
+{
+  pow(3.0 * log(2.0) / (4.0 * pi() * nPerPc3), 1.0 / 3.0)
+}
+
+-- The chance of at least one member within rPc: 1 - exp(-n 4/3 pi r^3).
+export pure func chanceWithin(nPerPc3: float, rPc: float) -> float
+  requires { nPerPc3 >= 0.0, rPc >= 0.0 }
+  ensures { result >= 0.0 && result <= 1.0 }
+{
+  1.0 - exp(0.0 - nPerPc3 * 4.0 / 3.0 * pi() * rPc * rPc * rPc)
+}
+
+-- The share of a sphere of radius r whose centre lies d from an earlier sphere's
+-- centre, of the same radius, that the earlier one does not hold:
+-- 1 - pi (4r + d)(2r - d)^2 / 12 / (4/3 pi r^3); 1 when d >= 2r (OB-242). Any length unit.
+export pure func shellNewShare(r: float, d: float) -> float
+  requires { r > 0.0, d >= 0.0 }
+  ensures { result >= 0.0 && result <= 1.0 }
+{
+  if d >= 2.0 * r then 1.0
+  else {
+    let lens = pi() * (4.0 * r + d) * (2.0 * r - d) * (2.0 * r - d) / 12.0;
+    1.0 - lens / (4.0 / 3.0 * pi() * r * r * r)
+  }
+}
