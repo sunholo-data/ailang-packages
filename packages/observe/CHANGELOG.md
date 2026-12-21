@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.0
+
+Feature, additive: two pure optical-beam functions in `sunholo/observe/link`
+(stapledons-godot `design_docs/planned/r3/loop-exposure-report.md` §4, "Optical (beams)";
+check rows OB-245..OB-249). Pure, zero effects, strict VM and interpreter byte parity
+(`_smoke.linkProbe`). Nothing existing changes; `sunholo/relativity` stays at `0.15.0`.
+
+- `photonRateMono(eirpW, distanceM, lambdaM, areaM2, throughput)`: monochromatic (a laser line)
+  photon rate in photons/s, `fluxWm2(eirpW, distanceM) * areaM2 * throughput * lambdaM / (h c)`
+  (OB-245: 1 GW 10 m laser at 1 um from 1000 ly into a 10 m aperture at tau = 1 gives
+  `3.4694e5` photons/s, scaling linearly with throughput and receiver area; OB-246:
+  `2.1684e8` photons/s at 40 ly; OB-247: inverse-square ratio `(40/1000)^2`).
+- `airyFirstNullRad(lambdaM, apertureM)`: half-angle of the first null of a uniformly lit
+  circular aperture, `1.21967 * lambdaM / apertureM` rad (OB-248: `1.21967e-7` rad at 1 um
+  for 10 m; OB-249: 10 km aperture spot diameter at 0.1 ly is `230.8 km`).
+
 ## 0.11.0
 
 Feature: a new module, `sunholo/observe/microlens`, for finding a lone black hole by the
