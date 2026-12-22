@@ -1,0 +1,192 @@
+-- `life`: a full-screen Game of Life. Everything except key reading and
+-- printing is a pure function of the State record.
+module sunholo/life/tui
+import std/array as A
+import std/env (getArgs)
+import std/io (print, println, flush)
+import std/list as L
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (chars, concat, join, padRight, stringToInt)
+import std/terminal (withTerminal, readEvent, info, TerminalSession, TerminalSize, TerminalEvent, TerminalKey, Key, Text, Up, Down, Left, Right, Enter, Escape, Tab, Resize, EndOfInput, Interrupted, Idle)
+import ./grid (Grid, empty, get, liveCells, paint, population, soup, toggle, wrap)
+import ./packed (run, step)
+import ./patterns (Pattern, catalogue, lookup, placeCentred)
+import ./render (plain)
+
+type State = { now: Grid, before: Grid, generation: int, running: bool, speed: int, cx: int, cy: int, choice: int, seed: int, history: [int], columns: int, rows: int, note: string }
+
+pure func delays() -> [int] ! {} = [800, 400, 200, 100, 50, 25, 10, 1]
+
+pure func titleRows() -> int ! {} = 2
+
+pure func footerRows() -> int ! {} = 3
+
+pure func clamp(v: int, lo: int, hi: int) -> int ! {}
+requires { lo <= hi }
+ensures { result >= lo, result <= hi } {
+  if v < lo then lo else if v > hi then hi else v
+}
+
+pure func boardFor(columns: int, rows: int) -> Grid ! {} {
+  let w = clamp(columns, 3, 240)
+  let h = clamp(2 * (rows - titleRows() - footerRows()), 4, 160)
+  match empty(w, h) {
+    Ok(g) => g,
+    Err(_) => { width: 3, height: 3, stride: 1, words: A.make(3, 0) }
+  }
+}
+
+pure func start(columns: int, rows: int) -> State ! {} {
+  let g = boardFor(columns, rows)
+  load({ now: g, before: g, generation: 0, running: true, speed: 4, cx: g.width / 2, cy: g.height / 2, choice: 0, seed: 1, history: [], columns: columns, rows: rows, note: "" }, 0)
+}
+
+pure func fresh(s: State, g: Grid, note: string) -> State ! {} =
+  { s | now: g, before: g, generation: 0, history: [], note: note }
+
+pure func blank(s: State) -> Grid ! {} = boardFor(s.columns, s.rows)
+
+pure func load(s: State, choice: int) -> State ! {} {
+  let n = L.length(catalogue())
+  let c = if choice >= n then 0 else choice
+  match L.nth(catalogue(), c) {
+    Some(p) => match placeCentred(blank(s), p) {
+      Ok(g) => { fresh(s, g, p.title) | choice: c },
+      Err(problem) => { s | choice: c, note: problem }
+    },
+    None => s
+  }
+}
+
+pure func advance(s: State) -> State ! {} {
+  let next = step(s.now);
+  { s | now: next, before: s.now, generation: s.generation + 1, history: L.take(60, population(next) :: s.history) }
+}
+
+pure func resize(s: State, size: TerminalSize) -> State ! {} {
+  let g = boardFor(size.columns, size.rows)
+  let kept = paint(g, L.filter(\c. match c {
+    (x, y) => x < g.width && y < g.height
+  }, liveCells(s.now)));
+  { s | now: kept, before: kept, columns: size.columns, rows: size.rows, cx: clamp(s.cx, 0, g.width - 1), cy: clamp(s.cy, 0, g.height - 1) }
+}
+
+pure func move(s: State, dx: int, dy: int) -> State ! {} =
+  { s | running: false, cx: wrap(s.cx + dx, s.now.width), cy: wrap(s.cy + dy, s.now.height), note: "Editing" }
+
+-- None means quit.
+pure func onKey(s: State, key: TerminalKey) -> Option[State] ! {} = match key {
+  Text(" ") => Some({ s | running: not s.running, note: if s.running then "Paused" else "Running" }),
+  Text("n") => Some(advance({ s | running: false, note: "Stepped" })),
+  Text("p") => Some(load(s, s.choice + 1)),
+  Tab => Some(load(s, s.choice + 1)),
+  Text("r") => Some({ fresh(s, soup(blank(s), s.seed, 4), "Random soup ${show(s.seed)}") | seed: s.seed + 1 }),
+  Text("c") => Some({ fresh(s, blank(s), "Cleared: arrows move, Enter draws") | running: false }),
+  Text("+") => Some({ s | speed: clamp(s.speed + 1, 0, 7) }),
+  Text("=") => Some({ s | speed: clamp(s.speed + 1, 0, 7) }),
+  Text("-") => Some({ s | speed: clamp(s.speed - 1, 0, 7) }),
+  Up => Some(move(s, 0, -1)),
+  Down => Some(move(s, 0, 1)),
+  Left => Some(move(s, -1, 0)),
+  Right => Some(move(s, 1, 0)),
+  Enter => Some({ s | now: toggle(s.now, s.cx, s.cy), running: false }),
+  Escape => None,
+  Text("q") => None,
+  _ => Some(s)
+}
+
+-- Colour classes: 0 dead, 1 just born, 2 surviving, 3 edit cursor.
+pure func shade(s: State, x: int, y: int) -> int ! {} =
+  if y >= s.now.height then 0 else if not s.running && x == s.cx && y == s.cy then 3 else if get(s.now, x, y) == 0 then 0 else if get(s.before, x, y) == 0 then 1 else 2
+
+pure func colour(kind: int) -> string ! {} = match kind {
+  1 => "226",
+  2 => "42",
+  3 => "201",
+  _ => "234"
+}
+
+pure func pixelRow(s: State, r: int) -> string ! {} = match L.foldl(\acc x. match acc {
+  (parts, lastTop, lastBottom) => {
+    let top = shade(s, x, 2 * r)
+    let bottom = shade(s, x, 2 * r + 1)
+    if top == lastTop && bottom == lastBottom then ("▀" :: parts, top, bottom) else ("▀" :: "\u{1B}[38;5;${colour(top)};48;5;${colour(bottom)}m" :: parts, top, bottom)
+  }
+}, ([], -1, -1), L.range(0, s.now.width)) {
+  (parts, _, _) => "${concat(L.reverse(parts))}\u{1B}[0m\u{1B}[K"
+}
+
+pure func bar(level: int) -> string ! {} = L.nthOr(["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"], clamp(level, 0, 7), "█")
+
+pure func sparkline(history: [int]) -> string ! {} {
+  let top = L.foldl(\m v. if v > m then v else m, 1, history)
+  concat(L.map(\v. bar(v * 7 / top), L.reverse(history)))
+}
+
+-- Cut plain text to the terminal width so a footer never wraps.
+pure func fit(text: string, columns: int) -> string ! {} = concat(L.take(columns, chars(text)))
+
+pure func frame(s: State) -> string ! {} {
+  let state = if s.running then "▶ running" else "⏸ paused "
+  let head = fit(" LIFE  ${s.note}", s.columns)
+  let stats = fit(" ${state}  gen ${padRight(show(s.generation), 7, " ")} pop ${padRight(show(population(s.now)), 6, " ")} speed ${show(s.speed + 1)}/8  ${show(s.now.width)}×${show(s.now.height)}", s.columns)
+  let help = fit(" space run/pause  n step  p pattern  r random  c clear  arrows+enter draw  +/- speed  q quit", s.columns)
+  let rows = L.map(\r. pixelRow(s, r), L.range(0, (s.now.height + 1) / 2))
+  concat(["\u{1B}[H\u{1B}[1;38;5;226m", head, "\u{1B}[0m\u{1B}[K\r\n\u{1B}[K\r\n", join("\r\n", rows), "\r\n\u{1B}[1m", stats, "\u{1B}[0m\u{1B}[K\r\n\u{1B}[38;5;42m ", fit(sparkline(s.history), s.columns - 1), "\u{1B}[0m\u{1B}[K\r\n\u{1B}[2m", help, "\u{1B}[0m\u{1B}[J"])
+}
+
+func play(session: TerminalSession, s: State) -> Result[(), string] ! {IO} {
+  print(frame(s))
+  flush()
+  let wait = if s.running then L.nthOr(delays(), s.speed, 50) else 60000
+  match readEvent(session, wait) {
+    Ok(Idle) => play(session, if s.running then advance(s) else s),
+    Ok(Key(key)) => match onKey(s, key) {
+      Some(next) => play(session, next),
+      None => Ok()
+    },
+    Ok(Resize(size)) => play(session, resize(s, size)),
+    Ok(EndOfInput) => Ok(),
+    Ok(Interrupted) => Ok(),
+    Err(problem) => Err(show(problem))
+  }
+}
+
+func fullScreen() -> () ! {IO} = match info() {
+  Ok(host) => match host.size {
+    Some(size) => match withTerminal({ alternate_screen: true, hide_cursor: true }, \session. play(session, start(size.columns, size.rows))) {
+      Ok(Ok(_)) => (),
+      Ok(Err(problem)) => println("life: ${problem}"),
+      Err(problem) => println("life: ${show(problem)}. Try: life print glider 40 20 10")
+    },
+    None => println("life needs a terminal. Try: life print glider 40 20 10")
+  },
+  Err(problem) => println("life: ${show(problem)}")
+}
+
+-- life print <pattern> <width> <height> <generations>
+pure func printed(name: string, w: string, h: string, n: string) -> Result[string, string] ! {} =
+  match (lookup(name), stringToInt(w), stringToInt(h), stringToInt(n)) {
+    (Some(p), Some(width), Some(height), Some(generations)) => match empty(width, height) {
+      Ok(g) => match placeCentred(g, p) {
+        Ok(placed) => Ok(plain(run(placed, generations))),
+        Err(problem) => Err(problem)
+      },
+      Err(problem) => Err(problem)
+    },
+    (None, _, _, _) => Err("unknown pattern ${name}; choose one of ${join(", ", L.map(\p. p.name, catalogue()))}"),
+    _ => Err("width, height and generations must be whole numbers")
+  }
+
+pure func usage() -> string ! {} =
+  "life                                               play full screen\nlife print <pattern> <width> <height> <generations>  print one board as text\n\nPatterns: ${join(", ", L.map(\p. p.name, catalogue()))}"
+
+export func main() -> () ! {IO, Env} = match getArgs() {
+  [] => fullScreen(),
+  ["print", name, w, h, n] => match printed(name, w, h, n) {
+    Ok(text) => println(text),
+    Err(problem) => println("life: ${problem}")
+  },
+  _ => println(usage())
+}
