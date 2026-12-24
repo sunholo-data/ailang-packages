@@ -5,6 +5,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 | To change | Edit in `main.ail` |
 |---|---|
 | What the model may do | `tools` (what it reads) and `use` (what happens) |
+| Which models it can use | `think`, and `main` for the key |
 | How it behaves | the system message in `main` |
 | How it looks | `show1`, `called` |
 | What happens when a conversation gets long | `room` |
@@ -13,7 +14,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 It has no saved sessions and no way to stop a reply.
 [Oh My AILANG](https://github.com/sunholo-data/ohmyailang) shows one way to do each.
 
-It runs any command the model asks for, without asking. AILANG limits its network access to `api.openai.com`, but not
-that of the commands it runs.
+It runs any command the model asks for, without asking. AILANG limits its network access to `api.openai.com` and
+`api.anthropic.com`, but not that of the commands it runs.
 
 After a change, run `uvx pytest run_test.py`: it plays the model with a script, so it costs nothing.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Runs on Claude too, with `sunholo/anthropic_messages`, when `HARNESS_MODEL` starts with `claude-`.
+- A tool call whose arguments are not valid JSON gets an error; it used to run with empty arguments.
+
 ## 0.2.0
 
 - Long conversations stay inside the limit, with `sunholo/compaction`. `HARNESS_CONTEXT` sets the limit in tokens, 200,000 if left out.

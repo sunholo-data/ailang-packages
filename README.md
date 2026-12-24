@@ -66,6 +66,7 @@ Parts for building a coding agent or any other chat program. Start from `harness
 | Package | Description | Effects | AGENT.md |
 |---------|-------------|---------|----------|
 | [sunholo/harness_starter](packages/harness-starter/) | A small coding agent in one file, to copy and change | IO, FS, Env, Process, Stream, SharedMem | [Guide](packages/harness-starter/AGENT.md) |
+| [sunholo/anthropic_messages](packages/anthropic-messages/) | Claude's Messages API: streaming, tools, caching, reasoning kept between steps | Stream, SharedMem | [Guide](packages/anthropic-messages/AGENT.md) |
 | [sunholo/openai_responses](packages/openai-responses/) | OpenAI's Responses API: streaming, tools, reasoning kept between steps | Stream, SharedMem | [Guide](packages/openai-responses/AGENT.md) |
 | [sunholo/compaction](packages/compaction/) | Keeps long conversations inside the model's limit; swap in your own method | Pure | [Guide](packages/compaction/AGENT.md) |
 | [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
