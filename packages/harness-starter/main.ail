@@ -2,27 +2,29 @@ module sunholo/harness_starter/main
 
 -- A small coding agent to copy and change. It asks a model, runs the tools the model calls, and goes
 -- on until there are none. The model may run any command: use it where you accept that.
-import std/ai (ToolCall, ToolSchema)
+import std/ai (Message, ToolCall, ToolSchema)
 import std/bytes (fromString, toString)
 import std/env (getArgs, getEnvOr)
 import std/fs (readFileResult, writeFileResult)
 import std/io (println, print, flush, readLineOpt, exit)
-import std/json (Json, decode, getString, jo)
+import std/json (Json, decode, getString)
 import std/list (map, forEachE, foldlE, drop, length as listLength)
 import std/option (Some, None, getOrElse)
 import std/process (exec)
-import std/result (Ok, Err)
+import std/result (Result, Ok, Err)
 import std/sharedmem as Memory
-import std/string (join, trim, length, substring, stringToInt)
+import std/string (join, trim, length, substring, startsWith, stringToInt)
 import pkg/sunholo/compaction/log (Entry, Said, Counted, message, toolResult, sent, leftOut)
 import pkg/sunholo/compaction/room (Why, Full, Refused, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, recallTool, tooLong)
-import pkg/sunholo/openai_responses/client (ask, Server)
-import pkg/sunholo/openai_responses/wire (Native, Piece, Text)
+import pkg/sunholo/anthropic_messages/client as Claude
+import pkg/sunholo/anthropic_messages/wire (Text as ClaudeText)
+import pkg/sunholo/openai_responses/client as OpenAI
+import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { to: Server, model: string, limit: int }
+type Setup = { url: string, key: string, model: string, limit: int }
 type Chat = { log: [Entry], native: [Native] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -41,7 +43,10 @@ ensures { listLength(result) > 0 }
 ]
 
 func use(c: ToolCall, log: [Entry]) -> string ! {FS, Process} {
-  let a = match decode(c.arguments) { Ok(j) => j, Err(_) => jo([]) }
+  match decode(c.arguments) { Ok(a) => run(c, a, log), Err(_) => "error: the arguments are not valid JSON" }
+}
+
+func run(c: ToolCall, a: Json, log: [Entry]) -> string ! {FS, Process} {
   match c.name {
     "read" => match readFileResult(text(a, "path")) { Ok(t) => t, Err(e) => "error: ${e}" },
     "write" => match writeFileResult(text(a, "path"), text(a, "content")) { Ok(_) => "written", Err(e) => "error: ${e}" },
@@ -60,14 +65,11 @@ pure func shorter(s: string) -> string = if length(s) <= 20000 then s else "${su
 pure func columns() -> int = 90
 
 -- Prints each line of the reply as soon as nothing after it can change how it looks.
-func show1(p: Piece) -> () ! {IO, SharedMem} = match p {
-  Text(t) => {
-    let before = match Memory.get("reply") { Some(b) => toString(b), None => "" }
-    let now = "${before}${t}"
-    Memory.put("reply", fromString(now))
-    forEachE(println, drop(listLength(settled(standard(), before, columns())), settled(standard(), now, columns())))
-  },
-  _ => ()
+func show1(t: string) -> () ! {IO, SharedMem} {
+  let before = match Memory.get("reply") { Some(b) => toString(b), None => "" }
+  let now = "${before}${t}"
+  Memory.put("reply", fromString(now))
+  forEachE(println, drop(listLength(settled(standard(), before, columns())), settled(standard(), now, columns())))
 }
 
 func called(chat: Chat, c: ToolCall) -> Chat ! {IO, FS, Process} {
@@ -75,6 +77,17 @@ func called(chat: Chat, c: ToolCall) -> Chat ! {IO, FS, Process} {
   let out = use(c, chat.log)
   forEachE(\r. println(dim("  ${r}")), firstRows(trim(out), 1, 4, columns() - 2))
   say(chat, Said(toolResult(c.id, shorter(out))))
+}
+
+-- ---- The model ----
+
+pure func isClaude(model: string) -> bool = startsWith(model, "claude-")
+
+-- To use another provider, add its call here.
+func think(s: Setup, messages: [Message], native: [Native], offered: [ToolSchema]) -> Result[Finished, Trouble] ! {IO, Stream, SharedMem} {
+  let to = { url: s.url, key: s.key }
+  if isClaude(s.model) then Claude.ask(to, { model: s.model, effort: "", messages: messages, native: native, tools: offered }, \p. match p { ClaudeText(t) => show1(t), _ => () })
+  else OpenAI.ask(to, { model: s.model, effort: "", cacheKey: "harness-starter", messages: messages, native: native, tools: offered }, \p. match p { OpenAIText(t) => show1(t), _ => () })
 }
 
 -- ---- The loop ----
@@ -91,7 +104,7 @@ func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Strea
   let (chat, _) = room(s, chat0, Full)
   Memory.delete("reply")
   let offered = if leftOut(chat.log) then tools() ++ [recallTool()] else tools()
-  match ask(s.to, { model: s.model, effort: "", cacheKey: "harness-starter", messages: sent(chat.log), native: chat.native, tools: offered }, show1) {
+  match think(s, sent(chat.log), chat.native, offered) {
     Err(t) => {
       println(t.why)
       let (shorterChat, saved) = if tooLong(t.why) then room(s, chat, Refused) else (chat, 0)
@@ -118,10 +131,11 @@ func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
 }
 
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem} {
-  let to = { url: getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), key: getEnvOr("OPENAI_API_KEY", "") }
-  let s = { to: to, model: getEnvOr("HARNESS_MODEL", ""), limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000) }
+  let model = getEnvOr("HARNESS_MODEL", "")
+  let (url, keyName) = if isClaude(model) then ("${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1", "ANTHROPIC_API_KEY") else (getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "OPENAI_API_KEY")
+  let s = { url: url, key: getEnvOr(keyName, ""), model: model, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000) }
   let chat = { log: [Said(message("system", "You are a coding agent in a terminal. Do what is asked with the tools, check it, and answer briefly in Markdown."))], native: [] }
-  if s.model == "" || to.key == "" || s.limit < 1 then { println("Set OPENAI_API_KEY, and HARNESS_MODEL to the model to use."); exit(1) }
+  if model == "" || s.key == "" || s.limit < 1 then { println("Set HARNESS_MODEL to the model to use, and ${keyName}."); exit(1) }
   else match getArgs() {
     [] => talk(s, chat),
     words => { let _ = answer(s, say(chat, Said(message("user", join(" ", words)))), 50); () }

@@ -1,4 +1,4 @@
-"""Runs the starter against a scripted model on this machine. No model is called.
+"""Runs the starter against a scripted model on this machine, once as OpenAI and once as Claude. No model is called.
 
     uvx pytest run_test.py
 """
@@ -10,11 +10,84 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 HERE = pathlib.Path(__file__).parent
 
 
-def run(tmp_path, script, *words, stdin="", context="100000"):
-    """Each entry of `script` is one reply: say, tools as (name, arguments), status, or end="nothing" for one cut short."""
+class OpenAI:
+    model, path, key = "gpt-m", "/v1/responses", "Bearer k"
+
+    @staticmethod
+    def env(port):
+        return {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": f"http://127.0.0.1:{port}/v1"}
+
+    @staticmethod
+    def events(turn, n):
+        calls = [{"type": "function_call", "call_id": f"c{n}_{k}", "name": name, "arguments": a if isinstance(a, str) else json.dumps(a)} for k, (name, a) in enumerate(turn.get("tools", []))]
+        out = [{"type": "reasoning", "encrypted_content": f"r{n}"}, {"type": "message", "content": [{"type": "output_text", "text": turn.get("say", "")}]}, *calls]
+        yield from ({"type": "response.output_text.delta", "delta": x} for x in turn.get("say", "").splitlines(True))
+        if turn.get("end") != "nothing":
+            yield {"type": "response.completed", "response": {"output": out, "usage": {"input_tokens": turn.get("in", 0)}}}
+
+    @staticmethod
+    def read(request):
+        """What was sent, as (kind, text)."""
+        for i in request["input"]:
+            if i.get("type") == "function_call_output":
+                yield "result", i["output"]
+            elif i.get("type") == "reasoning":
+                yield "reasoning", i["encrypted_content"]
+            elif i.get("type") == "message":
+                yield i.get("role", "assistant"), i["content"][0]["text"]
+
+
+class Claude:
+    model, path, key = "claude-m", "/v1/messages", "k"
+
+    @staticmethod
+    def env(port):
+        return {"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}"}
+
+    @staticmethod
+    def events(turn, n):
+        def block(start, *deltas):
+            yield {"type": "content_block_start", "index": 0, "content_block": start}
+            yield from ({"type": "content_block_delta", "index": 0, "delta": d} for d in deltas)
+            yield {"type": "content_block_stop", "index": 0}
+
+        yield {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}
+        yield from block({"type": "thinking", "thinking": "", "signature": ""}, {"type": "thinking_delta", "thinking": ""}, {"type": "signature_delta", "signature": f"r{n}"})
+        if turn.get("say"):
+            yield from block({"type": "text", "text": ""}, *({"type": "text_delta", "text": x} for x in turn["say"].splitlines(True)))
+        for k, (name, a) in enumerate(turn.get("tools", [])):
+            whole = a if isinstance(a, str) else json.dumps(a)
+            yield from block({"type": "tool_use", "id": f"c{n}_{k}", "name": name, "input": {}}, *({"type": "input_json_delta", "partial_json": p} for p in (whole[:7], whole[7:])))
+        if turn.get("end") != "nothing":
+            yield {"type": "message_delta", "delta": {"stop_reason": "tool_use" if turn.get("tools") else "end_turn"}, "usage": {"input_tokens": turn.get("in", 0), "output_tokens": 0}}
+            yield {"type": "message_stop"}
+
+    @staticmethod
+    def read(request):
+        for m in request["messages"]:
+            for b in m["content"]:
+                if b["type"] == "tool_result":
+                    yield "result", b["content"]
+                elif b["type"] == "thinking":
+                    yield "reasoning", b["signature"]
+                elif b["type"] == "text":
+                    yield m["role"], b["text"]
+
+
+@pytest.fixture(params=[OpenAI, Claude], ids=["openai", "claude"])
+def run(request, tmp_path):
+    return lambda *a, **k: play(request.param, tmp_path, *a, **k)
+
+
+def play(api, tmp_path, script, *words, stdin="", context="100000"):
+    """Each entry of `script` is one reply: say, tools as (name, arguments), status, end="nothing" for one cut short,
+    or hold, the seconds the connection stays open after it.
+    Gives back what each request held, as (kind, text), with the names of its tools, and the lines printed."""
     seen = []
 
     class Model(BaseHTTPRequestHandler):
@@ -22,29 +95,27 @@ def run(tmp_path, script, *words, stdin="", context="100000"):
             pass
 
         def do_POST(self):
-            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path == api.path and api.key in (self.headers["Authorization"], self.headers["x-api-key"])
+            seen.append((list(api.read(request)), [t["name"] for t in request["tools"]]))
             turn = script[len(seen) - 1]
             if "status" in turn:
                 parts = [json.dumps({"error": {"message": turn["say"]}}).encode()]
             else:
-                calls = [{"type": "function_call", "call_id": f"c{len(seen)}_{k}", "name": n, "arguments": json.dumps(a)} for k, (n, a) in enumerate(turn.get("tools", []))]
-                out = [{"type": "reasoning", "encrypted_content": f"r{len(seen)}"}, {"type": "message", "content": [{"type": "output_text", "text": turn.get("say", "")}]}, *calls]
-                events = [{"type": "response.output_text.delta", "delta": x} for x in turn.get("say", "").splitlines(True)]
-                if turn.get("end") != "nothing":
-                    events.append({"type": "response.completed", "response": {"output": out, "usage": {"input_tokens": turn.get("in", 0)}}})
-                parts = [f"data: {json.dumps(e)}\n\n".encode() for e in events]
+                parts = [f"data: {json.dumps(e)}\n\n".encode() for e in api.events(turn, len(seen))]
             self.send_response(turn.get("status", 200))
             self.send_header("Content-Type", "application/json" if "status" in turn else "text/event-stream")
-            self.send_header("Content-Length", str(sum(map(len, parts))))
+            self.send_header("Content-Length", str(sum(map(len, parts)) + ("hold" in turn)))
             self.end_headers()
             for p in parts:
                 self.wfile.write(p)
                 self.wfile.flush()
                 time.sleep(turn.get("pace", 0))
+            time.sleep(turn.get("hold", 0))
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "OPENAI_API_KEY": "k", "HARNESS_MODEL": "m", "HARNESS_CONTEXT": context, "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1"}
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port)}
     args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem", "--stream-allow-http", "--stream-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--", *words]
     p = subprocess.Popen(args, cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -57,70 +128,81 @@ def run(tmp_path, script, *words, stdin="", context="100000"):
     return seen, lines
 
 
+def held(request, kind):
+    return [text for k, text in request[0] if k == kind]
+
+
 def text(lines):
     return "\n".join(line for _, line in lines)
 
 
-def test_a_job_uses_tools_and_keeps_the_reasoning(tmp_path):
-    seen, lines = run(tmp_path, [{"tools": [("write", {"path": "a.txt", "content": "new"}), ("bash", {"command": "cat a.txt; exit 3"})]}, {"say": "## Done"}], "go")
+def test_a_job_uses_tools_and_keeps_the_reasoning(run, tmp_path):
+    seen, lines = run([{"tools": [("write", {"path": "a.txt", "content": "new"}), ("bash", {"command": "cat a.txt; exit 3"})]}, {"say": "## Done"}], "go")
     assert (tmp_path / "a.txt").read_text() == "new"
-    assert [i["output"] for i in seen[1]["input"] if i.get("type") == "function_call_output"] == ["written", "new[exit 3]"]
-    assert {"type": "reasoning", "encrypted_content": "r1"} in seen[1]["input"]
+    assert held(seen[1], "result") == ["written", "new[exit 3]"]
+    assert held(seen[1], "reasoning") == ["r1"]
     assert "Done" in text(lines) and "##" not in text(lines)
 
 
-def test_a_long_job_closes_its_connections(tmp_path):
-    seen, lines = run(tmp_path, [{"tools": [("bash", {"command": "true"})]}] * 9 + [{"say": "finished"}], "go")
+def test_a_long_job_closes_its_connections(run):
+    seen, lines = run([{"tools": [("bash", {"command": "true"})]}] * 9 + [{"say": "finished"}], "go")
     assert len(seen) == 10 and "finished" in text(lines)
 
 
-def test_lines_show_as_they_are_written(tmp_path):
-    _, lines = run(tmp_path, [{"say": "one\ntwo\nthree\nfour", "pace": 0.3}], "go")
+def test_lines_show_as_they_are_written(run):
+    _, lines = run([{"say": "one\ntwo\nthree\nfour", "pace": 0.3}], "go")
     when = {line: t for t, line in lines}
     assert [line for _, line in lines if line] == ["one", "two", "three", "four"] and when["three"] - when["one"] > 0.4
 
 
-def test_errors_say_why(tmp_path):
-    assert "bad key" in text(run(tmp_path, [{"status": 401, "say": "bad key"}], "go")[1])
-    assert "stopped early" in text(run(tmp_path, [{"say": "x", "end": "nothing"}], "go")[1])
+def test_errors_say_why(run):
+    assert "bad key" in text(run([{"status": 401, "say": "bad key"}], "go")[1])
+    assert "stopped early" in text(run([{"say": "x", "end": "nothing"}], "go")[1])
 
 
-def test_a_chat_remembers(tmp_path):
-    seen, _ = run(tmp_path, [{"say": "hi"}, {"say": "again"}], stdin="first\n\nsecond\n")
-    assert [i["content"][0]["text"] for i in seen[1]["input"]] == ["first", "hi", "second"]
+def test_a_chat_remembers(run):
+    seen, _ = run([{"say": "hi"}, {"say": "again"}], stdin="first\n\nsecond\n")
+    assert [t for _, t in seen[1][0]] == ["first", "hi", "second"]
 
 
-def outputs(request):
-    return [i["output"] for i in request["input"] if i.get("type") == "function_call_output"]
-
-
-def test_a_long_job_leaves_old_results_out_and_can_recall_them(tmp_path):
+def test_a_long_job_leaves_old_results_out_and_can_recall_them(run, tmp_path):
     (tmp_path / "big").write_text("a fact\n" * 600)
     reading = {"tools": [("read", {"path": "big"})]}
     script = [reading, reading, {**reading, "in": 2800}, {"say": "NOTES", "in": 5000}, {"tools": [("recall", {"n": 1})]}, {"say": "done"}]
-    seen, lines = run(tmp_path, script, "go", context="4000")
-    assert "first write down every fact" in json.dumps(seen[3]["input"][-1])
-    assert [o.startswith("[Left out") for o in outputs(seen[4])] == [True] * 3
-    assert "Go on with the task" in json.dumps(seen[4]["input"][-1])
-    assert outputs(seen[5])[-1].startswith("a fact") and "done" in text(lines)
-    assert ["recall" in json.dumps(r["tools"]) for r in seen] == [False] * 4 + [True] * 2
+    seen, lines = run(script, "go", context="4000")
+    assert "first write down every fact" in seen[3][0][-1][1]
+    assert [o.startswith("[Left out") for o in held(seen[4], "result")] == [True] * 3
+    assert "Go on with the task" in seen[4][0][-1][1]
+    assert held(seen[5], "result")[-1].startswith("a fact") and "done" in text(lines)
+    assert ["recall" in tools for _, tools in seen] == [False] * 4 + [True] * 2
 
 
-def test_a_very_long_result_is_no_trouble(tmp_path):
-    _, lines = run(tmp_path, [{"tools": [("bash", {"command": "yes a fact | head -20000"})]}, {"say": "word " * 9000 + "end"}], "go")
+def test_a_very_long_result_is_no_trouble(run):
+    _, lines = run([{"tools": [("bash", {"command": "yes a fact | head -20000"})]}, {"say": "word " * 9000 + "end"}], "go")
     assert text(lines).endswith("end")
 
 
-def test_a_summary_stands_in_when_that_is_not_enough(tmp_path):
+def test_a_summary_stands_in_when_that_is_not_enough(run):
     writing = {"tools": [("write", {"path": "w", "content": "text " * 1500})]}
     summary = "Goal: go. Done: wrote w three times and checked each. Next: say done. The number to remember is 4711."
-    seen, _ = run(tmp_path, [writing, writing, {**writing, "in": 5000}, {"say": summary, "in": 5000}, {"say": "done"}], "go", context="4000")
-    last = json.dumps(seen[-1]["input"])
-    assert "text text" not in last and summary in last and seen[-1]["input"][0]["content"][0]["text"] == "go"
+    seen, _ = run([writing, writing, {**writing, "in": 5000}, {"say": summary, "in": 5000}, {"say": "done"}], "go", context="4000")
+    last = json.dumps(seen[-1][0])
+    assert "text text" not in last and summary in last and seen[-1][0][0] == ("user", "go")
 
 
-def test_a_refusal_for_length_is_recovered(tmp_path):
+def test_a_refusal_for_length_is_recovered(run, tmp_path):
     (tmp_path / "big").write_text("a fact\n" * 1500)
     reading = {"tools": [("read", {"path": "big"})]}
-    seen, lines = run(tmp_path, [reading, reading, {"status": 400, "say": "Your input exceeds the context window of this model."}, {"say": "done"}], "go")
-    assert [o.startswith("[Left out") for o in outputs(seen[3])] == [True, False] and "done" in text(lines)
+    seen, lines = run([reading, reading, {"status": 400, "say": "Your input exceeds the context window of this model."}, {"say": "done"}], "go")
+    assert [o.startswith("[Left out") for o in held(seen[3], "result")] == [True, False] and "done" in text(lines)
+
+
+def test_broken_arguments_are_answered_not_run(run, tmp_path):
+    seen, _ = run([{"tools": [("write", '{"path": "a.txt", "content": "ha')]}, {"say": "done"}], "go")
+    assert held(seen[1], "result") == ["error: the arguments are not valid JSON"] and not (tmp_path / "a.txt").exists()
+
+
+def test_a_finished_reply_does_not_wait_for_the_server_to_hang_up(run):
+    began = time.time()
+    _, lines = run([{"say": "done", "hold": 40}], "go")
+    assert "done" in text(lines) and time.time() - began < 30
