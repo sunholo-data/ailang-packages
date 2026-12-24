@@ -1,6 +1,7 @@
 module sunholo/terminal_ui/ui
 import std/string (chars, charCode, concat, repeat, join, contains, startsWith, split, words)
 import std/list (map, filter, foldl, flatMap, length, take, drop)
+import ./width as Width
 
 export type Dimensions = { columns: int, rows: int } deriving (Eq)
 
@@ -33,12 +34,8 @@ pure func cellChars(xs: [string]) -> int = match xs {
   c :: rest => width(c) + cellChars(rest)
 }
 
-pure func width(c: string) -> int = {
-  let n = charCode(c)
-  -- Known narrow Latin, punctuation and box/block glyphs. Unknown symbols count
-  -- as two cells: overestimate rather than let wide symbols overflow a frame.
-  if not safe(c) || n == 10 then 0 else if n <= 591 || n >= 8192 && n <= 8303 || n >= 9472 && n <= 9631 then 1 else 2
-}
+-- Unsafe characters are never drawn, so they take no room.
+pure func width(c: string) -> int = if not safe(c) || c == "\n" then 0 else Width.width(c)
 
 -- Conservative codepoint cells, not Unicode grapheme segmentation.
 export pure func cells(text: string) -> int ! {}
@@ -104,31 +101,35 @@ ensures { result >= 0 && result < pages }
   if page < 0 then 0 else if page >= pages then pages - 1 else page
 }
 
+-- A body row: its text, and how it is drawn where colours are allowed.
+export type Row = { plain: string, drawn: string } deriving (Eq)
+
 -- Header limited to two wrapped rows; all caller action rows retained; body always paged.
 -- Explicit footers must be concise. Remaining body and messages are never clipped.
 export pure func screen(d: Dimensions, ansi: bool, header: [string], body: string, actions: [string], page: int) -> Screen ! {}
+requires { d.columns >= 40 && d.columns <= 160 && d.rows >= 16 && d.rows <= 60 && length(manyWrap(actions, d.columns)) + length(manyWrap(header, d.columns)) <= d.rows - 5 }
+ensures { result.page >= 0 && result.page < result.pages && length(result.lines) == d.rows } =
+  screenRows(d, ansi, header, map(\s. { plain: s, drawn: styledLine(s, d.columns) }, wrap(body, d.columns)), actions, page)
+
+-- The same with body rows that are already laid out and coloured (see spans). Keep each within d.columns.
+export pure func screenRows(d: Dimensions, ansi: bool, header: [string], body: [Row], actions: [string], page: int) -> Screen ! {}
 requires { d.columns >= 40 && d.columns <= 160 && d.rows >= 16 && d.rows <= 60 && length(manyWrap(actions, d.columns)) + length(manyWrap(header, d.columns)) <= d.rows - 5 }
 ensures { result.page >= 0 && result.page < result.pages && length(result.lines) == d.rows } = {
   let top = manyWrap(header, d.columns)
   let footer = manyWrap(actions, d.columns)
   let height = d.rows - length(top) - length(footer) - 4
-  let lines = wrap(body, d.columns)
-  let pages = (length(lines) + height - 1) / height
+  let rows = if body == [] then [{ plain: "", drawn: "" }] else body
+  let pages = (length(rows) + height - 1) / height
   let current = clampPage(page, pages)
-  let shown = take(height, drop(current * height, lines))
-  let spacer = repeatLines(height - length(shown))
-  let allLines = top ++ [rule(d.columns)] ++ shown ++ spacer ++ [rule(d.columns), "Page ${show(current + 1)}/${show(pages)} | n Next / v Previous"] ++ footer ++ [""]
-  let plain = join("\n", allLines);
-  { lines: allLines, text: if ansi then "\u{1B}[2J\u{1B}[H\u{1B}[94m${join("\n", top)}\u{1B}[0m\n\u{1B}[93m${repeat("─", d.columns)}\u{1B}[0m\n${styledLines(drop(length(top) + 1, allLines), d.columns)}\u{1B}[0m" else plain, page: current, pages: pages }
+  let shown = take(height, drop(current * height, rows))
+  let below = repeatLines(height - length(shown)) ++ [rule(d.columns), "Page ${show(current + 1)}/${show(pages)} | n Next / v Previous"] ++ footer ++ [""]
+  let allLines = top ++ [rule(d.columns)] ++ map(\r. r.plain, shown) ++ below
+  let drawn = map(\r. r.drawn, shown) ++ map(\s. styledLine(s, d.columns), below);
+  { lines: allLines, text: if ansi then "\u{1B}[2J\u{1B}[H\u{1B}[94m${join("\n", top)}\u{1B}[0m\n\u{1B}[93m${repeat("─", d.columns)}\u{1B}[0m\n${join("\n", drawn)}\u{1B}[0m" else join("\n", allLines), page: current, pages: pages }
 }
 
 pure func repeatLines(n: int) -> [string] = if n <= 0 then [] else "" :: repeatLines(n - 1)
 
 -- Styling tokens are trusted renderer output; source text is sanitized first.
-pure func styledLines(xs: [string], columns: int) -> string = match xs {
-  [] => "",
-  s :: rest => {
-    let styled = if s == rule(columns) then "\u{1B}[93m${repeat("─", columns)}\u{1B}[0m" else if startsWith(s, "[ ") then "\u{1B}[93m${s}\u{1B}[0m" else s
-    if rest == [] then styled else "${styled}\n${styledLines(rest, columns)}"
-  }
-}
+pure func styledLine(s: string, columns: int) -> string =
+  if s == rule(columns) then "\u{1B}[93m${repeat("─", columns)}\u{1B}[0m" else if startsWith(s, "[ ") then "\u{1B}[93m${s}\u{1B}[0m" else s

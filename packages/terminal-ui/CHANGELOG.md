@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+New, all pure:
+
+- `markdown`: Markdown a line at a time, so a reply can be drawn while it is written. `settled` serves programs that can't
+  keep state between pieces.
+- `rows`: wrapping that keeps the spaces a line starts with, and `paint` for colours.
+- `spans`: coloured text as data. `widgets.frameSpans` and `ui.screenRows` page through coloured rows. Escape codes in
+  the text itself are still removed.
+- `input_box`: a message box of several rows.
+- `width`: columns per character, after Unicode 16.
+- `events.lineEventWith`, `defaultLineKeys` and `without`, and `adapter.readInputWith`: a program can use `q`, `0`, `n` and `v` itself in line
+  mode. The words `lineEvent` knows have not changed.
+
+Changed: `ui.cells`, and so `wrap` and `pad`, now follow Unicode's widths. Braille, small shapes and most symbols count
+as one column instead of two; accents that combine with the letter before them count as none.
+
+Needs AILANG 1.0.0 or newer; 0.3.1 allowed older ones.
+
 ## 0.3.1
 
 Fix: transcript integers. AILANG's `std/json` now decodes an integer literal such as `60` as `JInt(60)`; only fractional and
