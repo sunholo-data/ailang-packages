@@ -1,0 +1,133 @@
+module sunholo/compaction/room_test
+
+-- An agent is played for many steps, and the promises are checked before each request.
+import std/ai (Message)
+import std/list (map, filter, foldl, range, any, all, length as listLength)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (repeat, contains, length)
+import ./log (Entry, Said, Counted, Asked, LeftOut, Cut, Handoff, message, toolResult, isPerson, messages, sent, leftOut)
+import ./room (Choice, Older, Answer, Summary, Ask, Change, Full, Refused, Wanted, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, tokens)
+
+type Method = { pick: Choice -> Option[Result[[int], string]], write: Older -> Option[Result[Answer, string]] }
+
+pure func builtIn() -> Method = { pick: builtInPick, write: builtInSummary }
+
+type Play = { log: [Entry], ok: bool, most: int, changes: int }
+
+pure func size(ms: [Message]) -> int = foldl(\n m. n + length(m.content) + foldl(\k c. k + length(c.arguments), 0, m.tool_calls), 0, ms)
+
+pure func people(ms: [Message]) -> [string] = map(\m. m.content, filter(isPerson, ms))
+
+-- Each call is followed by its result, and nothing else is.
+pure func paired(ms: [Message], open: [string]) -> bool = match (ms, open) {
+  ([], []) => true,
+  (m :: rest, id :: more) => m.role == "tool" && m.tool_call_id == id && paired(rest, more),
+  (m :: rest, []) => m.role != "tool" && paired(rest, map(\c. c.id, m.tool_calls)),
+  _ => false
+}
+
+pure func latestResultWhole(log: [Entry], ms: [Message]) -> bool = match (foldl(\_ m. m.content, "", messages(log)), foldl(\_ m. m.content, "", ms)) { (a, b) => a == b }
+
+-- One step: make room, check, then the model replies. Every 7th step the person speaks. The reply or
+-- the result is long by turns, so both ways of making room are needed.
+pure func step(limit: int, by: Method, p: Play, i: int) -> Play {
+  let c = makeRoom(p.log, limit, Full, by.pick, by.write)
+  let log = p.log ++ c.add
+  let ms = sent(log)
+  let ok = p.ok && people(ms) == people(messages(log)) && paired(ms, []) && any(\m. m.role == "system", ms) && (listLength(c.add) > 0 || latestResultWhole(p.log, ms))
+  let id = "c${show(i)}"
+  let long = (i / 20) % 2 == 0
+  let reply = { message("assistant", "Step ${show(i)}. ${repeat("fact ", 30)}") | tool_calls: [{ id: id, name: "t", arguments: if long then "{}" else "{\"x\":\"${repeat("w", 1500)}\"}" }] }
+  let next = [Counted(size(ms) / 4 + 60), Said(reply), Said(toolResult(id, if long then repeat("r", 3000) else "ok"))] ++ (if i % 7 == 0 then [Said(message("user", "wish ${show(i)}"))] else [])
+  { log: log ++ next, ok: ok, most: if size(ms) / 4 > p.most then size(ms) / 4 else p.most, changes: p.changes + (if c.saved > 0 then 1 else 0) }
+}
+
+pure func play(steps: int, limit: int, by: Method) -> Play = foldl(\p i. step(limit, by, p, i), { log: [Said(message("system", "S")), Said(message("user", "do it"))], ok: true, most: 0, changes: 0 }, range(1, steps))
+
+test "over 200 steps the promises hold and the conversation stays near its limit" {
+  let p = play(200, 8000, builtIn())
+  p.ok && p.changes > 5 && p.changes < 60 && p.most < 12000 && leftOut(p.log)
+}
+
+test "the promises hold when a method asks for everything, nothing, or fails" {
+  let greedy = { pick: \c. Some(Ok(range(0, 500))), write: \_. Some(Ok(Summary("short"))) }
+  let idle = { pick: \_. Some(Ok([])), write: \_. Some(Ok(Summary(""))) }
+  let broken = { pick: \_. Some(Err("bad")), write: \_. Some(Err("bad")) }
+  let asking = { pick: builtInPick, write: \_. Some(Ok(Ask("Sum up."))) }
+  all(\m. play(80, 8000, m).ok, [greedy, idle, broken, asking])
+}
+
+test "a summary from a method stands in at once, and the next one is given the last" {
+  let seen = \o. Some(Ok(Summary(if o.summary == "" then "FIRST" else "${o.summary}+")))
+  let p = play(120, 4000, { pick: builtInPick, write: seen })
+  let cuts = foldl(\last e. match e { Cut(c) => c.summary, _ => last }, "", p.log)
+  p.ok && contains(cuts, "FIRST+") && not any(\e. match e { Asked(Handoff, _) => true, _ => false }, p.log)
+}
+
+pure func refusals(log: [Entry], n: int) -> int {
+  let c = makeRoom(log, 100000, Refused, builtInPick, builtInSummary)
+  if c.saved == 0 || n > 100 then n else refusals(log ++ c.add, n + 1)
+}
+
+test "each refusal makes the conversation shorter, and in the end there is nothing left to drop" {
+  let n = refusals(play(30, 1000000, builtIn()).log, 0)
+  n > 0 && n < 100
+}
+
+test "a short conversation is left alone, even if the person wants room" {
+  let log = [Said(message("user", "hi")), Said(message("assistant", "hello"))]
+  all(\w. listLength(makeRoom(log, 1000, w, builtInPick, builtInSummary).add) == 0, [Full, Wanted, Refused])
+}
+
+test "a reply that was only the summary asked for does not end the job" {
+  let asked = [Said(message("user", "hi")), Asked(Handoff, "q"), Said(message("assistant", "sum"))]
+  onlyNotes(asked) && not onlyNotes(asked ++ [goOn(), Said(message("assistant", "done"))]) && not onlyNotes([Said(message("assistant", "x"))])
+}
+
+test "recall brings back the result as it was" {
+  let log = play(60, 4000, builtIn()).log
+  contains(recall(log, "{\"n\":1}"), repeat("r", 3000)) && contains(recall(log, "{\"n\":999}"), "no tool result") && contains(recall(log, "{}"), "missing") && contains(recall(log, "x"), "not valid JSON")
+}
+
+test "tokens follow the provider's count" { tokens([Said(message("user", repeat("x", 300))), Counted(5000), Said(message("assistant", repeat("a", 300)))]) == 5000 }
+
+-- Six long edits, then what the provider counted. Only a summary can help here.
+pure func edits() -> [Entry] = foldl(\log i. log ++ [
+  Said({ message("assistant", "Edit ${show(i)}") | tool_calls: [{ id: "e${show(i)}", name: "write", arguments: repeat("w", 4000) }] }), Said(toolResult("e${show(i)}", "ok"))
+], [Said(message("user", "go"))], range(1, 6)) ++ [Counted(5000), Said(message("assistant", "next"))]
+
+pure func asks(log: [Entry]) -> [string] = foldl(\out e. match e { Asked(Handoff, q) => out ++ [q], _ => out }, [], log)
+
+pure func cutSo(log: [Entry]) -> bool = any(\e. match e { Cut(_) => true, _ => false }, log)
+
+pure func answering(log: [Entry], reply: string, rounds: int) -> [Entry] = if rounds == 0 then log else {
+  let c = makeRoom(log, 4000, Full, builtInPick, builtInSummary)
+  answering(log ++ c.add ++ [Counted(5000), Said({ message("assistant", reply) | tool_calls: [{ id: "r${show(rounds)}", name: "read", arguments: "" }] }), Said(toolResult("r${show(rounds)}", repeat("r", 3000)))], reply, rounds - 1)
+}
+
+test "a reply too short to be a summary drops nothing, and the model is asked twice at most" {
+  let short = answering(edits(), "ok", 8)
+  listLength(asks(short)) == 2 && not cutSo(short) && cutSo(answering(edits(), repeat("fact ", 30), 2))
+}
+
+test "a method can ask in its own words, and an empty answer falls back to the built-in ones" {
+  let asked = \a. asks(makeRoom(edits(), 4000, Full, builtInPick, \_. Some(Ok(a))).add)
+  asked(Ask("Sum up in French.")) == ["<harness>Sum up in French.</harness>"] && asked(Summary(" ")) == asks(makeRoom(edits(), 4000, Full, builtInPick, builtInSummary).add) && asked(Ask("")) == asked(Summary(""))
+}
+
+test "a method that picks nothing can not block a recovery" {
+  let log = [Said({ message("assistant", "") | tool_calls: [{ id: "a", name: "t", arguments: "" }] }), Said(toolResult("a", repeat("r", 4000))), Said(message("assistant", "seen"))]
+  let c = makeRoom(log, 100000, Refused, \_. Some(Ok([])), builtInSummary)
+  c.saved > 900 && leftOut(log ++ c.add)
+}
+
+test "dropping even a little counts as room, so a refusal is tried again" {
+  makeRoom([Said(message("user", "q")), Said(message("assistant", "ab")), Said(message("assistant", "cd"))], 100000, Refused, builtInPick, builtInSummary).saved == 1
+}
+
+test "a method sees each message once" {
+  let count = \o. Some(Ok(Summary("${o.summary}${if any(\m. contains(m.content, "Step 1. "), o.messages) then "1" else "0"}")))
+  let last = foldl(\s e. match e { Cut(c) => c.summary, _ => s }, "", play(120, 4000, { pick: builtInPick, write: count }).log)
+  length(last) > 1 && last == "1${repeat("0", length(last) - 1)}"
+}

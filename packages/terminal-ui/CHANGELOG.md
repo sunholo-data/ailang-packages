@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+Fixed: text of more than about 10,000 characters stopped the program ("max recursion depth") in `ui.safeText` and `ui.cells`, and so in
+`rows.plain`, `rows.firstRows` and Markdown.
+
 ## 0.4.0
 
 New, all pure:

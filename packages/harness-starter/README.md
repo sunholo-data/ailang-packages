@@ -1,6 +1,7 @@
 # Harness starter
 
-A small coding agent for the terminal: a loop, three tools, streaming Markdown and a chat prompt, in about 110 lines.
+A small coding agent for the terminal: a loop, three tools, streaming Markdown, a chat prompt and room for long
+conversations, in about 130 lines.
 
 > [!WARNING]
 > It runs the model's commands and writes files without asking first.

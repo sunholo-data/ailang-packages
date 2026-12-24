@@ -1,0 +1,129 @@
+module sunholo/compaction/log
+
+-- A conversation as a list that only grows, oldest first. What the model is sent is worked out from
+-- it, so nothing is ever lost and a stopped run can go on. Pure: the harness keeps the list, in
+-- memory or in a file with one `encode` per line.
+import std/ai (Message)
+import std/json (Json, decode as parse, encode as print, getString, getInt, getObject, getArray, jo, ja, kv, js, jint)
+import std/list (map, filter, filterMap, flatMap, foldl, find, any, reverse, length as listLength)
+import std/option (Option, Some, None, getOrElse, isNone)
+import std/result (Ok, Err)
+import std/string (contains, startsWith)
+import ./rules (mayDrop)
+
+-- What the model is asked to write before room is made: notes, or a handoff that stands in for what goes.
+export type Kind = Notes | Handoff deriving (Eq)
+
+-- Said: a message. Counted: the provider's count for the reply that follows, input and output, or 0 if
+-- it gave none. Asked: a request from the harness. LeftOut: tool results by number from 1, with the
+-- note sent instead. Cut: messages up to a number that give way to a note.
+export type Entry = Said(Message) | Counted(int) | Asked(Kind, string) | LeftOut([{ n: int, note: string }]) | Cut({ upTo: int, note: string, summary: string })
+
+export pure func message(role: string, content: string) -> Message ! {}
+ensures { result.role == role, result.content == content }
+= { role: role, content: content, tool_calls: [], tool_call_id: "", media: [] }
+
+export pure func toolResult(id: string, content: string) -> Message ! {}
+ensures { result.role == "tool", result.tool_call_id == id }
+= { role: "tool", content: content, tool_calls: [], tool_call_id: id, media: [] }
+
+-- Words from the harness go as the person's, marked. Only these may be dropped later.
+export pure func fromHarness(text: string) -> Message ! {}
+ensures { result.role == "user", not isPerson(result) }
+= message("user", "<harness>${text}</harness>")
+
+export pure func isPerson(m: Message) -> bool ! {}
+ensures { not result || m.role == "user" }
+= m.role == "user" && not startsWith(m.content, "<harness>")
+
+pure func messageOf(e: Entry) -> Option[Message] = match e { Said(m) => Some(m), Asked(_, text) => Some(message("user", text)), _ => None }
+
+-- Every message there ever was.
+export pure func messages(log: [Entry]) -> [Message] ! {}
+ensures { listLength(result) <= listLength(log) }
+= filterMap(messageOf, log)
+
+-- Every tool call needs an answer or providers refuse the conversation. A run stopped
+-- part-way leaves calls open, so close them where they stand. Answers come right after their call.
+export pure func closeOpenCalls(ms: [Message]) -> [Message] ! {}
+ensures { listLength(result) >= listLength(ms) }
+= close(ms, [])
+
+pure func close(ms: [Message], done: [Message]) -> [Message] = match ms {
+  [] => reverse(done),
+  m :: rest => close(rest, reverse(map(\c. toolResult(c.id, "error: the run stopped before this finished; it may have partly run"), filter(\c. not answered(rest, c.id), m.tool_calls))) ++ (m :: done))
+}
+
+pure func answered(after: [Message], id: string) -> bool = match after {
+  m :: rest => m.role == "tool" && (m.tool_call_id == id || answered(rest, id)),
+  [] => false
+}
+
+pure func shorten(ms: [Message], notes: [{ n: int, note: string }], n: int, done: [Message]) -> [Message] = match ms {
+  [] => reverse(done),
+  m :: rest => if m.role != "tool" then shorten(rest, notes, n, m :: done) else match find(\t. t.n == n, notes) {
+    Some(t) => shorten(rest, notes, n + 1, { m | content: t.note } :: done),
+    None => shorten(rest, notes, n + 1, m :: done)
+  }
+}
+
+pure func afterCut(ms: [Message], log: [Entry]) -> [Message] = match foldl(\last e. match e { Cut(c) => (c.upTo, c.note), _ => last }, (0, ""), log) {
+  (upTo, note) => if upTo == 0 then ms else keep(ms, upTo, note, 1, [])
+}
+
+pure func dropped(at: int, m: Message, upTo: int) -> bool = mayDrop(at, upTo, isPerson(m), m.role == "system")
+
+pure func keep(ms: [Message], upTo: int, note: string, at: int, done: [Message]) -> [Message] = if at > upTo then reverse(message("user", note) :: done) ++ ms else match ms {
+  [] => reverse(done),
+  m :: rest => keep(rest, upTo, note, at + 1, if dropped(at, m, upTo) then done else m :: done)
+}
+
+-- What to send the model now.
+export pure func sent(log: [Entry]) -> [Message] ! {}
+ensures { listLength(filter(isPerson, result)) == listLength(filter(isPerson, messages(log))) }
+= closeOpenCalls(afterCut(shorten(messages(log), flatMap(\e. match e { LeftOut(ts) => ts, _ => [] }, log), 1, []), log))
+
+-- True once something was left out, so the model needs the recall tool.
+export pure func leftOut(log: [Entry]) -> bool ! {}
+ensures { not result || listLength(log) > 0 }
+= any(\e. match e { LeftOut(_) => true, Cut(_) => true, _ => false }, log)
+
+-- ---- One line of JSON for each entry ----
+
+pure func kindName(k: Kind) -> string = if k == Handoff then "handoff" else "notes"
+
+pure func fields(m: Message) -> [{ key: string, value: Json }] = [
+  kv("role", js(m.role)), kv("content", js(m.content)),
+  kv("tool_calls", ja(map(\c. jo([kv("id", js(c.id)), kv("name", js(c.name)), kv("arguments", js(c.arguments))]), m.tool_calls))), kv("tool_call_id", js(m.tool_call_id))
+]
+
+export pure func encode(e: Entry) -> string ! {}
+ensures { not contains(result, "\n") }
+= print(jo(match e {
+  Said(m) => fields(m),
+  Counted(n) => [kv("usage", jo([kv("in", jint(n))]))],
+  Asked(k, text) => [kv("role", js("user")), kv("content", js(text)), kv("asks", js(kindName(k)))],
+  LeftOut(ts) => [kv("trim", ja(map(\t. jo([kv("n", jint(t.n)), kv("note", js(t.note))]), ts)))],
+  Cut(c) => [kv("cut", jint(c.upTo)), kv("note", js(c.note)), kv("summary", js(c.summary))]
+}))
+
+pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+pure func number(j: Json, key: string) -> int = getOrElse(getInt(j, key), 0)
+
+-- None for a line that is not an entry, so a harness can keep lines of its own in the same file.
+export pure func decode(line: string) -> Option[Entry] ! {}
+ensures { isNone(result) || line != "" }
+= match parse(line) { Ok(j) => entryOf(j), Err(_) => None }
+
+pure func entryOf(j: Json) -> Option[Entry] = match (getObject(j, "usage"), getArray(j, "trim"), getInt(j, "cut")) {
+  (Some(u), _, _) => Some(Counted(if number(u, "in") == 0 then 0 else number(u, "in") + number(u, "out"))),
+  (_, Some(ts), _) => Some(LeftOut(filterMap(\t. match (getInt(t, "n"), getString(t, "note")) { (Some(n), Some(note)) => Some({ n: n, note: note }), _ => None }, ts))),
+  (_, _, Some(upTo)) => Some(Cut({ upTo: upTo, note: text(j, "note"), summary: text(j, "summary") })),
+  _ => match (getString(j, "role"), getString(j, "asks")) {
+    (Some(_), Some(k)) => Some(Asked(if k == "handoff" then Handoff else Notes, text(j, "content"))),
+    (Some(role), _) => Some(Said({ message(role, text(j, "content")) | tool_call_id: text(j, "tool_call_id"),
+      tool_calls: map(\c. { id: text(c, "id"), name: text(c, "name"), arguments: getOrElse(getString(c, "arguments"), "{}") }, getOrElse(getArray(j, "tool_calls"), [])) })),
+    _ => None
+  }
+}
