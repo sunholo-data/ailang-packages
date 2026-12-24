@@ -1,0 +1,68 @@
+module sunholo/openai_responses/client
+
+-- One streaming call to OpenAI's Responses API.
+import std/ai (Message, ToolSchema)
+import std/bytes (fromString, toString)
+import std/json (decode, getString)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/sharedmem as Memory
+import std/stream (httpStreamPost, sseResponse, sourceOfConn, selectEventsWith, disconnect, StreamEvent, SSEData, Closed, StreamError)
+import std/string (contains)
+import ./wire (Native, Finished, Trouble, Piece, request, finished, refused, isLast, pieceOf)
+
+-- `url` is "https://api.openai.com/v1", or a server that speaks the same API.
+export type Server = { url: string, key: string }
+
+export type Request = { model: string, effort: string, cacheKey: string, messages: [Message], native: [Native], tools: [ToolSchema] }
+
+-- A stream handler can't keep state, so the last event waits in this program's own memory.
+pure func slot() -> string = "sunholo/openai_responses/last"
+
+func kept() -> Option[string] ! {SharedMem} = match Memory.get(slot()) { Some(b) => Some(toString(b)), None => None }
+
+func onEvent[e](hear: Piece -> () ! {e}, event: StreamEvent) -> bool ! {SharedMem, e} = match event {
+  SSEData(_, data) => match decode(data) {
+    Err(_) => true,
+    Ok(j) => if isLast(getOrElse(getString(j, "type"), "")) then {
+      Memory.put(slot(), fromString(data))
+      false
+    } else {
+      match pieceOf(j) { Some(p) => hear(p), None => () }
+      true
+    }
+  },
+  Closed(_, _) => false,
+  StreamError(_) => false,
+  _ => true
+}
+
+-- The body of a refused request is not a stream of events; keep all of it.
+func onRefusal(event: StreamEvent) -> bool ! {SharedMem} = match event {
+  SSEData(_, line) => {
+    Memory.put(slot(), fromString("${getOrElse(kept(), "")}${line}"))
+    true
+  },
+  Closed(_, _) => false,
+  StreamError(_) => false,
+  _ => true
+}
+
+-- `hear` gets the reply in pieces as it is written; the result has all of it. This does not try again:
+-- `Trouble.retryable` says whether that could help. Allows 10 minutes of silence and 30 in all. One call at a time in a process.
+export func ask[e](to: Server, r: Request, hear: Piece -> () ! {e}) -> Result[Finished, Trouble] ! {SharedMem, Stream, e} {
+  Memory.delete(slot())
+  let body = request(r.model, r.effort, r.cacheKey, r.messages, r.native, r.tools)
+  match httpStreamPost("${to.url}/responses", body, { headers: [{ name: "Authorization", value: "Bearer ${to.key}" }] }) {
+    Err(e) => Err({ why: "openai: ${show(e)}", retryable: not contains(show(e), "allowlist") }),
+    Ok(conn) => {
+      let status = match sseResponse(conn) { Ok(s) => s.status, Err(_) => 0 }
+      let why = selectEventsWith([sourceOfConn(conn, "model", 1)], { idleTimeoutMs: 600000, maxDurationMs: 1800000 }, \ev. if status == 200 then onEvent(hear, ev) else onRefusal(ev))
+      disconnect(conn)
+      let got = kept()
+      Memory.delete(slot())
+      if status != 200 then Err(refused(status, getOrElse(got, "")))
+      else match got { Some(event) => finished(event), None => Err({ why: "openai: the reply stopped early (${show(why)})", retryable: true }) }
+    }
+  }
+}

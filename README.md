@@ -59,6 +59,17 @@ export func main() -> () ! {IO, FS, Net} =
 | [sunholo/specstore](packages/specstore/) | Tagging specifications as files: a YAML standard (decided / proposed / open rules) drives the checks, the readable guide and an .xlsx view of versioned specs and QA rounds; IFC-labelled structure audit; Z3-proved version and QA rules | IO, FS, Env, Declassify | [Guide](packages/specstore/AGENT.md) |
 | [sunholo/decisions](packages/decisions/) | Typed decisions from TypeSafe Jev (System One): Noul/Choice/Score + JSON-structured variants, distribution analytics, three-way detection gating, composite scores, ML features, self-consistency | Net, Env (IO in `_smoke.ail` only) | [Guide](packages/decisions/AGENT.md) |
 
+### Harness Packages
+
+Parts for building a coding agent or any other chat program. Start from `harness_starter`.
+
+| Package | Description | Effects | AGENT.md |
+|---------|-------------|---------|----------|
+| [sunholo/harness_starter](packages/harness-starter/) | A small coding agent in one file, to copy and change | IO, FS, Env, Process, Stream, SharedMem | [Guide](packages/harness-starter/AGENT.md) |
+| [sunholo/openai_responses](packages/openai-responses/) | OpenAI's Responses API: streaming, tools, reasoning kept between steps | Stream, SharedMem | [Guide](packages/openai-responses/AGENT.md) |
+| [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
+| [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal | Pure | [Guide](packages/tern-surface/AGENT.md) |
+
 ### Billing Packages (DocParse)
 
 | Package | Description | Effects | AGENT.md |
