@@ -17,7 +17,7 @@ New, all pure:
 Changed: `ui.cells`, and so `wrap` and `pad`, now follow Unicode's widths. Braille, small shapes and most symbols count
 as one column instead of two; accents that combine with the letter before them count as none.
 
-Needs AILANG 1.3.0 or newer; 0.3.1 allowed older ones.
+Needs AILANG 1.0.0 or newer; 0.3.1 allowed older ones.
 
 ## 0.3.1
 

@@ -36,7 +36,7 @@ independent `[bin]` command; it does not alter the Go CLI or message store.
 The manifest ceiling is IO,Env because demo arguments use std/env.getArgs. Library
 adapters require only IO. Pure modules need no capabilities. No FS, Process, AI,
 Clock or shell host is introduced. Native support requires a supporting core release
-(AILANG >=1.3.0); development validation uses the sprint binary and its stdlib.
+(AILANG >=1.0.0); development validation uses the sprint binary and its stdlib.
 Native sessions are macOS/Linux only. Windows/WASM hosts return typed Unsupported;
 plain/line and pure replay remain available. Real mode/signal cleanup belongs to
 std/terminal, including callbacks that fail or exit, not to an AILANG success path.
