@@ -1,0 +1,332 @@
+module sunholo/compaction/room
+
+-- Makes room in a long conversation. First it leaves old tool results out of what is sent. If that is
+-- not enough, a summary stands in for the older part. The model is asked one reply before to write
+-- down what it needs, while it still sees everything.
+-- A method may pick the results or write the summary. The rules hold for any method: the person's
+-- messages stay, and so does every result the model has not seen yet. Pure.
+import std/ai (Message, ToolCall, ToolSchema)
+import std/json (decode, getInt)
+import std/list (map, filter, foldl, any, find, reverse, length as listLength)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (split, length, contains, endsWith, trim, toLower, repeat, substring)
+import ./log (Entry, Said, Counted, Asked, LeftOut, Cut, Kind, Notes, Handoff, message, fromHarness, isPerson, messages)
+import ./rules (roomTarget, mayLeaveOut, worthIt, needHandoff, mayDrop)
+
+-- One message: its place in the session from 1, and its size in characters.
+type Part = { at: int, role: string, person: bool, size: int }
+
+pure func partOf(at: int, m: Message) -> Part = {
+  at: at, role: m.role, person: isPerson(m), size: foldl(\n c. n + length(c.arguments) + length(c.name), length(m.content), m.tool_calls)
+}
+
+-- The last message to drop, or 0. `parts` is newest first. About `keep` characters stay after it,
+-- and always the latest reply with its results. A cut never parts a call from its results.
+pure func cutAt(parts: [Part], keep: int) -> int tests [
+  (([], 10), 0),
+  (([{ at: 2, role: "user", person: true, size: 5 }, { at: 1, role: "system", person: false, size: 5 }], 0), 0),
+  (([{ at: 5, role: "tool", person: false, size: 5 }, { at: 4, role: "assistant", person: false, size: 5 }, { at: 3, role: "tool", person: false, size: 5 }, { at: 2, role: "assistant", person: false, size: 5 }], 0), 3),
+  (([{ at: 5, role: "tool", person: false, size: 5 }, { at: 4, role: "assistant", person: false, size: 5 }, { at: 3, role: "tool", person: false, size: 5 }, { at: 2, role: "assistant", person: false, size: 5 }], 17), 3),
+  (([{ at: 5, role: "tool", person: false, size: 5 }, { at: 4, role: "assistant", person: false, size: 5 }, { at: 3, role: "tool", person: false, size: 5 }, { at: 2, role: "assistant", person: false, size: 5 }], 20), 1)
+] {
+  let first = firstKept(parts, keep, 0)
+  if first == 0 then 0 else first - 1
+}
+
+pure func firstKept(parts: [Part], keep: int, found: int) -> int = match parts {
+  [] => found,
+  p :: rest => if found > 0 && p.size > keep then found
+    else firstKept(rest, keep - p.size, if p.role == "assistant" || (found > 0 && p.role != "tool") then p.at else found)
+}
+
+pure func dropped(p: Part, upTo: int) -> bool = mayDrop(p.at, upTo, p.person, p.role == "system")
+
+-- The n-th tool result of the session, counted from 1.
+export type Item = { n: int, tool: string, arguments: string, size: int, lines: int, at: int } deriving (Eq)
+
+-- `asked` is 0, or 1 once the model was asked for `kind` (notes or handoff), plus 1 for each reply
+-- since, and `reply` is the first. `tries` counts requests for a handoff since the last cut. `cut`
+-- is the last message dropped, and `summary` the last one written. `parts` is newest first.
+type Room = { tokens: int, items: [Item], asked: int, kind: Kind, reply: string, tries: int, cut: int, summary: string, parts: [Part] }
+
+type Scan = { n: int, at: int, known: int, counted: bool, calls: [ToolCall], room: Room }
+
+pure func messageRow(s0: Scan, m: Message) -> Scan {
+  let at = s0.at + 1
+  let part = partOf(at, m)
+  let r = { s0.room | parts: part :: s0.room.parts }
+  let s = { s0 | at: at }
+  match m.role {
+    -- Seeing a reply means the model has read everything before it. The provider has counted the reply.
+    "assistant" => { s | known: s.n, calls: m.tool_calls, room: { r | asked: if r.asked == 0 then 0 else r.asked + 1, reply: if r.asked == 1 then m.content else r.reply, tokens: if s.counted then r.tokens else r.tokens + part.size / 3 } },
+    "tool" => {
+      let (tool, arguments) = match find(\c. c.id == m.tool_call_id, s.calls) { Some(c) => (c.name, c.arguments), None => ("tool", "") }
+      let item = { n: s.n + 1, tool: tool, arguments: arguments, size: part.size, lines: countLines(m.content), at: at }
+      { s | n: s.n + 1, room: { r | tokens: r.tokens + part.size / 3, items: item :: r.items } }
+    },
+    _ => { s | room: { r | tokens: r.tokens + part.size / 3 } }
+  }
+}
+
+pure func askRow(s: Scan, kind: Kind) -> Scan = { s | room: { s.room | asked: 1, kind: kind, reply: "", tries: if kind == Handoff then s.room.tries + 1 else s.room.tries } }
+
+pure func trimRow(s: Scan, gone: [int]) -> Scan {
+  let r = s.room
+  let (out, left) = split2(r.items, reverse(gone), [], [])
+  { s | room: { r | asked: stillAsked(r.asked), items: left, parts: shrink(r.parts, out, []), tokens: r.tokens - sizes(out) / 4 } }
+}
+
+-- Everything here is newest first, so one walk down both lists is enough. Long sessions need that.
+pure func split2(items: [Item], gone: [int], out: [Item], left: [Item]) -> ([Item], [Item]) = match (items, gone) {
+  ([], _) => (reverse(out), reverse(left)),
+  (i :: more, g :: rest) => if g > i.n then split2(items, rest, out, left) else if g == i.n then split2(more, rest, i :: out, left) else split2(more, gone, out, i :: left),
+  (i :: more, []) => split2(more, [], out, i :: left)
+}
+
+pure func shrink(parts: [Part], out: [Item], done: [Part]) -> [Part] = match (parts, out) {
+  ([], _) => reverse(done),
+  (p :: more, i :: rest) => if p.at == i.at then shrink(more, rest, { p | size: length(noteFor(i)) } :: done) else shrink(more, out, p :: done),
+  (p :: more, []) => shrink(more, [], p :: done)
+}
+
+-- A request the model has not answered yet still stands after a change.
+pure func stillAsked(asked: int) -> int = if asked == 1 then 1 else 0
+
+pure func cutRow(s: Scan, upTo: int, summary: string) -> Scan {
+  let r = s.room
+  { s | room: { r | asked: stillAsked(r.asked), tries: stillAsked(r.asked), cut: upTo, summary: summary, items: filter(\i. i.at > upTo, r.items), parts: filter(\p. not dropped(p, upTo), r.parts), tokens: r.tokens - droppable(r, upTo) / 4 } }
+}
+
+pure func countLines(t: string) -> int = foldl(\n _. n + 1, 0, split(t, "\n"))
+
+-- Tokens are the provider's own count for the last step, plus a guess, on the high side, for what came after.
+pure func scanEntry(s: Scan, e: Entry) -> Scan = match e {
+  Said(m) => messageRow(s, m),
+  Counted(n) => if n == 0 then { s | counted: false } else { s | counted: true, room: { s.room | tokens: n } },
+  Asked(kind, text) => askRow(messageRow(s, message("user", text)), kind),
+  LeftOut(ts) => trimRow(s, map(\t. t.n, ts)),
+  Cut(c) => cutRow(s, c.upTo, c.summary)
+}
+
+pure func sizes(items: [Item]) -> int = foldl(\n i. n + i.size - length(noteFor(i)), 0, items)
+
+pure func noteFor(i: Item) -> string = if i.tool == "recall" then "[Left out again: recall ${clip(i.arguments, 40)}. Call it once more only for a fact your notes lack.]" else "[Left out to save room: ${i.tool} ${clip(i.arguments, 160)}, ${show(i.lines)} lines. The recall tool with n ${show(i.n)} returns them for a while, if your notes lack something.]"
+
+pure func survey(log: [Entry]) -> Room {
+  let empty = { tokens: 0, items: [], asked: 0, kind: Notes, reply: "", tries: 0, cut: 0, summary: "", parts: [] }
+  let r = foldl(scanEntry, { n: 0, at: 0, known: 0, counted: false, calls: [], room: empty }, log)
+  finish(r.room, r.known)
+}
+
+pure func finish(r: Room, known: int) -> Room = { r | tokens: if r.tokens < 0 then 0 else r.tokens, items: filter(\i. mayLeaveOut(i.n, known, i.size, length(noteFor(i))), reverse(r.items)) }
+
+-- About how many tokens the next request takes.
+export pure func tokens(log: [Entry]) -> int ! {}
+ensures { result >= 0 }
+= survey(log).tokens
+
+-- What survey makes of three steps with 4000-character results, then these entries:
+-- (tokens, results left, characters in all, requests for a handoff).
+pure func afterEntries(more: [Entry]) -> (int, [int], int, int) tests [
+  (([Counted(4000), Said(message("assistant", ""))]), (4000, [1, 2, 3], 12015, 0)),
+  (([LeftOut([{ n: 1, note: "" }, { n: 2, note: "" }])]), (2064, [], 4257, 0)),
+  (([Asked(Handoff, "<harness>"), Said(message("assistant", "")), Cut({ upTo: 3, note: "", summary: "s" })]), (3005, [2, 3], 8020, 0))
+] {
+  let step = \id. [Said({ message("assistant", "") | tool_calls: [{ id: id, name: "read", arguments: "" }] }), Said({ message("tool", repeat("x", 4000)) | tool_call_id: id })]
+  let r = survey([Said(message("user", "abc"))] ++ step("a") ++ step("b") ++ step("c") ++ more)
+  (r.tokens, map(\i. i.n, r.items), foldl(\n p. n + p.size, 0, r.parts), r.tries)
+}
+
+-- The built-in method: the oldest first, passing over small ones, until enough is saved.
+export pure func oldest(items: [Item], tokens: int) -> [int] ! {}
+ensures { listLength(result) <= listLength(items), tokens > 0 || result == [] }
+tests [
+  (([{ n: 1, tool: "a", arguments: "", size: 4000, lines: 1, at: 1 }, { n: 2, tool: "a", arguments: "", size: 500, lines: 1, at: 1 }, { n: 3, tool: "a", arguments: "", size: 4000, lines: 1, at: 1 }, { n: 4, tool: "a", arguments: "", size: 4000, lines: 1, at: 1 }], 1500), [1, 3]),
+  (([{ n: 1, tool: "a", arguments: "", size: 4000, lines: 1, at: 1 }], 0), [])
+] {
+  if tokens <= 0 then [] else match items {
+    [] => [],
+    i :: rest => if i.size < 800 then oldest(rest, tokens) else i.n :: oldest(rest, tokens - i.size / 4)
+  }
+}
+
+pure func picked(items: [Item], ns: [int]) -> [Item] = filter(\i. any(\n. n == i.n, ns), items)
+
+-- What a method is given. `items` may go, oldest first. `older` is what a summary will stand in for, and
+-- `summary` the last one written. Come down from `tokens` to `target`.
+export type Choice = { items: [Item], tokens: int, target: int }
+export type Older = { messages: [Message], summary: string, tokens: int, target: int }
+
+-- What a method answers: a summary, or a request for the model to write one.
+export type Answer = Summary(string) | Ask(string) deriving (Eq)
+
+-- None means the built-in way. An Err is told to the person, and then the built-in way is used.
+export pure func builtInPick(_c: Choice) -> Option[Result[[int], string]] ! {}
+ensures { result == None }
+= None
+
+export pure func builtInSummary(_o: Older) -> Option[Result[Answer, string]] ! {}
+ensures { result == None }
+= None
+
+-- Add `add` to the end of the log. `saved` is about how many tokens went, and `say` is for the person.
+export type Change = { add: [Entry], saved: int, say: [string] }
+
+pure func none(say: [string]) -> Change = { add: [], saved: 0, say: say }
+
+pure func askFor(kind: Kind, text: string, say: [string]) -> Change = { add: [Asked(kind, fromHarness(text).content)], saved: 0, say: say }
+
+func leaveOut[e](r: Room, target: int, limit: int, force: bool, pick: Choice -> Option[Result[[int], string]] ! {e}) -> Change ! {e} {
+  -- Counts can be too low, so a forced round always leaves something out.
+  let own = picked(r.items, oldest(r.items, if r.tokens <= target then 1 else r.tokens - target))
+  let (out, say) = match pick({ items: r.items, tokens: r.tokens, target: target }) {
+    None => (own, []),
+    Some(Err(why)) => (own, ["${why}; used the built-in way to make room"]),
+    Some(Ok(ns)) => match picked(r.items, ns) {
+      -- The provider refused the conversation, so doing nothing would end the run.
+      [] => if force then (own, []) else ([], []),
+      some => (some, [])
+    }
+  }
+  let saved = sizes(out) / 4
+  if out == [] || not worthIt(saved, limit, force) then none(say)
+  else { add: [LeftOut(map(\i. { n: i.n, note: noteFor(i) }, out))], saved: saved, say: say ++ ["made room: left out ${show(listLength(out))} old tool results, about ${show(saved)} tokens; the session keeps them"] }
+}
+
+pure func droppable(r: Room, upTo: int) -> int = foldl(\n p. if dropped(p, upTo) then n + p.size else n, 0, r.parts)
+
+-- `summary` is carried on in case the next cut has no room for a new one.
+pure func cutOff(r: Room, upTo: int, note: string, summary: string, say: [string]) -> Change {
+  let saved = droppable(r, upTo) / 4
+  { add: [Cut({ upTo: upTo, note: note, summary: summary })], saved: if saved < 1 then 1 else saved, say: say ++ ["made room: a summary now stands in for the older part, about ${show(saved)} tokens; the session keeps it all"] }
+}
+
+pure func between(ms: [Message], from: int, upTo: int) -> [Message] = match foldl(\acc m. match acc { (at, done) => (at + 1, if at > from && at <= upTo && m.role != "system" then m :: done else done) }, (1, []), ms) { (_, done) => reverse(done) }
+
+func handOff[e](log: [Entry], r: Room, target: int, upTo: int, force: bool, summarise: Older -> Option[Result[Answer, string]] ! {e}) -> Change ! {e} {
+  let (got, say) = match summarise({ messages: between(messages(log), r.cut, upTo), summary: r.summary, tokens: r.tokens, target: target }) {
+    None => (None, []),
+    Some(Err(why)) => (None, ["${why}; used the built-in way to hand off"]),
+    Some(Ok(a)) => (Some(a), [])
+  }
+  match got {
+    Some(Summary(s)) => if trim(s) == "" then ownWay(r, upTo, force, request(), say) else cutOff(r, upTo, noteWith(s), s, say),
+    Some(Ask(q)) => ownWay(r, upTo, force, if trim(q) == "" then request() else q, say),
+    None => ownWay(r, upTo, force, request(), say)
+  }
+}
+
+-- There is no room to ask in a conversation the provider just refused.
+pure func ownWay(r: Room, upTo: int, force: bool, question: string, say: [string]) -> Change =
+  if force then cutOff(r, upTo, noteWith(r.summary), r.summary, say ++ [if r.summary == "" then "there was no room to write a summary first" else "there was no room for a new summary, so the last one stays"])
+  else askFor(Handoff, question, say ++ ["the conversation is long; asked the model for a summary to go on from"])
+
+-- Full: over the limit. Refused: the provider would not take it. Wanted: the person asked for it.
+export type Why = Full | Refused | Wanted deriving (Eq)
+
+-- Call it before each request with `Full`, and with `Refused` when a request fails and `tooLong` says why.
+-- It does a lot at once and rarely, because each change makes the provider read everything afresh.
+export func makeRoom[e](log: [Entry], limit: int, why: Why, pick: Choice -> Option[Result[[int], string]] ! {e}, summarise: Older -> Option[Result[Answer, string]] ! {e}) -> Change ! {e}
+requires { limit > 0 }
+ensures { result.saved >= 0, listLength(result.add) <= 1, result.saved == 0 || listLength(result.add) == 1 }
+{
+  let r = survey(log)
+  -- Once the model has written its part, go ahead while it is fresh.
+  let target = roomTarget(r.tokens, limit, why != Full || r.asked > 1)
+  let upTo = cutAt(r.parts, target * 2)
+  if why == Wanted then (if r.items == [] then none([]) else leaveOut(r, target, limit, true, pick))
+  else if why == Refused then {
+    let least = if droppable(r, upTo) > 0 then upTo else cutAt(r.parts, 0)
+    if r.items != [] then leaveOut(r, target, limit, true, pick)
+    else if droppable(r, least) == 0 then none([])
+    else handOff(log, r, target, least, true, summarise)
+  }
+  else if target < 0 || r.asked == 1 then none([])
+  else if r.asked > 1 && r.kind == Handoff then (
+    if length(trim(r.reply)) >= 100 then cutOff(r, upTo, noteAfterReply(), r.reply, [])
+    else if r.tries == 2 then leaveOut(r, target, limit, false, pick)
+    else askFor(Handoff, request(), ["the model wrote no summary; asked once more"])
+  )
+  else if r.asked > 1 then leaveOut(r, target, limit, false, pick)
+  else {
+    let canSave = sizes(r.items) / 4
+    if r.tries < 2 && needHandoff(r.tokens, canSave, limit) && worthIt(droppable(r, upTo) / 4, limit, false) then handOff(log, r, target, upTo, false, summarise)
+    else if worthIt(canSave, limit, false) then askFor(Notes, askForNotes(), ["the conversation is long; asked the model to write down what it needs before old results are left out"])
+    else none([])
+  }
+}
+
+pure func askForNotes() -> string = "This conversation is getting long. After your next reply, old tool results will be left out of it. In that reply, first write down every fact from them that the task still needs, exactly as it is: names, numbers, paths, decisions, what failed and why. Then go on with the task in the same reply. Your notes stay, and you can trust them later without checking."
+
+pure func request() -> string = "This conversation is getting too long. After your next reply, your earlier replies and tool results will be left out of it, and only that reply will stand in for them. The person's own messages stay. Write a handoff for yourself, and call no tools. Give exact facts, not descriptions of them:\n1. Goal, and what the person asked for or ruled out.\n2. Done: files changed, with paths, and how each change was checked.\n3. State now: what works, what fails with its exact error, what is half finished.\n4. Decisions, with their reasons, and what was tried and did not work.\n5. Names, numbers, paths and commands still needed.\n6. Next steps, in order.\nDon't mention this request or the handoff itself."
+
+pure func intro() -> string = "To save room, your earlier replies and tool results were left out here. The person's messages above are complete and in order; your replies to them were left out too, so they are not all still open."
+
+pure func noteAfterReply() -> string = "<harness>${intro()} Your own summary further down says what was done. Trust it. The recall tool gives an old tool result by its number, counted from 1.</harness>"
+
+pure func noteWith(summary: string) -> string = if trim(summary) == ""
+  then "<harness>${intro()} There was no room to write a summary, so look at the files as they are now before you go on. The recall tool gives an old tool result by its number, counted from 1.</harness>"
+  else "<harness>${intro()} What was done up to some point before now:\n\n${summary}\n\nWork after that may be missing from it, so check the files as they are now. The recall tool gives an old tool result by its number, counted from 1.</harness>"
+
+-- True if the last reply was the one asked for notes or a handoff. If it called no tools, the job may
+-- not be done, so add `goOn` and ask again.
+export pure func onlyNotes(log: [Entry]) -> bool ! {}
+ensures { not result || any(\e. match e { Asked(_, _) => true, _ => false }, log) }
+= survey(log).asked == 2
+
+export pure func goOn() -> Entry ! {}
+ensures { match result { Said(m) => not isPerson(m), _ => false } }
+= Said(fromHarness("Go on with the task until all of it is done. Trust what you wrote above; don't read finished work again to check it. If all of it is already done, say so in one line."))
+
+-- Offer it once `leftOut` is true. Before that, short jobs would pay for it and not need it.
+export pure func recallTool() -> ToolSchema ! {}
+ensures { result.name == "recall" }
+= { name: "recall", description: "Get back an old tool result that was left out to save room. It will be left out again when room runs short, so in the same reply as your next tool call, write down the facts you still need from it. It shows what was true then; read the file again if you need it as it is now.", parameters: "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"description\":\"The number given where it was left out\"}},\"required\":[\"n\"]}" }
+
+-- What the recall tool answers.
+export pure func recall(log: [Entry], arguments: string) -> string ! {}
+ensures { result != "" }
+= match decode(arguments) {
+  Err(_) => "error: the arguments are not valid JSON",
+  Ok(j) => match getInt(j, "n") {
+    Some(n) => match nth(filter(\m. m.role == "tool", messages(log)), n) {
+      Some(t) => if endsWith(t, reminder()) then t else "${t}${reminder()}",
+      None => "error: there is no tool result with that number"
+    },
+    None => "error: the argument \"n\" is missing"
+  }
+}
+
+-- Without this a model can recall the same results again and again, and never keep anything.
+pure func reminder() -> string = "\n[This will be left out again when room runs short. Before your next tool call, write in your reply the facts you still need from it; your own words stay.]"
+
+pure func nth(ms: [Message], n: int) -> Option[string] = match ms {
+  [] => None,
+  m :: rest => if n == 1 then Some(m.content) else nth(rest, n - 1)
+}
+
+-- Providers word this differently, and AILANG knows only some of the wordings.
+export pure func tooLong(why: string) -> bool ! {}
+ensures { not result || why != "" }
+tests [
+  ("ContextLength: x", true), ("ProtocolError: prompt is too long: 210000 tokens > 200000 maximum", true),
+  ("Your input exceeds the context window of this model", true), ("Internal: overloaded", false)
+] {
+  let w = toLower(why)
+  any(\s. contains(w, s), ["contextlength", "context length", "context_length", "context window", "prompt is too long", "maximum context", "too many tokens"])
+}
+
+pure func clip(s: string, max: int) -> string ! {}
+requires { max >= 0, max <= 1000000 }
+tests [
+  (("short", 10), "short"),
+  (("abcdefghi", 6), "ab\n[... 3 characters left out ...]\nfghi")
+] {
+  let n = length(s)
+  if n <= max then s else {
+    let h = max / 3
+    let t = max - h
+    "${substring(s, 0, h)}\n[... ${show(n - max)} characters left out ...]\n${substring(s, n - t, n)}"
+  }
+}

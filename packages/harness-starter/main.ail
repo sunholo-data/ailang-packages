@@ -2,26 +2,30 @@ module sunholo/harness_starter/main
 
 -- A small coding agent to copy and change. It asks a model, runs the tools the model calls, and goes
 -- on until there are none. The model may run any command: use it where you accept that.
-import std/ai (Message, ToolCall, ToolSchema)
+import std/ai (ToolCall, ToolSchema)
 import std/bytes (fromString, toString)
 import std/env (getArgs, getEnvOr)
 import std/fs (readFileResult, writeFileResult)
 import std/io (println, print, flush, readLineOpt, exit)
 import std/json (Json, decode, getString, jo)
-import std/list (map, mapE, forEachE, drop, length as listLength)
+import std/list (map, forEachE, foldlE, drop, length as listLength)
 import std/option (Some, None, getOrElse)
 import std/process (exec)
 import std/result (Ok, Err)
 import std/sharedmem as Memory
-import std/string (join, trim, length, substring)
+import std/string (join, trim, length, substring, stringToInt)
+import pkg/sunholo/compaction/log (Entry, Said, Counted, message, toolResult, sent, leftOut)
+import pkg/sunholo/compaction/room (Why, Full, Refused, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, recallTool, tooLong)
 import pkg/sunholo/openai_responses/client (ask, Server)
 import pkg/sunholo/openai_responses/wire (Native, Piece, Text)
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
 
-type Chat = { messages: [Message], native: [Native] }
+-- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
+type Setup = { to: Server, model: string, limit: int }
+type Chat = { log: [Entry], native: [Native] }
 
-pure func message(role: string, content: string) -> Message = { role: role, content: content, tool_calls: [], tool_call_id: "", media: [] }
+pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
 
 -- ---- Tools: what the model reads about each, and what each does ----
 
@@ -36,12 +40,13 @@ ensures { listLength(result) > 0 }
   tool("read", "Read a file.", ["path"]), tool("write", "Write a whole file.", ["path", "content"]), tool("bash", "Run a shell command.", ["command"])
 ]
 
-func use(c: ToolCall) -> string ! {FS, Process} {
+func use(c: ToolCall, log: [Entry]) -> string ! {FS, Process} {
   let a = match decode(c.arguments) { Ok(j) => j, Err(_) => jo([]) }
   match c.name {
     "read" => match readFileResult(text(a, "path")) { Ok(t) => t, Err(e) => "error: ${e}" },
     "write" => match writeFileResult(text(a, "path"), text(a, "content")) { Ok(_) => "written", Err(e) => "error: ${e}" },
     "bash" => match exec("sh", ["-c", text(a, "command")]) { Ok(r) => "${toString(r.stdout)}${toString(r.stderr)}[exit ${show(r.exitCode)}]", Err(e) => "error: ${show(e)}" },
+    "recall" => recall(log, c.arguments),
     _ => "error: there is no tool ${c.name}"
   }
 }
@@ -65,49 +70,60 @@ func show1(p: Piece) -> () ! {IO, SharedMem} = match p {
   _ => ()
 }
 
-func called(c: ToolCall) -> Message ! {IO, FS, Process} {
+func called(chat: Chat, c: ToolCall) -> Chat ! {IO, FS, Process} {
   println("${paint("36", "*")} ${c.name} ${dim(plain(substring(c.arguments, 0, if length(c.arguments) < 70 then length(c.arguments) else 70)))}")
-  let out = use(c)
+  let out = use(c, chat.log)
   forEachE(\r. println(dim("  ${r}")), firstRows(trim(out), 1, 4, columns() - 2))
-  { message("tool", shorter(out)) | tool_call_id: c.id }
+  say(chat, Said(toolResult(c.id, shorter(out))))
 }
 
 -- ---- The loop ----
 
-func answer(to: Server, model: string, chat: Chat, steps: int) -> Chat ! {IO, FS, Process, Stream, SharedMem} = if steps == 0 then { println("Stopped after too many steps."); chat } else {
+-- Leaves something out if the conversation is too long. To choose what yourself, or to write the
+-- summary with another model, pass your own functions in place of the built-in ones.
+func room(s: Setup, chat: Chat, why: Why) -> (Chat, int) ! {IO} {
+  let made = makeRoom(chat.log, s.limit, why, builtInPick, builtInSummary)
+  forEachE(\l. println(dim(l)), made.say)
+  ({ chat | log: chat.log ++ made.add }, made.saved)
+}
+
+func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Stream, SharedMem} = if steps == 0 then { println("Stopped after too many steps."); chat0 } else {
+  let (chat, _) = room(s, chat0, Full)
   Memory.delete("reply")
-  match ask(to, { model: model, effort: "", cacheKey: "harness-starter", messages: chat.messages, native: chat.native, tools: tools() }, show1) {
-    Err(t) => { println(t.why); chat },
+  let offered = if leftOut(chat.log) then tools() ++ [recallTool()] else tools()
+  match ask(s.to, { model: s.model, effort: "", cacheKey: "harness-starter", messages: sent(chat.log), native: chat.native, tools: offered }, show1) {
+    Err(t) => {
+      println(t.why)
+      let (shorterChat, saved) = if tooLong(t.why) then room(s, chat, Refused) else (chat, 0)
+      if saved > 0 then answer(s, shorterChat, steps) else chat
+    },
     Ok(r) => {
       forEachE(println, drop(listLength(settled(standard(), r.content, columns())), whole(standard(), r.content, columns())))
-      let said = { message("assistant", r.content) | tool_calls: r.calls }
+      let heard = say(say(chat, Counted(r.tokensIn + r.tokensOut)), Said({ message("assistant", r.content) | tool_calls: r.calls }))
       match r.calls {
-        [] => { chat | messages: chat.messages ++ [said] },
-        first :: _ => {
-          let results = mapE(called, r.calls)
-          answer(to, model, { messages: chat.messages ++ (said :: results), native: { call: first.id, items: r.native } :: chat.native }, steps - 1)
-        }
+        [] => if onlyNotes(heard.log) then answer(s, say(heard, goOn()), steps - 1) else heard,
+        first :: _ => answer(s, foldlE(called, { heard | native: { call: first.id, items: r.native } :: chat.native }, r.calls), steps - 1)
       }
     }
   }
 }
 
-func talk(to: Server, model: string, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
+func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
   print("> ")
   flush()
   match readLineOpt() {
     None => println(""),
-    Some(line) => if trim(line) == "" then talk(to, model, chat) else talk(to, model, answer(to, model, { chat | messages: chat.messages ++ [message("user", line)] }, 50))
+    Some(line) => if trim(line) == "" then talk(s, chat) else talk(s, answer(s, say(chat, Said(message("user", line))), 50))
   }
 }
 
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem} {
   let to = { url: getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), key: getEnvOr("OPENAI_API_KEY", "") }
-  let model = getEnvOr("HARNESS_MODEL", "")
-  let chat = { messages: [message("system", "You are a coding agent in a terminal. Do what is asked with the tools, check it, and answer briefly in Markdown.")], native: [] }
-  if model == "" || to.key == "" then { println("Set OPENAI_API_KEY, and HARNESS_MODEL to the model to use."); exit(1) }
+  let s = { to: to, model: getEnvOr("HARNESS_MODEL", ""), limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000) }
+  let chat = { log: [Said(message("system", "You are a coding agent in a terminal. Do what is asked with the tools, check it, and answer briefly in Markdown."))], native: [] }
+  if s.model == "" || to.key == "" || s.limit < 1 then { println("Set OPENAI_API_KEY, and HARNESS_MODEL to the model to use."); exit(1) }
   else match getArgs() {
-    [] => talk(to, model, chat),
-    words => { let _ = answer(to, model, { chat | messages: chat.messages ++ [message("user", join(" ", words))] }, 50); () }
+    [] => talk(s, chat),
+    words => { let _ = answer(s, say(chat, Said(message("user", join(" ", words)))), 50); () }
   }
 }

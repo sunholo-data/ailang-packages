@@ -1,0 +1,50 @@
+module sunholo/compaction/log_test
+import std/list (map, filterMap, length as listLength)
+import std/string (join)
+import std/option (isNone, Some, None)
+import ./log (Entry, Said, Counted, Asked, LeftOut, Cut, Notes, Handoff, message, toolResult, fromHarness, isPerson, sent, encode, decode, leftOut)
+
+pure func call(id: string) -> Entry = Said({ message("assistant", "reply ${id}") | tool_calls: [{ id: id, name: "read", arguments: "{\"path\":\"${id}\"}" }] })
+
+pure func shown(log: [Entry]) -> string = join(" | ", map(\m. "${m.role}:${m.content}", sent(log)))
+
+pure func start() -> [Entry] = [Said(message("system", "S")), Said(message("user", "one")), call("a"), Said(toolResult("a", "A")), Said(message("user", "two")), call("b"), Said(toolResult("b", "B"))]
+
+test "nothing changes until something is left out" {
+  shown(start()) == "system:S | user:one | assistant:reply a | tool:A | user:two | assistant:reply b | tool:B" && not leftOut(start())
+}
+
+test "a result left out gives way to its note" {
+  shown(start() ++ [LeftOut([{ n: 1, note: "gone" }])]) == "system:S | user:one | assistant:reply a | tool:gone | user:two | assistant:reply b | tool:B"
+}
+
+test "a cut keeps the system prompt and every message from the person" {
+  shown(start() ++ [Cut({ upTo: 5, note: "N", summary: "" })]) == "system:S | user:one | user:two | user:N | assistant:reply b | tool:B"
+}
+
+test "a later cut replaces the earlier one" {
+  shown(start() ++ [Cut({ upTo: 3, note: "N", summary: "" }), Cut({ upTo: 7, note: "M", summary: "" })]) == "system:S | user:one | user:two | user:M"
+}
+
+test "an open call is closed where it stands, even if its id comes back" {
+  shown([call("a"), Said(message("user", "again")), call("a"), Said(toolResult("a", "A"))])
+    == "assistant:reply a | tool:error: the run stopped before this finished; it may have partly run | user:again | assistant:reply a | tool:A"
+}
+
+test "every entry survives being saved" {
+  let all = start() ++ [Counted(12), Asked(Notes, "q"), Asked(Handoff, "q\n2"), LeftOut([{ n: 1, note: "x \"y\"" }]), Cut({ upTo: 3, note: "a\nb", summary: "é✅" }), Said(fromHarness("h"))]
+  let lines = map(encode, all)
+  let back = filterMap(decode, lines)
+  listLength(back) == listLength(all) && map(encode, back) == lines && shown(back) == shown(all)
+}
+
+test "lines that are not entries are passed over" {
+  isNone(decode("")) && isNone(decode("{\"model\":\"x\"}")) && isNone(decode("{\"role\":")) && isNone(decode("[1]"))
+}
+
+test "the harness's words are not the person's" { isPerson(message("user", "x")) && not isPerson(fromHarness("x")) && not isPerson(message("tool", "x")) }
+
+test "a count in and out is added up, and no count stays none" {
+  let read = \l. match decode(l) { Some(Counted(n)) => n, _ => -1 }
+  read("{\"usage\":{\"in\":10,\"cached\":3,\"out\":5}}") == 15 && read("{\"usage\":{\"in\":0,\"out\":5}}") == 0
+}
