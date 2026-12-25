@@ -1,0 +1,93 @@
+module sunholo/model_choice/list
+
+-- Short names for models. Pure. The person's own file has one line for each:
+--   model NAME MODEL [EFFORT]
+--   key VARIABLE COMMAND         a shell command that prints the key, for when VARIABLE is not set
+import std/list (map, filter, filterMap, find, any, head, nth, length as listLength)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (split, trim, join, startsWith, endsWith, contains, stringToInt, length, repeat, find as findText, substring)
+
+-- An empty effort leaves it to the model.
+export type Choice = { model: string, effort: string } deriving (Eq)
+
+-- `missing` is the key this model needs and does not have, or "".
+export type Listed = { name: string, model: string, effort: string, missing: string } deriving (Eq)
+
+-- For your built-in list.
+export pure func entry(name: string, model: string) -> Listed ! {}
+ensures { result.name == name && result.model == model && result.missing == "" }
+{ { name: name, model: model, effort: "", missing: "" } }
+
+pure func words(line: string) -> [string] = filter(\w. w != "", split(join(" ", split(trim(line), "\t")), " "))
+
+pure func own(text: string) -> [Listed] = filterMap(\l. match words(l) {
+  "model" :: name :: model :: rest => Some({ entry(name, model) | effort: match rest { e :: _ => e, [] => "" } }),
+  _ => None
+}, split(text, "\n"))
+
+-- The person's list first; a name of theirs replaces the built-in one.
+export pure func listed(text: string, builtIn: [Listed]) -> [Listed] ! {}
+ensures { listLength(result) <= listLength(split(text, "\n")) + listLength(builtIn) }
+{
+  let mine = own(text)
+  mine ++ filter(\b. not any(\m. m.name == b.name, mine), builtIn)
+}
+
+pure func after(s: string, word: string) -> string tests [((" key  A x y", "key"), "A x y"), (("A x", "A"), "x")] {
+  let n = findText(s, word)
+  if n < 0 then "" else trim(substring(s, n + length(word), length(s)))
+}
+
+-- How the person's file says to fetch this key.
+export pure func keyCommand(text: string, variable: string) -> Option[string] ! {}
+ensures { match result { Some(c) => c != "", None => true } }
+tests [(("model a b\nkey A_KEY  op read  'x y'\nkey A_KEY no", "A_KEY"), Some("op read  'x y'")), (("# key B y\nkey C", "B"), None), (("key C", "C"), None), (("key\tT_KEY\tgo", "T_KEY"), Some("go")), (("key key say it", "key"), Some("say it"))] {
+  head(filterMap(\l. match words(l) { "key" :: name :: _ :: _ => if name == variable then Some(after(after(l, "key"), name)) else None, _ => None }, split(text, "\n")))
+}
+
+-- The variable with a model's key, or "" if it needs none. Write your own if you use other providers.
+export pure func keyName(model: string) -> string ! {}
+ensures { result == "" || endsWith(result, "_API_KEY") }
+tests [("gpt-6-luna", "OPENAI_API_KEY"), ("claude-haiku-4-5", "ANTHROPIC_API_KEY"), ("openrouter:a/b", "OPENROUTER_API_KEY"), ("ollama:x", "")] {
+  if startsWith(model, "gpt-") then "OPENAI_API_KEY" else if startsWith(model, "claude-") then "ANTHROPIC_API_KEY" else if startsWith(model, "openrouter:") then "OPENROUTER_API_KEY" else ""
+}
+
+-- A number or name from the list, or a model's full name. Those have a "-" or ":" in them, so any other plain word is a typing mistake.
+export pure func pick(said: string, list: [Listed]) -> Result[Choice, string] ! {}
+ensures { match result { Ok(_) => true, Err(why) => why != "" } }
+{
+  let byNumber = match stringToInt(said) { Some(n) => if n < 1 then None else nth(list, n - 1), None => None }
+  let known = match byNumber { Some(m) => Some(m), None => find(\m. m.name == said, list) }
+  match known {
+    Some(m) => Ok({ model: m.model, effort: m.effort }),
+    None => if contains(said, "-") || contains(said, ":") || any(\m. m.model == said, list) then Ok({ model: said, effort: "" }) else Err("there is no model called ${said}; the names are ${join(", ", map(\m. m.name, list))}")
+  }
+}
+
+-- "default" gives "".
+@allow_empty_ok("empty means the model's own default")
+export pure func level(said: string) -> Result[string, string] ! {}
+ensures { match result { Ok(e) => e == said || said == "default", Err(why) => why != "" } }
+{
+  if said == "default" then Ok("") else if any(\e. e == said, ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) then Ok(said)
+  else Err("effort is none, minimal, low, medium, high, xhigh, max or default")
+}
+
+pure func padded(s: string, to: int) -> string = "${s}${repeat(" ", if length(s) < to then to - length(s) else 1)}"
+
+export pure func shown(c: Choice) -> string ! {}
+ensures { startsWith(result, c.model) }
+tests [({ model: "m-1", effort: "" }, "m-1"), ({ model: "m-1", effort: "low" }, "m-1 · low")] {
+  if c.effort == "" then c.model else "${c.model} · ${c.effort}"
+}
+
+-- One row for each model, numbered. `now` is the model in use, or "".
+export pure func rows(list: [Listed], now: string) -> [string] ! {}
+ensures { listLength(result) == listLength(list) }
+= numbered(list, now, 1)
+
+pure func numbered(list: [Listed], now: string, n: int) -> [string] = match list {
+  [] => [],
+  m :: rest => "${padded(show(n), 3)}${padded(m.name, 12)}${shown({ model: m.model, effort: m.effort })}${if m.model == now then "  (in use)" else if m.missing != "" then "  (no key)" else ""}" :: numbered(rest, now, n + 1)
+}

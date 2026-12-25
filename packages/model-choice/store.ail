@@ -1,0 +1,99 @@
+module sunholo/model_choice/store
+
+-- The person's file, `models` in your harness's own folder, and the last choice, `last-model` next to it.
+import std/env (getEnvOr)
+import std/fs (readFileResult, writeFileResult)
+import std/list (any, filter, find, foldl, length as listLength)
+import std/option (Option, Some, None, isSome)
+import std/result (Result, Ok, Err)
+import std/string (join, length, split, startsWith, substring)
+import ./list (Choice, Listed, keyCommand, listed)
+
+-- `keyOf` gives the variable with a model's key: `keyName`, or your own.
+export type Harness = { dir: string, builtIn: [Listed], keyOf: string -> string }
+
+func read(path: string) -> string ! {FS} = match readFileResult(path) { Ok(t) => t, Err(_) => "" }
+
+-- What the person's file holds, or "".
+export func text(h: Harness) -> string ! {FS}
+requires { h.dir != "" }
+{ read("${h.dir}/models") }
+
+-- The list, for choosing a name from.
+export func named(h: Harness) -> [Listed] ! {FS}
+requires { h.dir != "" }
+{ listed(text(h), h.builtIn) }
+
+-- The list, with the key each model still lacks. A key that can be fetched counts as there; the command is not run.
+export func available(h: Harness) -> [Listed] ! {FS, Env}
+requires { h.dir != "" }
+{
+  let t = text(h)
+  marked(h, t, listed(t, h.builtIn))
+}
+
+func marked(h: Harness, t: string, list: [Listed]) -> [Listed] ! {Env} = match list {
+  [] => [],
+  m :: rest => {
+    let name = lacking(h, m.model)
+    { m | missing: if name == "" || isSome(keyCommand(t, name)) then "" else name } :: marked(h, t, rest)
+  }
+}
+
+-- The variable a model needs that is not set, or "".
+export func lacking(h: Harness, model: string) -> string ! {Env}
+ensures { result == "" || result == (h.keyOf)(model) }
+{
+  let name = (h.keyOf)(model)
+  if name == "" || getEnvOr(name, "") != "" then "" else name
+}
+
+pure func tilde(path: string, home: string) -> string tests [(("/h/.a", "/h"), "~/.a"), (("/hx/a", "/h"), "/hx/a"), (("/a", ""), "/a")] {
+  if home != "" && startsWith(path, "${home}/") then "~${substring(path, length(home), length(path))}" else path
+}
+
+-- Why this model can't be called now, or "". Ask after the key was fetched.
+export func refusal(h: Harness, model: string) -> string ! {FS, Env}
+requires { h.dir != "" }
+{
+  let name = lacking(h, model)
+  let file = tilde("${h.dir}/models", getEnvOr("HOME", ""))
+  if name == "" then "" else if isSome(keyCommand(text(h), name)) then "${model} needs ${name}, and the command for it in ${file} gave nothing"
+  else "${model} needs ${name}; set it, or say how to fetch it in ${file}"
+}
+
+export func remember(h: Harness, c: Choice) -> Result[(), string] ! {FS}
+requires { h.dir != "" && c.model != "" }
+{ writeFileResult("${h.dir}/last-model", "${c.model}\n${c.effort}\n") }
+
+pure func parseLast(t: string) -> Option[Choice] tests [("m\nlow\n", Some({ model: "m", effort: "low" })), ("m\n\n", Some({ model: "m", effort: "" })), ("", None)] {
+  match split(t, "\n") { m :: e :: _ => if m == "" then None else Some({ model: m, effort: e }), _ => None }
+}
+
+-- With nothing said: the last choice, or else the first on the list that could run.
+export func usual(h: Harness) -> Result[Choice, string] ! {FS, Env}
+requires { h.dir != "" }
+ensures { match result { Ok(c) => c.model != "", Err(why) => why != "" } }
+{
+  match parseLast(read("${h.dir}/last-model")) {
+    Some(c) => Ok(c),
+    None => match find(\m. m.missing == "" && m.model != "", available(h)) {
+      Some(m) => Ok({ model: m.model, effort: m.effort }),
+      None => Err("no model can run yet: set ${either(keys(h))}")
+    }
+  }
+}
+
+pure func keys(h: Harness) -> [string] = foldl(\ks m. {
+  let k = (h.keyOf)(m.model)
+  if k == "" || any(\x. x == k, ks) then ks else ks ++ [k]
+}, [], h.builtIn)
+
+pure func either(ks: [string]) -> string tests [([], "a model's key"), (["A"], "A"), (["A", "B", "C"], "A, B or C")] {
+  match ks {
+    [] => "a model's key",
+    [k] => k,
+    [k, l] => "${k} or ${l}",
+    k :: rest => "${k}, ${either(rest)}"
+  }
+}
