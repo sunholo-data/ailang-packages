@@ -42,6 +42,6 @@ def test_the_usual_model(do, tmp_path):
 
 def test_listing_runs_no_command(do, tmp_path):
     (tmp_path / "models").write_text(f"model mine gpt-m high\nkey OPENAI_API_KEY touch {tmp_path}/ran\n")
-    mine, small, light = do("rows").splitlines()
-    assert mine.split() == ["1", "mine", "gpt-m", "·", "high"] and small.endswith("gpt-s") and light.endswith("(no key)")
+    mine, small, light, big = do("rows").splitlines()
+    assert mine.split() == ["1", "mine", "gpt-m", "·", "high"] and small.endswith("gpt-s") and light.endswith("(no key)") and big.endswith("gpt-b")
     assert not (tmp_path / "ran").exists()
