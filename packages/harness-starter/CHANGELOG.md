@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- Also edits part of a file and searches, with `sunholo/coding_tools`: `edit`, `grep` and `glob` join `read`, `write` and `bash`.
+- `read` gives line numbers. Long output keeps its end as well as its start.
+- Commands don't see the usual variables for model keys.
+
 ## 0.6.0
 
 - `-m haiku` picks a model by a short name, and `--models` lists them, with `sunholo/model_choice`. Without either, the first one with a key is used.
