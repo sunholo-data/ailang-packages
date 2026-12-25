@@ -228,7 +228,9 @@ def test_helpers_do_parts_of_a_job_at_once(run, tmp_path):
             return {"tools": [("write", {"path": name, "content": name})]}
         now[0] += 1
         most[0] = max(most[0], now[0])
-        time.sleep(0.6)
+        end = time.time() + 10
+        while most[0] < 3 and time.time() < end:  # until all three are here, however slowly they start
+            time.sleep(0.05)
         now[0] -= 1
         return {"status": 400, "say": "no more"} if name == "c" else {"say": f"made {name}\n\nand checked it"}
 
