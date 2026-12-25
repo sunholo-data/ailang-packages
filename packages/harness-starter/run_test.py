@@ -150,7 +150,7 @@ def text(lines):
 def test_a_job_uses_tools_and_keeps_the_reasoning(run, tmp_path):
     seen, lines = run([{"tools": [("write", {"path": "a.txt", "content": "new"}), ("bash", {"command": "cat a.txt; exit 3"})]}, {"say": "## Done"}], "go")
     assert (tmp_path / "a.txt").read_text() == "new"
-    assert held(seen[1], "result") == ["written", "new[exit 3]"]
+    assert held(seen[1], "result") == ["wrote 3 characters to a.txt", "new\n[exit 3]"]
     assert held(seen[1], "reasoning") == ["r1"]
     assert "Done" in text(lines) and "##" not in text(lines)
 
@@ -177,14 +177,14 @@ def test_a_chat_remembers(run):
 
 
 def test_a_long_job_leaves_old_results_out_and_can_recall_them(run, tmp_path):
-    (tmp_path / "big").write_text("a fact\n" * 600)
+    (tmp_path / "big").write_text(("a fact " * 14 + "\n") * 42)
     reading = {"tools": [("read", {"path": "big"})]}
     script = [reading, reading, {**reading, "in": 2800}, {"say": "NOTES", "in": 5000}, {"tools": [("recall", {"n": 1})]}, {"say": "done"}]
     seen, lines = run(script, "go", context="4000")
     assert "first write down every fact" in seen[3][0][-1][1]
     assert [o.startswith("[Left out") for o in held(seen[4], "result")] == [True] * 3
     assert "Go on with the task" in seen[4][0][-1][1]
-    assert held(seen[5], "result")[-1].startswith("a fact") and "done" in text(lines)
+    assert held(seen[5], "result")[-1].startswith("1\ta fact") and "done" in text(lines)
     assert ["recall" in tools for _, tools in seen] == [False] * 4 + [True] * 2
 
 
@@ -210,7 +210,7 @@ def test_a_refusal_for_length_is_recovered(run, tmp_path):
 
 def test_broken_arguments_are_answered_not_run(run, tmp_path):
     seen, _ = run([{"tools": [("write", '{"path": "a.txt", "content": "ha')]}, {"say": "done"}], "go")
-    assert held(seen[1], "result") == ["error: the arguments are not valid JSON"] and not (tmp_path / "a.txt").exists()
+    assert held(seen[1], "result") == ["error: the arguments are not valid JSON; they may have been cut off"] and not (tmp_path / "a.txt").exists()
 
 
 def test_a_finished_reply_does_not_wait_for_the_server_to_hang_up(run):
@@ -262,7 +262,7 @@ def test_resume_goes_on_with_everything_once(run, tmp_path):
     roles = [json.loads(line).get("role") for line in before.splitlines()]
     assert [r for r in roles if r] == ["system", "user", "assistant", "tool", "tool", "assistant"]
     seen, _ = run([{"say": "second done"}], "--resume", "second")
-    assert held(seen[0], "user") == ["first", "second"] and held(seen[0], "result") == ["one\n[exit 0]", "two\n[exit 0]"]
+    assert held(seen[0], "user") == ["first", "second"] and held(seen[0], "result") == ["one\n\n[exit 0]", "two\n\n[exit 0]"]
     assert held(seen[0], "reasoning") == ["r1"] and sessions(tmp_path) == [file]
     assert file.read_text().startswith(before) and file.read_text().count("first done") == 1
 
@@ -271,7 +271,7 @@ def test_a_run_stopped_in_a_tool_can_go_on(run, tmp_path):
     run([{"tools": [("bash", {"command": "echo kept"}), ("bash", {"command": "kill -9 $PPID; sleep 1"})]}], "first")
     seen, _ = run([{"say": "ok"}], "--resume", "go on")
     results = held(seen[0], "result")
-    assert len(results) == 2 and "kept\n[exit 0]" in results and any("the run stopped before this finished" in r for r in results) and held(seen[0], "user")[-1] == "go on"
+    assert len(results) == 2 and "kept\n\n[exit 0]" in results and any("the run stopped before this finished" in r for r in results) and held(seen[0], "user")[-1] == "go on"
 
 
 def test_nothing_to_resume_and_no_room_to_save_are_said(run, tmp_path):
@@ -294,7 +294,7 @@ def test_a_short_name_a_fetched_key_and_the_sessions_model(run, request, tmp_pat
     bare = {"HARNESS_MODEL": "", name: ""}
     script = [{"tools": [("bash", {"command": f"echo key=[${name}]"})]}, {"say": "ok"}]
     seen, _ = run(script, "-m", "mine", "first", env=bare, setup=mine)
-    assert held(seen[1], "result") == ["key=[]\n[exit 0]"] and (tmp_path / "ran").read_text() == "ran\n"
+    assert held(seen[1], "result") == ["key=[]\n\n[exit 0]"] and (tmp_path / "ran").read_text() == "ran\n"
     about = json.loads(sessions(tmp_path)[0].read_text().splitlines()[0])
     assert (about["model"], about["effort"]) == (api.model, "high") and "ran" not in sessions(tmp_path)[0].read_text()
     seen, _ = run([{"say": "ok"}], "--resume", "second", env=bare)
@@ -308,3 +308,9 @@ def test_what_is_wrong_with_the_model_is_said(run, tmp_path):
     assert "claude-haiku-5-5 needs ANTHROPIC_API_KEY; set it" in said("-m", "haiku", "x")
     assert "no model can run yet" in said("x") and "must be a number" in said("-m", "haiku", "x", ANTHROPIC_API_KEY="k", HARNESS_CONTEXT="lots")
     assert "(no key)" in said("--models").splitlines()[0] and not sessions(tmp_path)
+
+
+def test_a_file_is_edited_and_the_end_of_long_output_kept(run, tmp_path):
+    (tmp_path / "f.txt").write_text("one two")
+    seen, _ = run([{"tools": [("edit", {"path": "f.txt", "old": "two", "new": "2"}), ("bash", {"command": "yes | head -20000; echo the error"})]}, {"say": "ok"}], "go")
+    assert (tmp_path / "f.txt").read_text() == "one 2" and held(seen[1], "result")[1].endswith("the error\n\n[exit 0]") and len(held(seen[1], "result")[1]) < 21000
