@@ -1,0 +1,330 @@
+module sunholo/biosphere/traits
+
+-- A living world's biosphere, drawn from its own physics and a list of uniforms the caller
+-- keys from the world (no RNG here: the same world and uniforms give the same biosphere).
+-- Every trait carries a label: Known (physics, or Earth's record) or Speculation (a design
+-- value, stated as such, after the literature where there is any). traitTable lists them
+-- with their sources; physics.ail holds the citations and the physical rules.
+--
+-- Uniforms, by index (a missing one reads 0.5, so an empty list is a fixed, central draw):
+--   0 water class      1 ocean fraction   2 air pressure     3 initial spin     4 tidal Q
+--   5 energy           6 colour           7 biome            8 body plan        9 largest size
+--  10 chemistry       11 chirality       12 sociality       13 signal mode     14 rhythm
+--  15 face            16 carrier         17 tide model
+
+import ./physics (luminositySun, peakPhotonNm, wienPeakNm, humanPhotopicPeakNm, visiblePhotonsRel, nearIrPhotonsRel, visibleStarvedMassSun, surfaceGravity, airDensityRel,
+  tidalLockYears, waterShares, maxLandMassKg, maxFlierKg, earthLandRecordKg, earthQ, kastingQ, initialPeriodLoH, initialPeriodHiH, clampF)
+import pkg/sunholo/celestial/habitability (hzFluxes, insolationEarth, equilibriumK)
+import std/math (pow, log10)
+import std/list (nthOr, map)
+import std/option (Option, Some, None)
+import std/string (formatFixed, join)
+
+export pure func schemaVersion() -> string = "biosphere-0.1.1"
+export pure func uniformCount() -> int = 18
+
+-- What the caller knows about the world. stage: "microbial", "complex", "minds" (minds now),
+-- "minds-ended" (minds that have ended or gone), "ecocide" (a biosphere its minds ruined).
+-- ageGyr: the host's age, for tidal locking.
+export type WorldInput = {
+  teffK: float,
+  rStarSun: float,
+  mStarSun: float,
+  ageGyr: float,
+  aAu: float,
+  radiusEarth: float,
+  massEarth: float,
+  stage: string
+}
+
+export type Minds = {
+  sociality: string,
+  mode: string,
+  rhythm: string,
+  face: bool,
+  expression: string,
+  script: string,
+  carrier: string
+} deriving (Eq)
+
+export type Biosphere = {
+  schema: string,
+  stage: string,
+  starClass: string,
+  insolation: float,
+  hzPosition: float,
+  climate: string,
+  surfaceK: float,
+  gravity: float,
+  pressureBar: float,
+  airRel: float,
+  water: string,
+  oceanFraction: float,
+  realm: string,
+  locked: bool,
+  lockYears: float,
+  dayHours: float,
+  biome: string,
+  chemistry: string,
+  chirality: string,
+  energy: string,
+  peakPhotonNm: float,
+  pigmentNm: float,
+  redEdgeNm: float,
+  colour: string,
+  visibleRel: float,
+  nearIrRel: float,
+  bodyPlan: string,
+  largestKg: float,
+  maxLandKg: float,
+  maxFlierKg: float,
+  flight: string,
+  vision: string,
+  visionNm: float,
+  minds: Option[Minds]
+} deriving (Eq)
+
+pure func u(us: [float], i: int) -> float = clampF(nthOr(us, i, 0.5), 0.0, 0.999999)
+
+-- The first label whose cumulative weight passes x.
+pure func pick(x: float, opts: [(string, float)]) -> string = match opts {
+  [] => "",
+  [(name, _)] => name,
+  (name, w) :: rest => if x < w then name else pick(x - w, rest)
+}
+
+-- Spectral class by Teff (Pecaut & Mamajek boundaries, rounded): the bucket the pictures use.
+export pure func starClassOf(teffK: float) -> string =
+  if teffK < 3900.0 then "M" else if teffK < 5300.0 then "K" else if teffK < 6000.0 then "G" else if teffK < 7300.0 then "F" else "A"
+
+-- ------------------------------------------------------------------ design values
+
+-- Where a world sits in its conservative habitable zone (Kopparapu 2014 via celestial):
+-- 0 at the maximum greenhouse, 1 at the runaway greenhouse. Design thresholds split cold,
+-- temperate and hot climates.
+export pure func coldBelow() -> float = 0.2
+export pure func hotAbove() -> float = 0.95
+-- A red edge sits a little to the red of a pigment's absorbance peak (Earth: chlorophyll a
+-- near 680 nm, the edge near 700-750 nm): design offset.
+export pure func redEdgeOffsetNm() -> float = 45.0
+-- Earth's 288 K over its 255 K equilibrium: the greenhouse warming carried to other worlds.
+export pure func greenhouseFactor() -> float = 288.0 / 255.0
+-- Barnes 2017 section 3: the constant-time-lag model's time to lock an Earth is about 50
+-- times the constant-phase-lag model's.
+export pure func ctlSlowdown() -> float = 50.0
+-- Air at or above this many bars spreads the day side's heat over a locked world.
+export pure func thickAirBar() -> float = 2.0
+
+pure func stageHasBodies(stage: string) -> bool = stage == "complex" || stage == "minds" || stage == "minds-ended" || stage == "ecocide"
+export pure func stageHasMinds(stage: string) -> bool = stage == "minds" || stage == "minds-ended"
+
+-- ------------------------------------------------------------------ the draw
+
+pure func colourOf(energy: string, peak: float, x: float) -> string =
+  if energy == "chemosynthetic" then "pale"
+  else if peak < 550.0 then pick(x, [("amber", 0.6), ("blue-tinted", 0.4)])
+  else if peak < 720.0 then pick(x, [("green", 0.6), ("olive", 0.2), ("red-purple", 0.2)])
+  else if peak < 900.0 then pick(x, [("dark-red", 0.5), ("near-black", 0.5)])
+  else pick(x, [("near-black", 0.7), ("dark-purple", 0.3)])
+
+-- Eyes: the human eye peaks at 555 nm under a Sun whose Wien peak is 502 nm; an alien eye is
+-- assumed to sit at the same ratio to its own star's Wien peak (design, anchored to Earth).
+export pure func visionPeakNm(teffK: float) -> float = wienPeakNm(teffK) * humanPhotopicPeakNm() / wienPeakNm(5772.0)
+
+pure func visionOf(realm: string, stage: string, peak: float) -> string =
+  if not stageHasBodies(stage) then "none"
+  else if realm == "under-ice" then "none"
+  else if peak < 520.0 then "violet-blue"
+  else if peak < 720.0 then "visible"
+  else if peak < 900.0 then "deep-red"
+  else "infrared"
+
+pure func modeOf(realm: string, airRel: float, x: float) -> string =
+  if realm == "under-ice" then pick(x, [("sound", 0.45), ("electric", 0.25), ("touch", 0.15), ("light", 0.15)])
+  else if realm == "ocean" then pick(x, [("sound", 0.35), ("light", 0.3), ("electric", 0.2), ("touch", 0.15)])
+  else if airRel < 0.3 then pick(x, [("light", 0.45), ("chemical", 0.25), ("touch", 0.2), ("sound", 0.1)])
+  else pick(x, [("sound", 0.4), ("light", 0.3), ("chemical", 0.15), ("touch", 0.15)])
+
+pure func expressionOf(face: bool, mode: string) -> string =
+  if face then "face"
+  else if mode == "light" then "colour"
+  else if mode == "electric" then "pattern"
+  else if mode == "chemical" then "interpreter"
+  else "posture"
+
+pure func scriptOf(body: string, mode: string, rhythm: string) -> string =
+  if body == "radial" then "radial"
+  else if body == "modular" then "branching"
+  else if mode == "sound" && rhythm != "slow" then "time-sequence"
+  else "linear"
+
+pure func carrierOf(realm: string, mode: string, x: float) -> string =
+  if realm == "under-ice" then "radio"
+  else if mode == "light" then pick(x, [("optical", 0.5), ("radio", 0.4), ("occulter", 0.1)])
+  else pick(x, [("radio", 0.6), ("optical", 0.3), ("occulter", 0.1)])
+
+pure func mindsOf(us: [float], body: string, realm: string, airRel: float) -> Minds {
+  let mode = modeOf(realm, airRel, u(us, 13))
+  let rhythm = pick(u(us, 14), [("quick", 0.4), ("slow", 0.4), ("cyclic", 0.2)])
+  let face = body == "bilateral" && (mode == "sound" || mode == "light") && u(us, 15) < 0.5
+  {
+    sociality: pick(u(us, 12), [("eusocial", 0.2), ("kin-bands", 0.35), ("fission-fusion", 0.25), ("networked-solitary", 0.2)]),
+    mode: mode,
+    rhythm: rhythm,
+    face: face,
+    expression: expressionOf(face, mode),
+    script: scriptOf(body, mode, rhythm),
+    carrier: carrierOf(realm, mode, u(us, 16))
+  }
+}
+
+export pure func drawBiosphere(w: WorldInput, us: [float]) -> Biosphere {
+  let lum = luminositySun(w.teffK, w.rStarSun)
+  let s = insolationEarth(lum, w.aAu)
+  let hz = hzFluxes(w.teffK)
+  let x = (s - hz.maximum) / (hz.runaway - hz.maximum)
+  let climate = if x < coldBelow() then "cold" else if x > hotAbove() then "hot" else "temperate"
+  let surfaceK = equilibriumK(w.teffK, w.rStarSun, w.aAu, 0.3) * greenhouseFactor()
+  let g = surfaceGravity(w.massEarth, w.radiusEarth)
+  -- Air: log10 of the surface pressure in bars, uniform over one decade about the Earth's,
+  -- raised by half a decade per decade of planet mass (design).
+  let pBar = pow(10.0, 0.0 - 0.5 + u(us, 2) + 0.5 * log10(w.massEarth))
+  let air = airDensityRel(pBar, surfaceK)
+  -- Water: Tian & Ida 2015's classes by stellar mass; the fraction inside each is design.
+  let ws = waterShares(w.mStarSun)
+  let water = pick(u(us, 0), [("ocean", ws.ocean), ("dune", ws.dune), ("earthlike", ws.earthlike)])
+  let ocean = if water == "ocean" then 0.98 + 0.02 * u(us, 1) else if water == "dune" then 0.1 * u(us, 1) else 0.3 + 0.6 * u(us, 1)
+  -- Spin: Barnes 2017's initial periods (uniform 10 h to 40 d) and Q from Earth's 12 to
+  -- Kasting's 100 (log-uniform, design).
+  let p0 = initialPeriodLoH() + (initialPeriodHiH() - initialPeriodLoH()) * u(us, 3)
+  let q = earthQ() * pow(kastingQ() / earthQ(), u(us, 4))
+  -- The two equilibrium-tide models disagree (Barnes 2017 section 3: for an Earth the
+  -- constant-time-lag model locks about 50 times more slowly): either, with even odds.
+  let tideFactor = if u(us, 17) < 0.5 then 1.0 else ctlSlowdown()
+  let lockYr = tidalLockYears(w.mStarSun, w.aAu, w.massEarth, w.radiusEarth, p0, q) * tideFactor
+  let locked = lockYr <= w.ageGyr * 1e9
+  let orbitH = 365.25 * 24.0 * pow(w.aAu * w.aAu * w.aAu / w.mStarSun, 0.5)
+  let dayH = if locked then orbitH else p0
+  let frozen = climate == "cold" && water != "dune"
+  let eyeball = frozen && locked && u(us, 7) < 0.6
+  let dark = frozen && not eyeball
+  let realm = if dark then "under-ice" else if ocean >= 0.97 then "ocean" else if ocean <= 0.1 then "land" else "land-and-sea"
+  let biome =
+    if dark then "under-ice"
+    else if locked then (if eyeball then "substellar-sea" else if climate == "hot" || water == "dune" then "terminator" else if pBar >= thickAirBar() then "global" else if u(us, 7) < 0.5 then "terminator" else "dayside")
+    else if water == "dune" then "oases"
+    else if climate == "hot" then "poles"
+    else "global"
+  let energy =
+    if dark then "chemosynthetic"
+    else if w.mStarSun <= visibleStarvedMassSun() then pick(u(us, 5), [("anoxygenic-nir", 0.6), ("oxygenic-nir", 0.4)])
+    else if w.teffK < 3900.0 then pick(u(us, 5), [("oxygenic-nir", 0.5), ("oxygenic", 0.5)])
+    else "oxygenic"
+  let peak = peakPhotonNm(w.teffK)
+  let photo = energy != "chemosynthetic"
+  let bodies = stageHasBodies(w.stage)
+  let body = if bodies then pick(u(us, 8), [("bilateral", 0.6), ("radial", 0.25), ("modular", 0.15)]) else "cells"
+  let landMax = maxLandMassKg(g)
+  let flierMax = maxFlierKg(g, air)
+  let largest =
+    if not bodies then 0.0
+    else if realm == "ocean" || realm == "under-ice" then earthLandRecordKg() * pow(10.0, 0.5 - 3.0 * u(us, 9))
+    else landMax * pow(10.0, 0.0 - 3.0 * u(us, 9))
+  let flight =
+    if not bodies || realm == "under-ice" || air < 0.05 then "none"
+    else if realm == "ocean" then "gliders"
+    else if flierMax < 1.0 then "small"
+    else if flierMax < 300.0 then "fliers"
+    else "giants"
+  {
+    schema: schemaVersion(),
+    stage: w.stage,
+    starClass: starClassOf(w.teffK),
+    insolation: s,
+    hzPosition: x,
+    climate: climate,
+    surfaceK: surfaceK,
+    gravity: g,
+    pressureBar: pBar,
+    airRel: air,
+    water: water,
+    oceanFraction: ocean,
+    realm: realm,
+    locked: locked,
+    lockYears: lockYr,
+    dayHours: dayH,
+    biome: biome,
+    chemistry: if dark && u(us, 10) < 0.3 then "water-ammonia" else "carbon-water",
+    chirality: if u(us, 11) < 0.5 then "earth-handed" else "mirror-handed",
+    energy: energy,
+    peakPhotonNm: peak,
+    pigmentNm: if photo then peak else 0.0,
+    redEdgeNm: if photo then peak + redEdgeOffsetNm() else 0.0,
+    colour: colourOf(energy, peak, u(us, 6)),
+    visibleRel: visiblePhotonsRel(w.teffK),
+    nearIrRel: nearIrPhotonsRel(w.teffK),
+    bodyPlan: body,
+    largestKg: largest,
+    maxLandKg: landMax,
+    maxFlierKg: flierMax,
+    flight: flight,
+    vision: visionOf(realm, w.stage, visionPeakNm(w.teffK)),
+    visionNm: visionPeakNm(w.teffK),
+    minds: if stageHasMinds(w.stage) && bodies then Some(mindsOf(us, body, realm, air)) else None
+  }
+}
+
+-- ------------------------------------------------------------------ buckets and content key
+
+-- The coarse buckets a picture or a study lesson keys on: each a small closed set, so the
+-- content key repeats across worlds that would look alike.
+export pure func buckets(b: Biosphere) -> [(string, string)] =
+  [("star", b.starClass), ("stage", b.stage), ("energy", b.energy), ("colour", b.colour), ("realm", b.realm),
+   ("biome", b.biome), ("body", b.bodyPlan), ("flight", b.flight)] ++
+  (match b.minds { Some(m) => [("mode", m.mode), ("script", m.script)], None => [("mode", "-"), ("script", "-")] })
+
+export pure func contentKey(b: Biosphere) -> string = join("|", map(\kv. match kv { (_, v) => v }, buckets(b)))
+
+-- ------------------------------------------------------------------ provenance
+
+export type Trait = { key: string, value: string, label: string, source: string }
+
+pure func k(key: string, value: string, src: string) -> Trait = { key: key, value: value, label: "Known", source: src }
+pure func sp(key: string, value: string, src: string) -> Trait = { key: key, value: value, label: "Speculation", source: src }
+
+pure func f1(x: float) -> string = formatFixed(x, 1)
+pure func f2(x: float) -> string = formatFixed(x, 2)
+
+-- Every trait with its value, label and source. Known: physics or Earth's record.
+-- Speculation: a design value; where it follows a paper the source names it.
+export pure func traitTable(b: Biosphere) -> [Trait] =
+  [k("insolation", f2(b.insolation), "inverse square of the star's luminosity (Stefan-Boltzmann)"),
+   sp("climate", b.climate, "design thresholds on the Kopparapu et al. 2014 habitable zone"),
+   k("gravity", f2(b.gravity), "M / R^2"),
+   sp("pressure_bar", f2(b.pressureBar), "design: log-uniform over a decade about Earth's, rising with mass"),
+   k("air_density", f2(b.airRel), "ideal gas at an Earth-like molecular mass"),
+   sp("water", b.water, "Tian & Ida 2015 class shares by stellar mass"),
+   sp("ocean_fraction", f2(b.oceanFraction), "design within the class"),
+   sp("locked", if b.locked then "yes" else "no", "Barnes 2017 despin physics; Q, initial spin and tide model drawn"),
+   sp("biome", b.biome, "Pierrehumbert 2011 eyeball state; terminator and oases are design"),
+   k("chemistry_default", "carbon-water", "the only biochemistry known"),
+   sp("chemistry", b.chemistry, "design: ammonia-water only under ice"),
+   sp("chirality", b.chirality, "design: either hand equally likely; Earth's life is one-handed"),
+   sp("energy", b.energy, "Kiang et al. 2007; Lingam & Loeb 2019 below 0.2 suns; Corliss et al. 1979 vents"),
+   k("peak_photon_nm", formatFixed(b.peakPhotonNm, 0), "Kiang et al. 2007 Table 2a"),
+   sp("pigment_nm", formatFixed(b.pigmentNm, 0), "Kiang et al. 2007 rule: absorbance at peak photon flux"),
+   sp("red_edge_nm", formatFixed(b.redEdgeNm, 0), "design offset from the pigment peak"),
+   sp("colour", b.colour, "Kiang et al. 2007; Kiang 2008: M-dwarf plants might look black"),
+   k("visible_photons", f2(b.visibleRel), "Kiang et al. 2007 Table 2a PAR 400-700 nm"),
+   k("max_land_kg", formatFixed(b.maxLandKg, 0), "square-cube law from Earth's record (Sellers et al. 2013)"),
+   sp("max_flier_kg", f1(b.maxFlierKg), "induced-power scaling from Earth's record (Witton & Habib 2010)"),
+   sp("body_plan", b.bodyPlan, "design weights; most animals on Earth are bilateral"),
+   sp("largest_kg", formatFixed(b.largestKg, 0), "design: within three orders of the limit"),
+   sp("flight", b.flight, "from max_flier_kg"),
+   sp("vision", b.vision, "design: eyes at the human eye's ratio to its star's Wien peak (555 nm to 502 nm)")] ++
+  (match b.minds {
+    None => [],
+    Some(m) => [sp("sociality", m.sociality, "design"), sp("mode", m.mode, "design, by realm and air"), sp("rhythm", m.rhythm, "design"),
+      sp("face", if m.face then "yes" else "no", "design; canon: faces may not exist"), sp("expression", m.expression, "canon art brief: posture, colour, pattern, interpreter"),
+      sp("script", m.script, "living-worlds section 4: glyphs fitted to the body"), sp("carrier", m.carrier, "living-worlds section 4: radio, optical, occulter")]
+  })
