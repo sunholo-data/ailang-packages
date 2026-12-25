@@ -29,8 +29,16 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
   `planetBudget`, and the reference instrument.
 - `link`: `sefdWm2Hz`, `linkSnr`, `integratedSnr`, `reachM`, `eirpFromErpW`.
 - `wasteheat`: `wasteHeatFactor`, `wasteHeatExcess`, `wasteHeatFractionFor`.
+- `ladder`: `beamFraction`, `dwellTrackedS`, `onSignalS`, `litShare`,
+  `expectedCrossings`, `codedReachM`, `beaconRevisitS`: how long and how often
+  a transmitter's beam is on a receiver (OB-119..OB-150).
+- `seti`: `gaussTail`, `searchTrials`, `falseAlarm`, `soiRatePerLook`,
+  `narrowbandLogLr`: what a narrowband radio detection is worth, from
+  Breakthrough Listen's measured interference and confirmation by
+  re-observation (OB-151..OB-166).
 - `belief`: `likelihood`, `confidence`, `posterior`, `pLifeCeiling`. A game
-  model: every number in it is a design value, not a measurement.
+  model: every number in it is a design value, not a measurement, except the
+  narrowband path, which reads `seti`.
 
 Units: `lightcone` uses light-years, years, the galaxy frame, home at the
 origin. `photon`, `link` and `wasteheat` use SI, with the unit in every
