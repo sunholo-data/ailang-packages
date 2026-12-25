@@ -1,0 +1,192 @@
+module sunholo/worlds/ensemble_test
+import ./ensemble (Node,Grid,EnsembleError,BadLikelihood,NoWeightLeft,defaultGrid,finerGrid,gaussLegendre,normalMass,lifeNodes,priorNodes,meanOver,mixVectors,reweigh)
+import ./selection (SelectionError,BadGrid,UnsupportedPrior,priorMeans,drawParams)
+import ./baseline (Factor,LogUniform,baseline,quantileOf,AbiogenesisRate,lifeOfDex)
+import ./dial (Params)
+import ./epoch_statistics (stateShares,historyProbabilities)
+import ./propagate (Belief,PredictionError,MixtureGroup,propagateExact,propagateEach,propagateMixture,mixtureGroups,propagateGroups,validBelief)
+import std/result (Result,Ok,Err)
+import std/math (absFloat,intToFloat,pow,log)
+import std/list (map,foldl,range,length,nthOr,zipWith,filter,take)
+
+pure func near(a:float,b:float,tol:float) -> bool = absFloat(a-b)<=tol
+pure func rel(a:float,b:float,tol:float) -> bool = absFloat(a-b)<=tol*absFloat(b)
+pure func all[a](f:a -> bool,xs:[a]) -> bool = foldl(\acc x. acc && f(x),true,xs)
+pure func sumF(xs:[float]) -> float = foldl(\a x. a+x,0.0,xs)
+pure func nodes(g:Grid) -> [Node] = match priorNodes(baseline(),g) {Ok(ns) => ns, Err(e) => []}
+pure func weights(ns:[Node]) -> [float] = map(\n. n.weight,ns)
+pure func dot(a:[float],b:[float]) -> float = sumF(zipWith(\x y. x*y,a,b))
+pure func toB(v:[float]) -> Belief = {sterile:nthOr(v,0,0.0),microbial:nthOr(v,1,0.0),complex:nthOr(v,2,0.0),preTech:nthOr(v,3,0.0),
+ technological:nthOr(v,4,0.0),remnant:nthOr(v,5,0.0),transcended:nthOr(v,6,0.0),ecocide:nthOr(v,7,0.0)}
+pure func noLife(p:Params) -> Params = {p | fLife:0.0}
+pure func living(v:[float]) -> float {let x=1.0-nthOr(v,0,0.0)-nthOr(v,7,0.0); if x>0.0 then x else 0.0}
+
+-- ---- Gauss-Legendre -----------------------------------------------------------------
+-- The 16-point table propagate.ail carries (positive half), from the routine.
+pure func table16() -> [(float,float)] = [
+ (0.09501250983763744,0.1894506104550685),(0.2816035507792589,0.18260341504492358),
+ (0.45801677765722737,0.16915651939500254),(0.6178762444026438,0.14959598881657674),
+ (0.755404408355003,0.12462897125553388),(0.8656312023878318,0.09515851168249279),
+ (0.9445750230732326,0.062253523938647894),(0.9894009349916499,0.027152459411754096)]
+test "Gauss-Legendre: the 16-point rule equals the published table to 1e-15; n points integrate x^(2n-2) exactly" {
+ let g=gaussLegendre(16);
+ let upper=filter(\nw. match nw {(x,w) => x>0.0},g);
+ length(g)==16 && all(\p. match p {((x,w),(tx,tw)) => near(x,tx,1e-15) && near(w,tw,1e-15)},zipWith(\a b. (a,b),upper,table16()))
+ && all(\n. {let k=2*n-2; near(sumF(map(\nw. match nw {(x,w) => w*pow(x,intToFloat(k))},gaussLegendre(n))),2.0/(intToFloat(k)+1.0),1e-14)},range(1,33))
+}
+test "normal mass: Phi(0.6) - 1/2 and Phi(0.04) - 1/2 (sigma 50) to 1e-12, signed" {
+ near(normalMass(0.0,30.0,50.0),0.22574688224992637,1e-12) && near(normalMass(0.0,2.0,50.0),0.015953436852830755,1e-12)
+ && near(normalMass(-30.0,0.0,50.0),normalMass(0.0,30.0,50.0),1e-15) && near(normalMass(2.0,0.0,50.0),0.0-normalMass(0.0,2.0,50.0),1e-15)
+}
+
+-- ---- the prior as nodes -------------------------------------------------------------
+test "default grid: 1,080 universes, weights positive and summing to 1 within 1e-12, each a valid draw" {
+ let ns=nodes(defaultGrid());
+ length(ns)==1080 && near(sumF(weights(ns)),1.0,1e-12) && all(\n. n.weight>0.0,ns)
+ && all(\n. n.params.fLife>=0.0 && n.params.fLife<=1.0 && n.params.fComplex>=n.params.fMinds && n.params.lifetimeYr>=100.0 && n.params.lifetimeYr<=1e8,ns)
+}
+test "life nodes: the tails hold Phi(-0.6) and 1 - Phi(0.04); below -30 dex fLife < 1e-30, above 2 dex exactly 1" {
+ match lifeNodes(defaultGrid()) {
+  Err(e) => false,
+  Ok(ls) => match (ls,nthOr(ls,length(ls)-1,(0.0,0.0))) {
+   ((wl,fl)::_,(wh,fh)) => near(wl,0.5-0.22574688224992637,1e-12) && fl<1e-30 && near(wh,0.5-0.015953436852830755,1e-12) && fh==1.0
+    && near(sumF(map(\x. match x {(w,f) => w},ls)),1.0,1e-12),
+   _ => false
+  }
+ }
+}
+-- Means of the dialled priors (selection.priorMeans: closed forms) from the nodes.
+test "default grid reproduces the prior means: life and minds to 1e-4, tech and lifetime to 0.3%" {
+ let ns=nodes(defaultGrid());
+ match priorMeans(baseline()) {
+  Err(e) => false,
+  Ok(m) => near(meanOver(ns,\p. p.fLife),m.life,1e-4) && near(meanOver(ns,\p. p.fMinds),m.minds,1e-4)
+   && rel(meanOver(ns,\p. p.fTech),m.tech,0.003) && rel(meanOver(ns,\p. p.lifetimeYr),m.lifetimeYr,0.003)
+ }
+}
+test "refused: a grid count out of 1..32, edges not ascending, a baseline without the published shapes" {
+ let d=defaultGrid();
+ let bad=\r. match r {Err(e) => e==BadGrid, Ok(v) => false};
+ bad(priorNodes(baseline(),{d | minds:0})) && bad(priorNodes(baseline(),{d | lifetime:33}))
+ && bad(priorNodes(baseline(),{d | lifeEdgesDex:[0.0,-1.0]})) && bad(priorNodes(baseline(),{d | lifeEdgesDex:[0.0]}))
+ && (match priorNodes(map(\f. if f.key=="minds" then {f | prior:AbiogenesisRate} else f,baseline()),d) {Err(e) => e==UnsupportedPrior, Ok(v) => false})
+}
+
+-- ---- state shares and the predictive law ------------------------------------------
+test "stateShares: sums to 1, all sterile without life, technological over pre-technological is L over the mean lead" {
+ let ns=nodes(defaultGrid());
+ all(\n. {let v=stateShares(n.params); length(v)==8 && near(sumF(v),1.0,1e-12) && all(\x. x>=0.0,v)},ns)
+ && all(\n. stateShares(noLife(n.params))==[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],take(5,ns))
+ && all(\n. {let v=stateShares(n.params); n.params.fLife<1e-30 || rel(nthOr(v,4,0.0)/nthOr(v,3,0.0),n.params.lifetimeYr/(90000.0/log(10.0)),1e-9)},ns)
+}
+-- The quadrature error, measured one factor at a time (the full finer grid,
+-- 33,408 universes, takes a minute on the interpreter; the CHANGELOG records
+-- its numbers): doubling the life panels, the minds, the tech or the lifetime
+-- nodes moves the predictive shares by under 2e-3 absolute (any share) and
+-- 0.5 % (technological).
+pure func predictive(g:Grid) -> [float] {
+ let ns=nodes(g);
+ mixVectors(ns,map(\n. stateShares(n.params),ns))
+}
+test "predictive law converges: each factor's rule doubled moves no share by 2e-3, technological by under 0.5%" {
+ let d=defaultGrid();
+ let pa=predictive(d);
+ near(sumF(pa),1.0,1e-12) && all(\g. {
+  let pb=predictive(g);
+  all(\i. near(nthOr(pa,i,0.0),nthOr(pb,i,0.0),2e-3),range(0,8)) && rel(nthOr(pa,4,0.0),nthOr(pb,4,0.0),0.005)
+ },[{d | lifePerPanel:2},{d | minds:6},{d | tech:6},{d | lifetime:12}])
+}
+
+-- ---- learning ------------------------------------------------------------------------
+pure func weightAt(ws:[Node],i:int) -> float = nthOr(weights(ws),i,-1.0)
+test "reweigh: zero evidence keeps the weights; -inf removes a node; bad input and nothing left are errors" {
+ let ns=take(20,nodes(defaultGrid()));
+ let s=sumF(weights(ns));
+ let normal=map(\n. {n | weight:n.weight/s},ns);
+ let minusInf=0.0-1.0/0.0;
+ (match reweigh(normal,map(\n. 0.0,normal)) {Ok(ws) => all(\i. near(weightAt(ws,i),weightAt(normal,i),1e-15),range(0,20)), Err(e) => false})
+ && (match reweigh(normal,map(\i. if i==3 then minusInf else 0.0,range(0,20))) {Ok(ws) => weightAt(ws,3)==0.0 && near(sumF(weights(ws)),1.0,1e-15), Err(e) => false})
+ && (match reweigh(normal,[0.0]) {Err(e) => e==BadLikelihood, Ok(v) => false})
+ && (match reweigh(normal,map(\i. 0.0/0.0,range(0,20))) {Err(e) => e==BadLikelihood, Ok(v) => false})
+ && (match reweigh(normal,map(\i. minusInf,range(0,20))) {Err(e) => e==NoWeightLeft, Ok(v) => false})
+ && (match reweigh(normal,map(\i. -1e5-10.0*intToFloat(i),range(0,20))) {Ok(ws) => near(sumF(weights(ws)),1.0,1e-12) && weightAt(ws,0)>0.99, Err(e) => false})
+}
+-- One world found living makes life likely at the next: E[fLife^2]/E[fLife].
+-- Twenty found sterile make it unlikely. The correlation a single prior vector
+-- cannot carry.
+test "learning: a living world seen lifts the next world's chance of life from 0.50 to above 0.99; twenty sterile ones drop it below 0.05" {
+ let ns=nodes(defaultGrid());
+ let sh=map(\n. stateShares(n.params),ns);
+ let lifeNow=living(mixVectors(ns,sh));
+ let afterLife=match reweigh(ns,map(\v. log(living(v)+1e-300),sh)) {Ok(ws) => living(mixVectors(ws,sh)), Err(e) => -1.0};
+ let afterSterile=match reweigh(ns,map(\v. 20.0*log(nthOr(v,0,0.0)+1e-300),sh)) {Ok(ws) => living(mixVectors(ws,sh)), Err(e) => -1.0};
+ near(lifeNow,0.501,0.002) && afterLife>0.99 && afterSterile>=0.0 && afterSterile<0.05
+}
+-- One technological world seen: minds elsewhere become a hundred times likelier
+-- (long lifetimes and kind factors gain weight), from 2.3e-5 to above 1e-3.
+test "learning: one technological world seen lifts the chance of minds at another from 2.3e-5 to above 1e-3" {
+ let ns=nodes(defaultGrid());
+ let sh=map(\n. stateShares(n.params),ns);
+ let before=nthOr(mixVectors(ns,sh),4,0.0);
+ let after=match reweigh(ns,map(\v. log(nthOr(v,4,0.0)+1e-300),sh)) {Ok(ws) => nthOr(mixVectors(ws,sh),4,0.0), Err(e) => -1.0};
+ near(before,2.25e-5,0.05e-5) && after>1e-3 && after<1e-2
+}
+
+-- ---- prediction over many universes -------------------------------------------------
+pure func parts(ns:[Node]) -> [(Belief,Params)] = map(\n. (toB(stateShares(n.params)),n.params),ns)
+test "propagateEach equals propagateExact on every part, bit for bit (1,080 universes, 0 to 2e5 years)" {
+ let ps=parts(nodes(defaultGrid()));
+ all(\years. match propagateEach(ps,years) {
+  Err(e) => false,
+  Ok(bs) => length(bs)==length(ps) && all(\x. match x {((b,p),got) => match propagateExact(b,p,years) {Ok(want) => want==got, Err(e) => false}},zipWith(\a b. (a,b),ps,bs))
+ },[0.0,37.0,512.5,2e5])
+}
+test "propagateMixture is the weighted mean of the parts; the stationary prior stays put; bad weights are refused" {
+ let ns=nodes(defaultGrid());
+ let ps=parts(ns);
+ let mixed=map(\x. match x {(n,(b,p)) => (n.weight,b,p)},zipWith(\a b. (a,b),ns,ps));
+ let prior=toB(mixVectors(ns,map(\n. stateShares(n.params),ns)));
+ match (propagateMixture(mixed,500.0),propagateEach(ps,500.0)) {
+  (Ok(m),Ok(bs)) => {
+   let want=mixVectors(ns,map(\b. [b.sterile,b.microbial,b.complex,b.preTech,b.technological,b.remnant,b.transcended,b.ecocide],bs));
+   let got=[m.sterile,m.microbial,m.complex,m.preTech,m.technological,m.remnant,m.transcended,m.ecocide];
+   all(\i. near(nthOr(got,i,0.0),nthOr(want,i,0.0),1e-13),range(0,8)) && validBelief(m)
+   && near(m.technological,prior.technological,1e-9*prior.technological+1e-15) && near(m.microbial,prior.microbial,1e-12)
+   && (match propagateMixture(map(\t. match t {(w,b,p) => (0.0,b,p)},mixed),1.0) {Err(e) => true, Ok(v) => false})
+  },
+  _ => false
+ }
+}
+
+-- ---- 0.5.0: prepared groups ----------------------------------------------------------
+pure func listOf(b:Belief) -> [float] = [b.sterile,b.microbial,b.complex,b.preTech,b.technological,b.remnant,b.transcended,b.ecocide]
+pure func closeTo(a:Belief,b:Belief,tol:float) -> bool = all(\i. absFloat(nthOr(listOf(a),i,0.0)-nthOr(listOf(b),i,0.0))<=tol*nthOr(listOf(b),i,0.0)+1e-15,range(0,8))
+pure func weighted(ns:[Node]) -> [(float,Belief,Params)] = map(\n. (n.weight,toB(stateShares(n.params)),n.params),ns)
+-- A world's evidence (an O2-like detection: likelier where life is).
+pure func someEvidence() -> [float] = [0.05,0.6,0.7,0.7,0.8,0.4,0.5,0.1]
+pure func reweighted(ns:[Node],e:[float]) -> [(float,Belief,Params)] = map(\n. {
+ let s=stateShares(n.params);
+ let m=dot(s,e);
+ (n.weight*m,toB(map(\x. x/m,zipWith(\a b. a*b,s,e))),n.params)
+},ns)
+test "groups: the 1,080 default universes collapse to their 6 lifetimes; the prediction equals propagateMixture to 1e-12, with and without evidence" {
+ let ns=nodes(defaultGrid());
+ match mixtureGroups(weighted(ns)) {
+  Err(e) => false,
+  Ok(gs) => length(gs)==6 && all(\years. {
+   let plain=match (propagateGroups(gs,[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],years),propagateMixture(weighted(ns),years)) {(Ok(a),Ok(b)) => closeTo(a,b,1e-12) && validBelief(a), _ => false};
+   let seen=match (propagateGroups(gs,someEvidence(),years),propagateMixture(reweighted(ns,someEvidence()),years)) {(Ok(a),Ok(b)) => closeTo(a,b,1e-12) && validBelief(a), _ => false};
+   plain && seen
+  },[0.0,37.0,512.5,2e5])
+ }
+}
+test "groups: refused evidence (wrong length, negative, all zero) and refused parts" {
+ let ns=take(12,nodes(defaultGrid()));
+ match mixtureGroups(weighted(ns)) {
+  Err(e) => false,
+  Ok(gs) => (match propagateGroups(gs,[1.0],1.0) {Err(e) => true, Ok(v) => false})
+   && (match propagateGroups(gs,[1.0,1.0,1.0,1.0,1.0,1.0,1.0,-1.0],1.0) {Err(e) => true, Ok(v) => false})
+   && (match propagateGroups(gs,[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],1.0) {Err(e) => true, Ok(v) => false})
+   && (match mixtureGroups([(0.0-1.0,toB([1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]),(nthOr(ns,0,{weight:0.0,params:(nthOr(ns,1,{weight:0.0,params:{fLife:0.0,fComplex:0.0,fMinds:0.0,fTech:0.0,lifetimeYr:1.0,windowYr:1.0,remnantLoYr:1.0,remnantHiYr:1.0}})).params})).params)]) {Err(e) => true, Ok(v) => false})
+ }
+}
