@@ -10,7 +10,7 @@ import std/fs (readFileResult, writeFileResult)
 import std/io (println, print, flush, readLineOpt, exit)
 import std/json (Json, decode, getString)
 import std/list (map, forEachE, foldlE, drop, dropWhile, last, length as listLength)
-import std/option (Some, None, getOrElse)
+import std/option (Option, Some, None, getOrElse)
 import std/process (exec)
 import std/result (Result, Ok, Err)
 import std/sharedmem as Memory
@@ -19,17 +19,20 @@ import pkg/sunholo/compaction/log (Entry, Said, Counted, message, toolResult, se
 import pkg/sunholo/compaction/room (Why, Full, Refused, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, recallTool, tooLong)
 import pkg/sunholo/anthropic_messages/client as Claude
 import pkg/sunholo/anthropic_messages/wire (Text as ClaudeText)
+import pkg/sunholo/model_choice/key (keyFor)
+import pkg/sunholo/model_choice/list (Choice, entry, pick, rows)
+import pkg/sunholo/model_choice/store (Harness, available, named, usual)
 import pkg/sunholo/openai_responses/client as OpenAI
 import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
-import pkg/sunholo/sessions/file (stepsBy)
-import pkg/sunholo/sessions/store as Session (add, folder, keepStep, latest)
+import pkg/sunholo/sessions/file (Session, stepsBy)
+import pkg/sunholo/sessions/store as Store (add, folder, keepStep, latest, useModel)
 import pkg/sunholo/subagents/pool (runAll)
 import pkg/sunholo/subagents/task as Helpers (Rules, brief, parse, report, tool as helperTool)
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, limit: int, command: string, session: string }
+type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string }
 type Chat = { log: [Entry], native: [Native], saved: int }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -45,14 +48,21 @@ pure func maker(model: string) -> string = if isClaude(model) then "claude" else
 
 func keep(s: Setup, step: Native) -> () ! {FS} = if s.session == "" then () else { let _ = keepStep(s.session, { by: maker(s.model), step: step }); () }
 
--- The chat to go on with, and its file: the newest one here with --resume, or else a new one.
-func open(resume: bool, model: string) -> Result[(Chat, string), string] ! {FS, Env, Clock} {
-  let cwd = getEnvOr("PWD", "")
-  let dir = folder("${getEnvOr("HOME", ".")}/.harness/sessions", cwd)
-  if resume then match latest(dir, cwd) {
-    None => Err("There is no session to resume in this folder."),
-    Some(path) => match Session.load(path) { Ok(f) => Ok(({ log: f.log, native: stepsBy(maker(model), f), saved: listLength(f.log) }, path)), Err(e) => Err(e) }
-  } else match Session.create(dir, now(), getPid(), { model: model, effort: "", cwd: cwd }, []) { Ok(path) => Ok((fresh(), path)), Err(e) => Err(e) }
+func sessions() -> string ! {Env} = folder("${getEnvOr("HOME", ".")}/.harness/sessions", getEnvOr("PWD", ""))
+
+-- With --resume, the newest session here.
+func previous(resume: bool) -> Result[Option[Session], string] ! {FS, Env} = if not resume then Ok(None) else match latest(sessions(), getEnvOr("PWD", "")) {
+  None => Err("There is no session to resume in this folder."),
+  Some(path) => match Store.load(path) { Ok(f) => Ok(Some(f)), Err(e) => Err(e) }
+}
+
+-- The chat, and the file it is saved in.
+func open(old: Option[Session], c: Choice) -> Result[(Chat, string), string] ! {FS, Env, Clock} = match old {
+  Some(f) => {
+    let _ = if f.about.model == c.model && f.about.effort == c.effort then Ok(()) else useModel(f.path, c.model, c.effort)
+    Ok(({ log: f.log, native: stepsBy(maker(c.model), f), saved: listLength(f.log) }, f.path))
+  },
+  None => match Store.create(sessions(), now(), getPid(), { model: c.model, effort: c.effort, cwd: getEnvOr("PWD", "") }, []) { Ok(path) => Ok((fresh(), path)), Err(e) => Err(e) }
 }
 
 pure func fresh() -> Chat = { log: [Said(message("system", "You are a coding agent in a terminal. Do what is asked with the tools, check it, and answer briefly in Markdown."))], native: [], saved: 0 }
@@ -95,10 +105,10 @@ pure func rules() -> Rules = { most: 4, models: [] }
 pure func marker() -> string = "--- answer ---"
 
 -- What a helper prints before the marker is for a person, so only the rest goes back to the model.
-func help(command: string, arguments: string) -> string ! {IO, FS, Process, Stream} = match parse(arguments, rules()) {
+func help(s: Setup, arguments: string) -> string ! {IO, FS, Process, Stream} = match parse(arguments, rules()) {
   Err(e) => "error: ${e}",
   Ok(ts) => {
-    let done = runAll(map(\t. { name: t.name, command: command, arguments: ["--helper", brief(t)] }, ts), 4, ".harness-helpers", \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
+    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--helper", brief(t)] }, ts), 4, ".harness-helpers", \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
     report(map(\e. { name: e.name, failed: e.code != 0, answer: join("\n", drop(1, dropWhile(\l. l != marker(), e.lines))) }, done))
   }
 }
@@ -118,7 +128,7 @@ func show1(t: string) -> () ! {IO, SharedMem} {
 func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Process, Stream} {
   println("${paint("36", "*")} ${c.name} ${dim(plain(substring(c.arguments, 0, if length(c.arguments) < 70 then length(c.arguments) else 70)))}")
   let chat = save(s, chat0)
-  let out = if c.name == "task" && s.command != "" then help(s.command, c.arguments) else use(c, chat.log)
+  let out = if c.name == "task" && s.command != "" then help(s, c.arguments) else use(c, chat.log)
   forEachE(\r. println(dim("  ${r}")), firstRows(trim(out), 1, 4, columns() - 2))
   say(chat, Said(toolResult(c.id, shorter(out))))
 }
@@ -127,11 +137,17 @@ func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Process, Stre
 
 pure func isClaude(model: string) -> bool = startsWith(model, "claude-")
 
+-- The models with a short name. The person adds their own, and says how to fetch a key, in ~/.harness/models.
+pure func models(home: string) -> Harness = {
+  dir: "${home}/.harness", builtIn: [entry("haiku", "claude-haiku-5-5"), entry("luna", "gpt-6-luna")],
+  keyOf: \m. if isClaude(m) then "ANTHROPIC_API_KEY" else "OPENAI_API_KEY"
+}
+
 -- To use another provider, add its call here.
 func think(s: Setup, messages: [Message], native: [Native], offered: [ToolSchema]) -> Result[Finished, Trouble] ! {IO, Stream, SharedMem} {
   let to = { url: s.url, key: s.key }
-  if isClaude(s.model) then Claude.ask(to, { model: s.model, effort: "", messages: messages, native: native, tools: offered }, \p. match p { ClaudeText(t) => show1(t), _ => () })
-  else OpenAI.ask(to, { model: s.model, effort: "", cacheKey: "harness-starter", messages: messages, native: native, tools: offered }, \p. match p { OpenAIText(t) => show1(t), _ => () })
+  if isClaude(s.model) then Claude.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, \p. match p { ClaudeText(t) => show1(t), _ => () })
+  else OpenAI.ask(to, { model: s.model, effort: s.effort, cacheKey: "harness-starter", messages: messages, native: native, tools: offered }, \p. match p { OpenAIText(t) => show1(t), _ => () })
 }
 
 -- ---- The loop ----
@@ -177,25 +193,54 @@ func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
   }
 }
 
+type Options = { said: string, resume: bool, helper: bool, list: bool, words: [string] }
+
+pure func options(words: [string], o: Options) -> Options = match words {
+  "-m" :: m :: rest => options(rest, { o | said: m }),
+  "--resume" :: rest => options(rest, { o | resume: true }),
+  "--helper" :: rest => { o | helper: true, words: rest },
+  "--models" :: _ => { o | list: true },
+  _ => { o | words: words }
+}
+
+func stop(why: string) -> () ! {IO} {
+  println(why)
+  exit(1)
+}
+
+-- The model that was asked for, or the session's, or the usual one.
+func choose(h: Harness, said: string, old: Option[Session]) -> Result[Choice, string] ! {FS, Env} = if said != "" then pick(said, named(h)) else match old {
+  Some(f) => Ok({ model: f.about.model, effort: f.about.effort }),
+  None => usual(h)
+}
+
+func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} = match keyFor(h, c.model) {
+  Err(e) => Err(e),
+  Ok(key) => if stringToInt(getEnvOr("HARNESS_CONTEXT", "1")) == None || startsWith(getEnvOr("HARNESS_CONTEXT", "1"), "-") then Err("HARNESS_CONTEXT must be a number of tokens") else Ok({
+    url: if isClaude(c.model) then "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1" else getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: ""
+  })
+}
+
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
-  let model = getEnvOr("HARNESS_MODEL", "")
-  let (url, keyName) = if isClaude(model) then ("${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1", "ANTHROPIC_API_KEY") else (getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "OPENAI_API_KEY")
-  let s = { url: url, key: getEnvOr(keyName, ""), model: model, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "" }
-  if model == "" || s.key == "" || s.limit < 1 then { println("Set HARNESS_MODEL to the model to use, and ${keyName}."); exit(1) }
-  else match getArgs() {
-    "--helper" :: words => {
-      let done = answer({ s | command: "" }, say(fresh(), Said(message("user", join(" ", words)))), 50)
-      println("${marker()}\n${lastWords(done)}")
-    },
-    "--resume" :: words => begin(s, true, words),
-    words => begin(s, false, words)
+  let h = models(getEnvOr("HOME", "."))
+  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), resume: false, helper: false, list: false, words: [] })
+  if o.list then forEachE(println, rows(available(h), "")) else match previous(o.resume) {
+    Err(e) => stop(e),
+    Ok(old) => match choose(h, o.said, old) {
+      Err(e) => stop(e),
+      Ok(c) => match setup(h, c) { Err(e) => stop(e), Ok(s) => begin(s, o, old, c) }
+    }
   }
 }
 
-func begin(s0: Setup, resume: bool, words: [string]) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} = match open(resume, s0.model) {
-  Err(e) => { println(e); exit(1) },
-  Ok((chat, path)) => {
-    let s = { s0 | session: path }
-    if words == [] then talk(s, chat) else { let _ = answer(s, say(chat, Said(message("user", join(" ", words)))), 50); () }
+func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
+  let asked = Said(message("user", join(" ", o.words)))
+  if o.helper then println("${marker()}\n${lastWords(answer({ s0 | command: "" }, say(fresh(), asked), 50))}") else match open(old, c) {
+    Err(e) => stop(e),
+    Ok((chat, path)) => {
+      let s = { s0 | session: path }
+      if o.words == [] then talk(s, chat) else { let _ = answer(s, say(chat, asked), 50); () }
+    }
   }
 }

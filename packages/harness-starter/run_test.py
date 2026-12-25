@@ -85,7 +85,7 @@ def run(request, tmp_path):
     return lambda *a, **k: play(request.param, tmp_path, *a, **k)
 
 
-def play(api, tmp_path, script, *words, stdin="", context="100000"):
+def play(api, tmp_path, script, *words, stdin="", context="100000", env=None, setup=lambda home: None):
     """`script` may be a function from a request to a reply. Otherwise each entry is one reply: say, tools as (name, arguments), status, end="nothing" for one cut short,
     or hold, the seconds the connection stays open after it.
     Gives back what each request held, as (kind, text), with the names of its tools, and the lines printed."""
@@ -116,13 +116,14 @@ def play(api, tmp_path, script, *words, stdin="", context="100000"):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    itself = tmp_path / "itself"
+    more, itself = env or {}, tmp_path / "itself"
     home = tmp_path / "home"  # so that sessions don't go to yours; only AILANG's downloads are shared
     for shared in (".ailang", ".cache"):
         (home / shared).parent.mkdir(exist_ok=True)
         if not (home / shared).is_symlink() and (pathlib.Path.home() / shared).exists():
             (home / shared).symlink_to(pathlib.Path.home() / shared)
-    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port)}
+    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port), **more}
+    setup(home)
     args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock", "--stream-allow-http", "--stream-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--"]
     itself.write_text(f"#!/bin/sh\nexec {shlex.join(map(str, args))} \"$@\"\n")  # for helpers; installed, it is harness-starter
@@ -280,3 +281,30 @@ def test_nothing_to_resume_and_no_room_to_save_are_said(run, tmp_path):
     file, = sessions(tmp_path)
     seen, lines = run([{"tools": [("bash", {"command": f"rm {file}; mkdir {file}"})]}, {"say": "still here"}], "--resume", "y")
     assert "could not save" in text(lines) and "still here" in text(lines)
+
+
+def test_a_short_name_a_fetched_key_and_the_sessions_model(run, request, tmp_path):
+    api = OpenAI if "openai" in request.node.name else Claude
+    name = "OPENAI_API_KEY" if api is OpenAI else "ANTHROPIC_API_KEY"
+
+    def mine(home):
+        (home / ".harness").mkdir(exist_ok=True)
+        (home / ".harness/models").write_text(f"model mine {api.model} high\nkey {name} echo k; echo ran >> {tmp_path}/ran\n")
+
+    bare = {"HARNESS_MODEL": "", name: ""}
+    script = [{"tools": [("bash", {"command": f"echo key=[${name}]"})]}, {"say": "ok"}]
+    seen, _ = run(script, "-m", "mine", "first", env=bare, setup=mine)
+    assert held(seen[1], "result") == ["key=[]\n[exit 0]"] and (tmp_path / "ran").read_text() == "ran\n"
+    about = json.loads(sessions(tmp_path)[0].read_text().splitlines()[0])
+    assert (about["model"], about["effort"]) == (api.model, "high") and "ran" not in sessions(tmp_path)[0].read_text()
+    seen, _ = run([{"say": "ok"}], "--resume", "second", env=bare)
+    assert held(seen[0], "user") == ["first", "second"] and len(sessions(tmp_path)) == 1
+
+
+def test_what_is_wrong_with_the_model_is_said(run, tmp_path):
+    bare = {"HARNESS_MODEL": "", "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": ""}
+    said = lambda *words, **env: text(run([], *words, env={**bare, **env})[1])
+    assert "no model called haku; the names are haiku, luna" in said("-m", "haku", "x")
+    assert "claude-haiku-5-5 needs ANTHROPIC_API_KEY; set it" in said("-m", "haiku", "x")
+    assert "no model can run yet" in said("x") and "must be a number" in said("-m", "haiku", "x", ANTHROPIC_API_KEY="k", HARNESS_CONTEXT="lots")
+    assert "(no key)" in said("--models").splitlines()[0] and not sessions(tmp_path)

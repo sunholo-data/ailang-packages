@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- `-m haiku` picks a model by a short name, and `--models` lists them, with `sunholo/model_choice`. Without either, the first one with a key is used.
+- `~/.harness/models` can hold names of your own, and a command that fetches a key.
+- `--resume` goes on with the session's own model.
+- `HARNESS_MODEL` still works. It must be a name on the list, or have a `-` or `:` in it.
+
 ## 0.5.0
 
 - Breaking only in that the program now also needs the `Clock` effect.

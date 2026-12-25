@@ -1,7 +1,8 @@
 # Harness starter
 
 A small coding agent for the terminal: a loop, three tools, helpers for parts of a job, streaming
-Markdown, a chat prompt, saved sessions and room for long conversations, in about 200 lines. It runs on Claude or OpenAI: the model's name decides which.
+Markdown, a chat prompt, saved sessions and room for long conversations, in about 250 lines. It runs on Claude or OpenAI: the model's name decides which.
+Your own names for models, and commands that fetch keys, go in `~/.harness/models`: see [`model_choice`](../model-choice).
 
 > [!WARNING]
 > It runs the model's commands and writes files without asking first.
@@ -9,8 +10,8 @@ Markdown, a chat prompt, saved sessions and room for long conversations, in abou
 ```sh
 ailang install sunholo/harness_starter
 export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY
-export HARNESS_MODEL=claude-haiku-5-5   # or gpt-6-luna
-harness-starter                         # chat
+harness-starter                         # chat, with the first model that has a key
+harness-starter -m luna                 # choose one; --models lists them
 harness-starter "fix the failing test"  # one job
 harness-starter --resume                # go on with the last one in this folder
 ```
