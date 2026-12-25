@@ -117,8 +117,13 @@ def play(api, tmp_path, script, *words, stdin="", context="100000"):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     itself = tmp_path / "itself"
-    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": os.environ["HOME"], "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port)}
-    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem", "--stream-allow-http", "--stream-allow-localhost",
+    home = tmp_path / "home"  # so that sessions don't go to yours; only AILANG's downloads are shared
+    for shared in (".ailang", ".cache"):
+        (home / shared).parent.mkdir(exist_ok=True)
+        if not (home / shared).is_symlink() and (pathlib.Path.home() / shared).exists():
+            (home / shared).symlink_to(pathlib.Path.home() / shared)
+    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port)}
+    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock", "--stream-allow-http", "--stream-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--"]
     itself.write_text(f"#!/bin/sh\nexec {shlex.join(map(str, args))} \"$@\"\n")  # for helpers; installed, it is harness-starter
     itself.chmod(0o755)
@@ -243,3 +248,35 @@ def test_helpers_do_parts_of_a_job_at_once(run, tmp_path):
 def test_a_wrong_task_call_is_answered(run):
     seen, _ = run([{"tools": [("task", {"tasks": []})]}, {"say": "ok"}], "go")
     assert held(seen[1], "result") == ["error: `tasks` is empty"]
+
+
+def sessions(tmp_path):
+    return sorted((tmp_path / "home/.harness/sessions").glob("*/*.jsonl"))
+
+
+def test_resume_goes_on_with_everything_once(run, tmp_path):
+    run([{"tools": [("bash", {"command": "echo one"}), ("bash", {"command": "echo two"})]}, {"say": "first done"}], "first")
+    file, = sessions(tmp_path)
+    before = file.read_text()
+    roles = [json.loads(line).get("role") for line in before.splitlines()]
+    assert [r for r in roles if r] == ["system", "user", "assistant", "tool", "tool", "assistant"]
+    seen, _ = run([{"say": "second done"}], "--resume", "second")
+    assert held(seen[0], "user") == ["first", "second"] and held(seen[0], "result") == ["one\n[exit 0]", "two\n[exit 0]"]
+    assert held(seen[0], "reasoning") == ["r1"] and sessions(tmp_path) == [file]
+    assert file.read_text().startswith(before) and file.read_text().count("first done") == 1
+
+
+def test_a_run_stopped_in_a_tool_can_go_on(run, tmp_path):
+    run([{"tools": [("bash", {"command": "echo kept"}), ("bash", {"command": "kill -9 $PPID; sleep 1"})]}], "first")
+    seen, _ = run([{"say": "ok"}], "--resume", "go on")
+    results = held(seen[0], "result")
+    assert len(results) == 2 and "kept\n[exit 0]" in results and any("the run stopped before this finished" in r for r in results) and held(seen[0], "user")[-1] == "go on"
+
+
+def test_nothing_to_resume_and_no_room_to_save_are_said(run, tmp_path):
+    seen, lines = run([], "--resume", "x")
+    assert seen == [] and "no session to resume" in text(lines)
+    run([{"say": "hi"}], "x")
+    file, = sessions(tmp_path)
+    seen, lines = run([{"tools": [("bash", {"command": f"rm {file}; mkdir {file}"})]}, {"say": "still here"}], "--resume", "y")
+    assert "could not save" in text(lines) and "still here" in text(lines)

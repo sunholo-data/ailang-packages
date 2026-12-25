@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Breaking only in that the program now also needs the `Clock` effect.
+- Conversations are saved as they happen, with `sunholo/sessions`. `--resume` goes on with the last one in the folder, also after a run that was stopped.
+
 ## 0.4.0
 
 - The model can hand parts of a job to helpers that work at once, with `sunholo/subagents`. Each is another run of this
