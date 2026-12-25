@@ -1,0 +1,78 @@
+module sunholo/subagents/task
+
+-- The tool a model calls to hand parts of a job to helpers. All of it is pure: pool.ail runs them.
+import std/ai (ToolSchema)
+import std/json (Json, decode, encode, getString, getArray, jo, ja, kv, js, jint)
+import std/list (map, filter, any, length as listLength)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (endsWith, join, length, trim)
+
+-- `model` is "" if the call names none.
+export type Task = { name: string, task: string, model: string } deriving (Eq)
+
+-- `most` is how many tasks one call may have. `models` are the names the model may choose from; none means it can't choose.
+export type Rules = { most: int, models: [string] }
+
+export type Outcome = { name: string, failed: bool, answer: string } deriving (Eq)
+
+pure func prop(kind: string, about: string) -> Json = jo([kv("type", js(kind)), kv("description", js(about))])
+
+export pure func tool(r: Rules) -> ToolSchema ! {}
+ensures { result.name == "task" }
+{
+  let choice = if r.models == [] then [] else [kv("model", jo([kv("type", js("string")), kv("enum", ja(map(js, r.models))), kv("description", js("Another model for this helper; leave out for the usual one"))]))]
+  let item = jo([
+    kv("type", js("object")),
+    kv("properties", jo([kv("name", prop("string", "One or two words, shown to the person")), kv("task", prop("string", "Everything the helper needs: it sees nothing of this conversation. Say what to do, which files, and what to answer"))] ++ choice)),
+    kv("required", ja([js("name"), js("task")]))
+  ])
+  {
+    name: "task",
+    description: "Hand parts of the job to helpers, which work at the same time in this folder with your tools. You get back only their final answers. Use it for parts that don't depend on each other, such as separate files or separate questions about a large codebase; do small or connected work yourself. Two helpers must never change the same file.",
+    parameters: encode(jo([
+      kv("type", js("object")),
+      kv("properties", jo([kv("tasks", jo([kv("type", js("array")), kv("items", item), kv("minItems", jint(1)), kv("maxItems", jint(r.most))]))])),
+      kv("required", ja([js("tasks")]))
+    ]))
+  }
+}
+
+pure func one(j: Json, n: int, r: Rules) -> Result[Task, string] {
+  let field = \k. trim(getOrElse(getString(j, k), ""))
+  let name = if field("name") == "" then "helper ${show(n)}" else field("name")
+  if field("task") == "" then Err("task ${show(n)} has no `task` text")
+  else if field("model") != "" && not any(\m. m == field("model"), r.models) then Err("task ${show(n)} asks for the model ${field("model")}; ${if r.models == [] then "leave `model` out" else "the choices are ${join(", ", r.models)}"}")
+  else Ok({ name: name, task: field("task"), model: field("model") })
+}
+
+pure func each(js: [Json], n: int, before: [Task], r: Rules) -> Result[[Task], string] = match js {
+  [] => Ok(before),
+  j :: rest => match one(j, n, r) {
+    Err(e) => Err(e),
+    -- Names tell helpers apart, so a second one gets a number.
+    Ok(t) => each(rest, n + 1, before ++ [if any(\b. b.name == t.name, before) then { t | name: "${t.name} ${show(n)}" } else t], r)
+  }
+}
+
+-- The tasks in a call's arguments, or what the model should be told is wrong with them. Nothing is run if one is wrong.
+export pure func parse(arguments: string, r: Rules) -> Result[[Task], string] ! {}
+ensures { match result { Ok(ts) => ts != [] && listLength(ts) <= r.most, Err(why) => why != "" } }
+= match decode(arguments) {
+  Err(_) => Err("the arguments are not valid JSON"),
+  Ok(j) => match getArray(j, "tasks") {
+    None => Err("`tasks` must be a list"),
+    Some([]) => Err("`tasks` is empty"),
+    Some(js) => if listLength(js) > r.most then Err("${show(listLength(js))} tasks are too many for one call; the most is ${show(r.most)}") else each(js, 1, [], r)
+  }
+}
+
+-- What the helper is told: its task, and who reads the answer.
+export pure func brief(t: Task) -> string ! {}
+ensures { endsWith(result, t.task) }
+= "You are a helper. Another agent gave you the task below and is waiting. Do only this task. Other helpers may be working in the same folder, so change only the files your task names. Your last message is all the other agent sees: make it short and complete, and say plainly if something failed or was not done.\n\n${t.task}"
+
+-- Every answer in one tool result.
+export pure func report(os: [Outcome]) -> string ! {}
+ensures { os == [] || length(result) > 0 }
+= join("\n\n", map(\o. "## ${o.name}${if o.failed then " (failed)" else ""}\n${if trim(o.answer) == "" then "(no answer)" else trim(o.answer)}", os))

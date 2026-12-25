@@ -8,7 +8,7 @@ import std/env (getArgs, getEnvOr)
 import std/fs (readFileResult, writeFileResult)
 import std/io (println, print, flush, readLineOpt, exit)
 import std/json (Json, decode, getString)
-import std/list (map, forEachE, foldlE, drop, length as listLength)
+import std/list (map, forEachE, foldlE, drop, dropWhile, last, length as listLength)
 import std/option (Some, None, getOrElse)
 import std/process (exec)
 import std/result (Result, Ok, Err)
@@ -20,11 +20,13 @@ import pkg/sunholo/anthropic_messages/client as Claude
 import pkg/sunholo/anthropic_messages/wire (Text as ClaudeText)
 import pkg/sunholo/openai_responses/client as OpenAI
 import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
+import pkg/sunholo/subagents/pool (runAll)
+import pkg/sunholo/subagents/task as Helpers (Rules, brief, parse, report, tool as helperTool)
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, limit: int }
+type Setup = { url: string, key: string, model: string, limit: int, command: string }
 type Chat = { log: [Entry], native: [Native] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -60,6 +62,21 @@ pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), ""
 
 pure func shorter(s: string) -> string = if length(s) <= 20000 then s else "${substring(s, 0, 20000)}\n[cut short]"
 
+-- ---- Helpers: parts of a job, each done by another run of this program ----
+
+pure func rules() -> Rules = { most: 4, models: [] }
+
+pure func marker() -> string = "--- answer ---"
+
+-- What a helper prints before the marker is for a person, so only the rest goes back to the model.
+func help(command: string, arguments: string) -> string ! {IO, FS, Process, Stream} = match parse(arguments, rules()) {
+  Err(e) => "error: ${e}",
+  Ok(ts) => {
+    let done = runAll(map(\t. { name: t.name, command: command, arguments: ["--helper", brief(t)] }, ts), 4, ".harness-helpers", \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
+    report(map(\e. { name: e.name, failed: e.code != 0, answer: join("\n", drop(1, dropWhile(\l. l != marker(), e.lines))) }, done))
+  }
+}
+
 -- ---- The screen ----
 
 pure func columns() -> int = 90
@@ -72,9 +89,9 @@ func show1(t: string) -> () ! {IO, SharedMem} {
   forEachE(println, drop(listLength(settled(standard(), before, columns())), settled(standard(), now, columns())))
 }
 
-func called(chat: Chat, c: ToolCall) -> Chat ! {IO, FS, Process} {
+func called(s: Setup, chat: Chat, c: ToolCall) -> Chat ! {IO, FS, Process, Stream} {
   println("${paint("36", "*")} ${c.name} ${dim(plain(substring(c.arguments, 0, if length(c.arguments) < 70 then length(c.arguments) else 70)))}")
-  let out = use(c, chat.log)
+  let out = if c.name == "task" && s.command != "" then help(s.command, c.arguments) else use(c, chat.log)
   forEachE(\r. println(dim("  ${r}")), firstRows(trim(out), 1, 4, columns() - 2))
   say(chat, Said(toolResult(c.id, shorter(out))))
 }
@@ -103,7 +120,7 @@ func room(s: Setup, chat: Chat, why: Why) -> (Chat, int) ! {IO} {
 func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Stream, SharedMem} = if steps == 0 then { println("Stopped after too many steps."); chat0 } else {
   let (chat, _) = room(s, chat0, Full)
   Memory.delete("reply")
-  let offered = if leftOut(chat.log) then tools() ++ [recallTool()] else tools()
+  let offered = tools() ++ (if s.command == "" then [] else [helperTool(rules())]) ++ (if leftOut(chat.log) then [recallTool()] else [])
   match think(s, sent(chat.log), chat.native, offered) {
     Err(t) => {
       println(t.why)
@@ -115,11 +132,13 @@ func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Strea
       let heard = say(say(chat, Counted(r.tokensIn + r.tokensOut)), Said({ message("assistant", r.content) | tool_calls: r.calls }))
       match r.calls {
         [] => if onlyNotes(heard.log) then answer(s, say(heard, goOn()), steps - 1) else heard,
-        first :: _ => answer(s, foldlE(called, { heard | native: { call: first.id, items: r.native } :: chat.native }, r.calls), steps - 1)
+        first :: _ => answer(s, foldlE(\c call. called(s, c, call), { heard | native: { call: first.id, items: r.native } :: chat.native }, r.calls), steps - 1)
       }
     }
   }
 }
+
+pure func lastWords(c: Chat) -> string = match last(sent(c.log)) { Some(m) => if m.role == "assistant" then m.content else "It ended without an answer.", None => "" }
 
 func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
   print("> ")
@@ -133,11 +152,15 @@ func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem} {
   let model = getEnvOr("HARNESS_MODEL", "")
   let (url, keyName) = if isClaude(model) then ("${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1", "ANTHROPIC_API_KEY") else (getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "OPENAI_API_KEY")
-  let s = { url: url, key: getEnvOr(keyName, ""), model: model, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000) }
+  let s = { url: url, key: getEnvOr(keyName, ""), model: model, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter") }
   let chat = { log: [Said(message("system", "You are a coding agent in a terminal. Do what is asked with the tools, check it, and answer briefly in Markdown."))], native: [] }
   if model == "" || s.key == "" || s.limit < 1 then { println("Set HARNESS_MODEL to the model to use, and ${keyName}."); exit(1) }
   else match getArgs() {
     [] => talk(s, chat),
+    "--helper" :: words => {
+      let done = answer({ s | command: "" }, say(chat, Said(message("user", join(" ", words)))), 50)
+      println("${marker()}\n${lastWords(done)}")
+    },
     words => { let _ = answer(s, say(chat, Said(message("user", join(" ", words)))), 50); () }
   }
 }
