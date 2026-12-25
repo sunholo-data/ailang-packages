@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- The model can hand parts of a job to helpers that work at once, with `sunholo/subagents`. Each is another run of this
+  program: `HARNESS_COMMAND` says how to start it, `harness-starter` if left out.
+
 ## 0.3.0
 
 - Runs on Claude too, with `sunholo/anthropic_messages`, when `HARNESS_MODEL` starts with `claude-`.

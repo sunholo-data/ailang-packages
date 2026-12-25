@@ -9,6 +9,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 | How it behaves | the system message in `main` |
 | How it looks | `show1`, `called` |
 | What happens when a conversation gets long | `room` |
+| Helpers for parts of a job | `help` and `rules`; take out the `task` tool in `answer` to have none. A copy with another name needs it in `HARNESS_COMMAND` |
 | When it stops | `answer`, and its limit of 50 steps |
 
 It has no saved sessions and no way to stop a reply.

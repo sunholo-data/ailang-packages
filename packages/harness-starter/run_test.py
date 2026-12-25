@@ -5,6 +5,7 @@
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import threading
 import time
@@ -85,7 +86,7 @@ def run(request, tmp_path):
 
 
 def play(api, tmp_path, script, *words, stdin="", context="100000"):
-    """Each entry of `script` is one reply: say, tools as (name, arguments), status, end="nothing" for one cut short,
+    """`script` may be a function from a request to a reply. Otherwise each entry is one reply: say, tools as (name, arguments), status, end="nothing" for one cut short,
     or hold, the seconds the connection stays open after it.
     Gives back what each request held, as (kind, text), with the names of its tools, and the lines printed."""
     seen = []
@@ -98,7 +99,7 @@ def play(api, tmp_path, script, *words, stdin="", context="100000"):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert self.path == api.path and api.key in (self.headers["Authorization"], self.headers["x-api-key"])
             seen.append((list(api.read(request)), [t["name"] for t in request["tools"]]))
-            turn = script[len(seen) - 1]
+            turn = script(*seen[-1]) if callable(script) else script[len(seen) - 1]
             if "status" in turn:
                 parts = [json.dumps({"error": {"message": turn["say"]}}).encode()]
             else:
@@ -115,9 +116,13 @@ def play(api, tmp_path, script, *words, stdin="", context="100000"):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port)}
+    itself = tmp_path / "itself"
+    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": os.environ["HOME"], "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port)}
     args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem", "--stream-allow-http", "--stream-allow-localhost",
-            "--no-print", "--entry", "main", HERE / "main.ail", "--", *words]
+            "--no-print", "--entry", "main", HERE / "main.ail", "--"]
+    itself.write_text(f"#!/bin/sh\nexec {shlex.join(map(str, args))} \"$@\"\n")  # for helpers; installed, it is harness-starter
+    itself.chmod(0o755)
+    args += words
     p = subprocess.Popen(args, cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     threading.Thread(target=p.stderr.read, daemon=True).start()
     p.stdin.write(stdin.encode())
@@ -206,3 +211,35 @@ def test_a_finished_reply_does_not_wait_for_the_server_to_hang_up(run):
     began = time.time()
     _, lines = run([{"say": "done", "hold": 40}], "go")
     assert "done" in text(lines) and time.time() - began < 30
+
+
+def test_helpers_do_parts_of_a_job_at_once(run, tmp_path):
+    tasks = [{"name": n, "task": f"make {n}"} for n in "abc"]
+    now, most = [0], [0]
+
+    def model(said, tools):
+        first = next(t for k, t in said if k == "user")
+        results = [t for k, t in said if k == "result"]
+        if not first.startswith("You are a helper"):
+            return {"say": "all done"} if results else {"tools": [("task", {"tasks": tasks})]}
+        assert "task" not in tools
+        name = first[-1]
+        if not results:
+            return {"tools": [("write", {"path": name, "content": name})]}
+        now[0] += 1
+        most[0] = max(most[0], now[0])
+        end = time.time() + 10
+        while most[0] < 3 and time.time() < end:  # until all three are here, however slowly they start
+            time.sleep(0.05)
+        now[0] -= 1
+        return {"status": 400, "say": "no more"} if name == "c" else {"say": f"made {name}\n\nand checked it"}
+
+    seen, lines = run(model, "go")
+    assert [(tmp_path / n).read_text() for n in "abc"] == ["a", "b", "c"] and most[0] == 3
+    assert held(seen[-1], "result") == ["## a\nmade a\n\nand checked it\n\n## b\nmade b\n\nand checked it\n\n## c\nIt ended without an answer."]
+    assert "all done" in text(lines) and "a is done" in text(lines) and not list(tmp_path.glob(".harness*"))
+
+
+def test_a_wrong_task_call_is_answered(run):
+    seen, _ = run([{"tools": [("task", {"tasks": []})]}, {"say": "ok"}], "go")
+    assert held(seen[1], "result") == ["error: `tasks` is empty"]

@@ -1,7 +1,7 @@
 # Harness starter
 
-A small coding agent for the terminal: a loop, three tools, streaming Markdown, a chat prompt and room for long
-conversations, in about 150 lines. It runs on Claude or OpenAI: the model's name decides which.
+A small coding agent for the terminal: a loop, three tools, helpers for parts of a job, streaming
+Markdown, a chat prompt and room for long conversations, in about 170 lines. It runs on Claude or OpenAI: the model's name decides which.
 
 > [!WARNING]
 > It runs the model's commands and writes files without asking first.
