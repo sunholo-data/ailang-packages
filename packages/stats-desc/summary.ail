@@ -1,0 +1,346 @@
+-- Pure univariate descriptive statistics and histograms over Array[float].
+--
+-- All functions are pure (! {}) and total on invalid/empty inputs (returning None).
+-- Variance uses a compensated two-pass algorithm to preserve accuracy under large offsets.
+module sunholo/stats_desc/summary
+
+import std/array (fromList, get, length)
+import std/list (reverse, sortBy)
+import std/math (absFloat, floatToInt, floor, intToFloat, maxInt, minInt, sqrt)
+import std/option (None, Option, Some)
+
+export type HistBin = {
+  lo: float,
+  hi: float,
+  count: int
+} deriving (Eq)
+
+export type Summary = {
+  count: int,
+  mean: float,
+  variance: float,
+  stdDev: float,
+  sampleVariance: Option[float],
+  sampleStdDev: Option[float],
+  min: float,
+  q25: float,
+  median: float,
+  q75: float,
+  max: float,
+  iqr: float,
+  skewness: Option[float],
+  kurtosis: Option[float]
+} deriving (Eq)
+
+-- Pure scalar helper: non-negative variance clamping for tiny floating-point roundoff.
+export pure func nonNegVar(v: float) -> float
+  ensures { result >= 0.0 }
+{
+  if v < 0.0 then 0.0 else v
+}
+
+-- Pure scalar helper: clamp an index into [0, numBins - 1].
+export pure func clampBinIndex(idx: int, numBins: int) -> int
+  requires { numBins > 0 }
+  ensures { result >= 0, result < numBins }
+{
+  if idx < 0 then 0 else if idx >= numBins then numBins - 1 else idx
+}
+
+-- Internal check for finite floats without std/math.isFinite (IEEE-754: x - x == 0.0).
+pure func isFin(x: float) -> bool = (x - x) == 0.0
+
+pure func cmpFloat(a: float, b: float) -> int =
+  if a < b then -1 else if a > b then 1 else 0
+
+pure func arrayToListLoop(xs: Array[float], i: int, n: int, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else arrayToListLoop(xs, i + 1, n, get(xs, i) :: acc)
+
+pure func sortedArray(xs: Array[float]) -> Array[float] =
+  fromList(sortBy(cmpFloat, arrayToListLoop(xs, 0, length(xs), [])))
+
+pure func sumLoop(xs: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else sumLoop(xs, i + 1, n, acc + get(xs, i))
+
+-- Arithmetic mean of a non-empty Array[float].
+export pure func mean(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0, None => length(xs) == 0 } }
+{
+  let n = length(xs)
+  if n == 0 then None
+  else Some(sumLoop(xs, 0, n, 0.0) / intToFloat(n))
+}
+
+pure func weightedLoop(xs: Array[float], ws: Array[float], i: int, n: int, wSum: float, xwSum: float) -> Option[float] =
+  if i >= n then
+    if wSum > 0.0 then Some(xwSum / wSum) else None
+  else {
+    let w = get(ws, i)
+    if w != w || w < 0.0 then None
+    else weightedLoop(xs, ws, i + 1, n, wSum + w, xwSum + get(xs, i) * w)
+  }
+
+-- Weighted mean with non-negative weights summing to > 0.
+-- Returns None on empty arrays, length mismatch, negative/NaN weight, or zero total weight.
+export pure func weightedMean(xs: Array[float], ws: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0 && length(xs) == length(ws), None => true } }
+{
+  let n = length(xs)
+  if n == 0 || n != length(ws) then None
+  else weightedLoop(xs, ws, 0, n, 0.0, 0.0)
+}
+
+-- Compensated two-pass central moments: returns (m2, m3, m4) divided by n.
+pure func centralMomentsLoop(xs: Array[float], i: int, n: int, m: float, s1: float, s2: float, s3: float, s4: float) -> (float, float, float, float) =
+  if i >= n then (s1, s2, s3, s4)
+  else {
+    let d = get(xs, i) - m
+    let d2 = d * d
+    centralMomentsLoop(xs, i + 1, n, m, s1 + d, s2 + d2, s3 + d2 * d, s4 + d2 * d2)
+  }
+
+pure func compensatedSS(xs: Array[float], m: float) -> float {
+  let n = length(xs)
+  let (s1, s2, _, _) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
+  nonNegVar(s2 - (s1 * s1) / intToFloat(n))
+}
+
+-- Population variance (divides by N). Returns None on empty input.
+export pure func variance(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
+{
+  let n = length(xs)
+  if n == 0 then None
+  else {
+    let m = sumLoop(xs, 0, n, 0.0) / intToFloat(n)
+    Some(nonNegVar(compensatedSS(xs, m) / intToFloat(n)))
+  }
+}
+
+-- Unbiased sample variance with Bessel's correction (divides by N - 1).
+-- Returns None when length(xs) < 2.
+export pure func sampleVariance(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && length(xs) >= 2, None => length(xs) < 2 } }
+{
+  let n = length(xs)
+  if n < 2 then None
+  else {
+    let m = sumLoop(xs, 0, n, 0.0) / intToFloat(n)
+    Some(nonNegVar(compensatedSS(xs, m) / intToFloat(n - 1)))
+  }
+}
+
+-- Population standard deviation (sqrt of population variance).
+export pure func stdDev(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
+{
+  match variance(xs) {
+    None => None,
+    Some(v) => Some(sqrt(v))
+  }
+}
+
+-- Sample standard deviation (sqrt of sample variance). Returns None for N < 2.
+export pure func sampleStdDev(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && length(xs) >= 2, None => length(xs) < 2 } }
+{
+  match sampleVariance(xs) {
+    None => None,
+    Some(v) => Some(sqrt(v))
+  }
+}
+
+-- Population Fisher-Pearson skewness: m3 / m2^(3/2).
+-- Returns None on empty input or zero variance.
+export pure func skewness(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0, None => true } }
+{
+  let n = length(xs)
+  if n == 0 then None
+  else {
+    let nf = intToFloat(n)
+    let m = sumLoop(xs, 0, n, 0.0) / nf
+    let (s1, s2, s3, _) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
+    let m2 = nonNegVar((s2 - (s1 * s1) / nf) / nf)
+    if m2 <= 0.0 then None
+    else Some((s3 / nf) / (m2 * sqrt(m2)))
+  }
+}
+
+-- Adjusted Fisher-Pearson sample skewness (G1, matches scipy.stats.skew(bias=False) / pandas).
+-- Returns None when N < 3 or zero variance.
+export pure func sampleSkewness(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) >= 3, None => true } }
+{
+  let n = length(xs)
+  if n < 3 then None
+  else match skewness(xs) {
+    None => None,
+    Some(g1) => {
+      let nf = intToFloat(n)
+      Some(sqrt(nf * (nf - 1.0)) / (nf - 2.0) * g1)
+    }
+  }
+}
+
+-- Population excess kurtosis: m4 / m2^2 - 3.0 (normal distribution has excess kurtosis 0.0).
+-- Returns None on empty input or zero variance.
+export pure func kurtosis(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0, None => true } }
+{
+  let n = length(xs)
+  if n == 0 then None
+  else {
+    let nf = intToFloat(n)
+    let m = sumLoop(xs, 0, n, 0.0) / nf
+    let (s1, s2, _, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
+    let m2 = nonNegVar((s2 - (s1 * s1) / nf) / nf)
+    if m2 <= 0.0 then None
+    else Some((s4 / nf) / (m2 * m2) - 3.0)
+  }
+}
+
+pure func quantileSorted(sorted: Array[float], q: float) -> float {
+  let n = length(sorted)
+  if n == 1 then get(sorted, 0)
+  else {
+    let pos = q * intToFloat(n - 1)
+    let lo = clampBinIndex(floatToInt(floor(pos)), n)
+    let hi = minInt(lo + 1, n - 1)
+    let frac = pos - intToFloat(lo)
+    let vlo = get(sorted, lo)
+    vlo + frac * (get(sorted, hi) - vlo)
+  }
+}
+
+-- Sample quantile using Type 7 linear interpolation (matches NumPy, R type=7, std/numeric).
+-- Returns None if xs is empty or q is outside [0.0, 1.0] (or NaN).
+export pure func quantile(xs: Array[float], q: float) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0 && q >= 0.0 && q <= 1.0, None => true } }
+{
+  if length(xs) == 0 || q != q || q < 0.0 || q > 1.0 then None
+  else Some(quantileSorted(sortedArray(xs), q))
+}
+
+-- Sample median (50th percentile via Type 7 quantile).
+export pure func median(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0, None => length(xs) == 0 } }
+{
+  quantile(xs, 0.5)
+}
+
+-- Interquartile range: Q3 - Q1 (75th percentile minus 25th percentile).
+export pure func iqr(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
+{
+  if length(xs) == 0 then None
+  else {
+    let sorted = sortedArray(xs)
+    let q75 = quantileSorted(sorted, 0.75)
+    let q25 = quantileSorted(sorted, 0.25)
+    Some(nonNegVar(q75 - q25))
+  }
+}
+
+pure func absDevsLoop(xs: Array[float], i: int, n: int, med: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else absDevsLoop(xs, i + 1, n, med, absFloat(get(xs, i) - med) :: acc)
+
+-- Unscaled median absolute deviation: median(|x_i - median(x)|).
+-- Matches scipy.stats.median_abs_deviation(scale=1.0) and R mad(..., constant=1).
+export pure func mad(xs: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
+{
+  match median(xs) {
+    None => None,
+    Some(med) => {
+      let devs = fromList(absDevsLoop(xs, 0, length(xs), med, []))
+      median(devs)
+    }
+  }
+}
+
+-- Assign each element of xs into a bin index in [0, numBins - 1].
+-- Builds HistBin counts in O(n) via sorted order (avoiding O(n * bins) or COW O(n^2) updates).
+pure func buildHistBins(sorted: Array[float], lo: float, width: float, binIdx: int, numBins: int, pos: int, n: int, acc: [HistBin]) -> [HistBin] =
+  if binIdx >= numBins then reverse(acc)
+  else {
+    let binLo = lo + intToFloat(binIdx) * width
+    let binHi = lo + intToFloat(binIdx + 1) * width
+    let nextPos = advanceBinPos(sorted, pos, n, lo, width, binIdx, numBins)
+    let bin = { lo: binLo, hi: binHi, count: nextPos - pos }
+    buildHistBins(sorted, lo, width, binIdx + 1, numBins, nextPos, n, bin :: acc)
+  }
+
+pure func advanceBinPos(sorted: Array[float], pos: int, n: int, lo: float, width: float, binIdx: int, numBins: int) -> int =
+  if pos >= n then n
+  else {
+    let b = clampBinIndex(floatToInt(floor((get(sorted, pos) - lo) / width)), numBins)
+    if b <= binIdx then advanceBinPos(sorted, pos + 1, n, lo, width, binIdx, numBins)
+    else pos
+  }
+
+-- Equal-width histogram bins matching numpy.histogram edge semantics:
+-- - If min == max (constant array), expands range to [min - 0.5, max + 0.5].
+-- - Upper endpoint x == max is included in the last bin.
+-- Returns None if xs is empty, numBins <= 0, or input contains non-finite values.
+export pure func histogramBins(xs: Array[float], numBins: int) -> Option[Array[HistBin]]
+  ensures { match result { Some(bs) => length(bs) == numBins && numBins > 0 && length(xs) > 0, None => true } }
+{
+  let n = length(xs)
+  if n == 0 || numBins <= 0 then None
+  else {
+    let sorted = sortedArray(xs)
+    let rawLo = get(sorted, 0)
+    let rawHi = get(sorted, n - 1)
+    if not (isFin(rawLo) && isFin(rawHi)) then None
+    else {
+      let lo = if rawLo == rawHi then rawLo - 0.5 else rawLo
+      let hi = if rawLo == rawHi then rawHi + 0.5 else rawHi
+      let width = (hi - lo) / intToFloat(numBins)
+      Some(fromList(buildHistBins(sorted, lo, width, 0, numBins, 0, n, [])))
+    }
+  }
+}
+
+-- Compute a full descriptive summary record for xs.
+-- Returns None on empty input. Uses Option for quantities undefined at N == 1 or zero variance.
+export pure func describe(xs: Array[float]) -> Option[Summary]
+  ensures { match result { Some(s) => s.count == length(xs) && s.count > 0 && s.min <= s.max && s.variance >= 0.0 && s.stdDev >= 0.0 && s.iqr >= 0.0, None => length(xs) == 0 } }
+{
+  let n = length(xs)
+  if n == 0 then None
+  else {
+    let nf = intToFloat(n)
+    let m = sumLoop(xs, 0, n, 0.0) / nf
+    let (s1, s2, s3, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
+    let ss = nonNegVar(s2 - (s1 * s1) / nf)
+    let vPop = nonNegVar(ss / nf)
+    let vSamp = if n >= 2 then Some(nonNegVar(ss / intToFloat(n - 1))) else None
+    let sdSamp = match vSamp { Some(v) => Some(sqrt(v)), None => None }
+    let sk = if vPop > 0.0 then Some((s3 / nf) / (vPop * sqrt(vPop))) else None
+    let ku = if vPop > 0.0 then Some((s4 / nf) / (vPop * vPop) - 3.0) else None
+    let sorted = sortedArray(xs)
+    let q25 = quantileSorted(sorted, 0.25)
+    let med = quantileSorted(sorted, 0.5)
+    let q75 = quantileSorted(sorted, 0.75)
+    Some({
+      count: n,
+      mean: m,
+      variance: vPop,
+      stdDev: sqrt(vPop),
+      sampleVariance: vSamp,
+      sampleStdDev: sdSamp,
+      min: get(sorted, 0),
+      q25: q25,
+      median: med,
+      q75: q75,
+      max: get(sorted, n - 1),
+      iqr: nonNegVar(q75 - q25),
+      skewness: sk,
+      kurtosis: ku
+    })
+  }
+}

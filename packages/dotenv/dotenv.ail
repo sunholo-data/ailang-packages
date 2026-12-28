@@ -1,0 +1,199 @@
+-- Pure .env parser and serializer (zero FS/Env effects).
+-- Supports comments (#), blank lines, `export KEY=VAL`, unquoted/single/double quotes,
+-- escape sequences in double-quoted values (\n, \r, \t, \\, \"), and inline comments.
+module sunholo/dotenv/dotenv
+
+import std/list (length as listLen, reverse)
+import std/map (fromList as mapFromList)
+import std/result (Err, Ok, Result)
+import std/string (charAt, find, join as strJoin, length, replace, split as strSplit, startsWith, substring, trim)
+
+export type DotenvError = {
+  line: int,
+  message: string
+} deriving (Eq)
+
+-- Format a structured DotenvError as a human-readable string.
+export pure func formatError(err: DotenvError) -> string
+  ensures { length(result) > 0 }
+{
+  "line ${show(err.line)}: ${err.message}"
+}
+
+pure func isWs(ch: string) -> bool = ch == " " || ch == "\t" || ch == "\r"
+
+pure func trimLeft(s: string) -> string =
+  if length(s) > 0 && isWs(charAt(s, 0)) then trimLeft(substring(s, 1, length(s)))
+  else s
+
+pure func isKeyChar(ch: string) -> bool =
+  (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "_" || ch == "." || ch == "-"
+
+pure func validKey(k: string) -> bool {
+  let n = length(k)
+  if n == 0 then false
+  else validKeyLoop(k, 0, n)
+}
+
+pure func validKeyLoop(k: string, i: int, n: int) -> bool =
+  if i >= n then true
+  else if isKeyChar(charAt(k, i)) then validKeyLoop(k, i + 1, n)
+  else false
+
+pure func parseDoubleQuoted(s: string, i: int, lineNo: int, acc: [string]) -> Result[string, DotenvError] {
+  let n = length(s)
+  if i >= n then Err({ line: lineNo, message: "unterminated double-quoted value" })
+  else {
+    let ch = charAt(s, i)
+    if ch == "\"" then {
+      let rest = trim(substring(s, i + 1, n))
+      if rest == "" || startsWith(rest, "#") then Ok(strJoin("", reverse(acc)))
+      else Err({ line: lineNo, message: "unexpected trailing characters after closing quote" })
+    } else if ch == "\\" && i + 1 < n then {
+      let esc = charAt(s, i + 1)
+      let decoded =
+        if esc == "n" then "\n"
+        else if esc == "r" then "\r"
+        else if esc == "t" then "\t"
+        else if esc == "\\" then "\\"
+        else if esc == "\"" then "\""
+        else esc
+      parseDoubleQuoted(s, i + 2, lineNo, decoded :: acc)
+    } else
+      parseDoubleQuoted(s, i + 1, lineNo, ch :: acc)
+  }
+}
+
+pure func parseSingleQuoted(s: string, i: int, lineNo: int, acc: [string]) -> Result[string, DotenvError] {
+  let n = length(s)
+  if i >= n then Err({ line: lineNo, message: "unterminated single-quoted value" })
+  else {
+    let ch = charAt(s, i)
+    if ch == "'" then {
+      let rest = trim(substring(s, i + 1, n))
+      if rest == "" || startsWith(rest, "#") then Ok(strJoin("", reverse(acc)))
+      else Err({ line: lineNo, message: "unexpected trailing characters after closing quote" })
+    } else
+      parseSingleQuoted(s, i + 1, lineNo, ch :: acc)
+  }
+}
+
+-- Strip inline `# comment` only when preceded by whitespace.
+pure func stripInlineComment(s: string, i: int) -> string {
+  let n = length(s)
+  if i >= n then trim(s)
+  else if charAt(s, i) == "#" && (i == 0 || isWs(charAt(s, i - 1))) then
+    trim(substring(s, 0, i))
+  else
+    stripInlineComment(s, i + 1)
+}
+
+@allow_empty_ok("empty env var value (KEY=) is valid in .env syntax")
+pure func parseValue(raw: string, lineNo: int) -> Result[string, DotenvError] {
+  let s = trimLeft(raw)
+  if s == "" then Ok("")
+  else if startsWith(s, "\"") then parseDoubleQuoted(s, 1, lineNo, [])
+  else if startsWith(s, "'") then parseSingleQuoted(s, 1, lineNo, [])
+  else Ok(stripInlineComment(s, 0))
+}
+
+pure func parseLine(line: string, lineNo: int) -> Result[(string, string), DotenvError] {
+  let stripped = trim(line)
+  let body = if startsWith(stripped, "export ") then trim(substring(stripped, 7, length(stripped))) else stripped
+  let eqIdx = find(body, "=")
+  if eqIdx < 0 then Err({ line: lineNo, message: "missing '=' in assignment" })
+  else {
+    let key = trim(substring(body, 0, eqIdx))
+    if not validKey(key) then Err({ line: lineNo, message: "invalid key '${key}'" })
+    else {
+      let rawVal = substring(body, eqIdx + 1, length(body))
+      match parseValue(rawVal, lineNo) {
+        Ok(val) => Ok((key, val)),
+        Err(e) => Err(e)
+      }
+    }
+  }
+}
+
+pure func splitRawLines(text: string) -> [string] =
+  if text == "" then []
+  else mapStripCR(strSplit(text, "\n"), [])
+
+pure func mapStripCR(xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => reverse(acc),
+    l :: rest => {
+      let n = length(l)
+      let clean = if n > 0 && charAt(l, n - 1) == "\r" then substring(l, 0, n - 1) else l
+      mapStripCR(rest, clean :: acc)
+    }
+  }
+
+pure func parseLinesLoop(lines: [string], lineNo: int, acc: [(string, string)]) -> Result[[(string, string)], DotenvError] =
+  match lines {
+    [] => Ok(reverse(acc)),
+    raw :: rest => {
+      let t = trim(raw)
+      if t == "" || startsWith(t, "#") then
+        parseLinesLoop(rest, lineNo + 1, acc)
+      else match parseLine(raw, lineNo) {
+        Ok(pair) => parseLinesLoop(rest, lineNo + 1, pair :: acc),
+        Err(e) => Err(e)
+      }
+    }
+  }
+
+-- Parse `.env` text into ordered `(key, value)` pairs preserving source order.
+export pure func parseDotenv(text: string) -> Result[[(string, string)], DotenvError]
+  ensures { match result { Ok(_) => true, Err(e) => e.line >= 1 } }
+{
+  parseLinesLoop(splitRawLines(text), 1, [])
+}
+
+-- Parse `.env` text into a `Map[string, string]` (last duplicate key wins).
+export pure func parseDotenvMap(text: string) -> Result[Map[string, string], DotenvError]
+  ensures { match result { Ok(_) => true, Err(e) => e.line >= 1 } }
+{
+  match parseDotenv(text) {
+    Ok(pairs) => Ok(mapFromList(pairs)),
+    Err(e) => Err(e)
+  }
+}
+
+pure func needsQuotes(v: string) -> bool =
+  v == ""
+    || find(v, " ") >= 0
+    || find(v, "\t") >= 0
+    || find(v, "\n") >= 0
+    || find(v, "\r") >= 0
+    || find(v, "#") >= 0
+    || find(v, "\"") >= 0
+    || find(v, "'") >= 0
+    || find(v, "\\") >= 0
+
+pure func escapeDouble(v: string) -> string {
+  let s1 = replace(v, "\\", "\\\\")
+  let s2 = replace(s1, "\"", "\\\"")
+  let s3 = replace(s2, "\n", "\\n")
+  let s4 = replace(s3, "\r", "\\r")
+  replace(s4, "\t", "\\t")
+}
+
+-- Format ordered `(key, value)` pairs as canonical `.env` lines (LF-terminated).
+export pure func formatDotenv(pairs: [(string, string)]) -> string
+  ensures { if listLen(pairs) == 0 then result == "" else true }
+{
+  match pairs {
+    [] => "",
+    _ => strJoin("\n", formatPairsLoop(pairs, []))
+  }
+}
+
+pure func formatPairsLoop(pairs: [(string, string)], acc: [string]) -> [string] =
+  match pairs {
+    [] => reverse(acc),
+    (k, v) :: rest => {
+      let encoded = if needsQuotes(v) then "\"${escapeDouble(v)}\"" else v
+      formatPairsLoop(rest, "${k}=${encoded}" :: acc)
+    }
+  }

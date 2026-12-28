@@ -1,0 +1,340 @@
+-- Composable pure JSON decoder and validator combinators with full error accumulation.
+--
+-- Zero effects (! {}), zero external package dependencies.
+-- Every failing combinator returns Result[a, [DecodeError]] with structured JSON paths.
+
+module sunholo/decode/decode
+
+import std/json (Json, JNull, JBool, JInt, JNumber, JString, JArray, JObject, get)
+import std/list (any, foldl, length as listLength, map, nth, reverse)
+import std/math (floatToInt, intToFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join, length, startsWith, trim)
+
+-- Structured decode/validation failure with JSON path context.
+export type DecodeError = {
+  path: string,
+  expected: string,
+  actual: string,
+  message: string
+} deriving (Eq)
+
+-- Maximum IEEE-754 float64 exact consecutive integer magnitude (2^53 - 1).
+pure func maxSafeFloatInt() -> float = 9007199254740991.0
+
+pure func jsonTypeName(j: Json) -> string =
+  match j {
+    JNull => "null",
+    JBool(_) => "bool",
+    JInt(_) => "int",
+    JNumber(_) => "float",
+    JString(_) => "string",
+    JArray(_) => "array",
+    JObject(_) => "object"
+  }
+
+pure func isNanFloat(x: float) -> bool = x != x
+
+-- Construct a DecodeError record.
+export pure func makeError(path: string, expected: string, actual: string, message: string) -> DecodeError ! {}
+ensures { result.path == path && result.expected == expected && result.actual == actual && result.message == message } =
+  { path: path, expected: expected, actual: actual, message: message }
+
+-- Prepend a field or index segment to every error path in a list.
+pure func joinPath(prefix: string, suffix: string) -> string =
+  if prefix == "" then suffix
+  else if suffix == "" then prefix
+  else if startsWith(suffix, "[") then "${prefix}${suffix}"
+  else "${prefix}.${suffix}"
+
+export pure func prefixErrors(prefix: string, errs: [DecodeError]) -> [DecodeError] ! {}
+ensures { listLength(result) == listLength(errs) } =
+  map(\e. { e | path: joinPath(prefix, e.path) }, errs)
+
+-- Format a single DecodeError as a human-readable line.
+export pure func formatError(err: DecodeError) -> string ! {}
+ensures { length(result) > 0 } =
+  let where = if err.path == "" then "<root>" else err.path
+  in "${where}: ${err.message} (expected ${err.expected}, got ${err.actual})"
+
+-- Format a list of DecodeErrors as newline-separated lines.
+export pure func formatErrors(errs: [DecodeError]) -> string ! {}
+ensures { match errs { [] => result == "", _ => length(result) > 0 } } =
+  join("\n", map(formatError, errs))
+
+-- ── Primitive Decoders ──────────────────────────────────────────────────────
+
+export pure func decodeString(j: Json) -> Result[string, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) == 1 } } =
+  match j {
+    JString(s) => Ok(s),
+    other => Err([makeError("", "string", jsonTypeName(other), "expected string")])
+  }
+
+-- Decode an integer from JInt or an integral JNumber.
+export pure func decodeInt(j: Json) -> Result[int, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) == 1 } } =
+  match j {
+    JInt(n) => Ok(n),
+    JNumber(x) =>
+      if isNanFloat(x) then Err([makeError("", "int", "NaN", "expected integer")])
+      else {
+        let n = floatToInt(x)
+        if intToFloat(n) == x then Ok(n)
+        else Err([makeError("", "int", "float", "expected integer, got non-integer float")])
+      },
+    other => Err([makeError("", "int", jsonTypeName(other), "expected integer")])
+  }
+
+-- Strict exact integer decoder: accepts JInt unconditionally and accepts JNumber only
+-- when integral and within IEEE-754 exact safe integer range [-(2^53-1), 2^53-1].
+export pure func decodeExactInt(j: Json) -> Result[int, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) == 1 } } =
+  match j {
+    JInt(n) => Ok(n),
+    JNumber(x) =>
+      if isNanFloat(x) then Err([makeError("", "exact int", "NaN", "expected exact integer")])
+      else if x > maxSafeFloatInt() || x < (0.0 - maxSafeFloatInt()) then
+        Err([makeError("", "exact int", "float (precision loss)", "float magnitude exceeds exact 53-bit integer range")])
+      else {
+        let n = floatToInt(x)
+        if intToFloat(n) == x then Ok(n)
+        else Err([makeError("", "exact int", "float", "expected exact integer, got fractional float")])
+      },
+    other => Err([makeError("", "exact int", jsonTypeName(other), "expected exact integer")])
+  }
+
+-- Decode a float from JNumber or JInt.
+export pure func decodeFloat(j: Json) -> Result[float, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) == 1 } } =
+  match j {
+    JNumber(x) => Ok(x),
+    JInt(n) => Ok(intToFloat(n)),
+    other => Err([makeError("", "float", jsonTypeName(other), "expected float")])
+  }
+
+export pure func decodeBool(j: Json) -> Result[bool, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) == 1 } } =
+  match j {
+    JBool(b) => Ok(b),
+    other => Err([makeError("", "bool", jsonTypeName(other), "expected boolean")])
+  }
+
+export pure func decodeNull(j: Json) -> Result[(), [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) == 1 } } =
+  match j {
+    JNull => Ok(()),
+    other => Err([makeError("", "null", jsonTypeName(other), "expected null")])
+  }
+
+-- Decode a string that must belong to the allowed enum values.
+export pure func decodeEnum(allowed: [string], j: Json) -> Result[string, [DecodeError]] ! {}
+ensures { match result { Ok(s) => any(\a. a == s, allowed), Err(es) => listLength(es) == 1 } } =
+  match decodeString(j) {
+    Err(es) => Err(es),
+    Ok(s) => oneOfStrings(allowed, s)
+  }
+
+-- ── Structural Combinators ──────────────────────────────────────────────────
+
+-- Decode a required object field, prefixing any errors with the field name.
+export pure func field[a](name: string, dec: (Json -> Result[a, [DecodeError]]), j: Json) -> Result[a, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  match j {
+    JObject(_) =>
+      match get(j, name) {
+        None => Err([makeError(name, "present", "missing", "missing required field")]),
+        Some(v) =>
+          match dec(v) {
+            Ok(x) => Ok(x),
+            Err(es) => Err(prefixErrors(name, es))
+          }
+      },
+    other => Err([makeError(name, "object", jsonTypeName(other), "expected object for field access")])
+  }
+
+-- Decode an optional object field (missing or JNull -> Ok(None)).
+export pure func optionalField[a](name: string, dec: (Json -> Result[a, [DecodeError]]), j: Json) -> Result[Option[a], [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  match j {
+    JObject(_) =>
+      match get(j, name) {
+        None => Ok(None),
+        Some(JNull) => Ok(None),
+        Some(v) =>
+          match dec(v) {
+            Ok(x) => Ok(Some(x)),
+            Err(es) => Err(prefixErrors(name, es))
+          }
+      },
+    other => Err([makeError(name, "object", jsonTypeName(other), "expected object for optional field access")])
+  }
+
+-- Decode an object field with a fallback value when missing or JNull.
+export pure func fieldWithDefault[a](name: string, fallback: a, dec: (Json -> Result[a, [DecodeError]]), j: Json) -> Result[a, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  match optionalField(name, dec, j) {
+    Err(es) => Err(es),
+    Ok(None) => Ok(fallback),
+    Ok(Some(v)) => Ok(v)
+  }
+
+-- Decode element at index idx of a JSON array.
+export pure func atIndex[a](idx: int, dec: (Json -> Result[a, [DecodeError]]), j: Json) -> Result[a, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  let seg = "[${show(idx)}]"
+  in match j {
+       JArray(items) =>
+         if idx < 0 then Err([makeError(seg, "non-negative index", show(idx), "index out of bounds")])
+         else match nth(items, idx) {
+           None => Err([makeError(seg, "element", "missing", "index out of bounds")]),
+           Some(v) =>
+             match dec(v) {
+               Ok(x) => Ok(x),
+               Err(es) => Err(prefixErrors(seg, es))
+             }
+         },
+       other => Err([makeError(seg, "array", jsonTypeName(other), "expected array")])
+     }
+
+-- Decode every element of a JSON array, accumulating ALL element errors with [i] paths.
+export pure func listOf[a](dec: (Json -> Result[a, [DecodeError]]), j: Json) -> Result[[a], [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  match j {
+    JArray(items) => listOfLoop(dec, items, 0, [], []),
+    other => Err([makeError("", "array", jsonTypeName(other), "expected array")])
+  }
+
+pure func listOfLoop[a](dec: (Json -> Result[a, [DecodeError]]), items: [Json], idx: int, vals: [a], errs: [DecodeError]) -> Result[[a], [DecodeError]] =
+  match items {
+    [] => if errs == [] then Ok(reverse(vals)) else Err(errs),
+    item :: rest =>
+      match dec(item) {
+        Ok(v) => listOfLoop(dec, rest, idx + 1, v :: vals, errs),
+        Err(es) => listOfLoop(dec, rest, idx + 1, vals, errs ++ prefixErrors("[${show(idx)}]", es))
+      }
+  }
+
+-- Transform a decoded Ok value while preserving any accumulated errors.
+export pure func mapResult[a, b](f: (a -> b), r: Result[a, [DecodeError]]) -> Result[b, [DecodeError]] ! {}
+ensures { match (r, result) { (Ok(_), Ok(_)) => true, (Err(e1), Err(e2)) => e1 == e2, _ => false } } =
+  match r {
+    Ok(v) => Ok(f(v)),
+    Err(es) => Err(es)
+  }
+
+-- Chain a dependent decoder/validator onto a Result.
+export pure func andThen[a, b](dec: (a -> Result[b, [DecodeError]]), r: Result[a, [DecodeError]]) -> Result[b, [DecodeError]] ! {}
+ensures { match (r, result) { (Err(e1), Err(e2)) => e1 == e2, _ => true } } =
+  match r {
+    Ok(v) => dec(v),
+    Err(es) => Err(es)
+  }
+
+-- Try decoders in order, returning the first Ok or collecting all failure details.
+export pure func oneOf[a](decs: [(Json -> Result[a, [DecodeError]])], j: Json) -> Result[a, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  match decs {
+    [] => Err([makeError("", "oneOf", jsonTypeName(j), "no decoders supplied")]),
+    _ => oneOfLoop(decs, j, [])
+  }
+
+pure func oneOfLoop[a](decs: [(Json -> Result[a, [DecodeError]])], j: Json, errs: [DecodeError]) -> Result[a, [DecodeError]] =
+  match decs {
+    [] => Err(errs),
+    d :: rest =>
+      match d(j) {
+        Ok(v) => Ok(v),
+        Err(es) => oneOfLoop(rest, j, errs ++ es)
+      }
+  }
+
+-- Walk a nested sequence of object field names and run dec on the target value.
+export pure func atPath[a](segments: [string], dec: (Json -> Result[a, [DecodeError]]), j: Json) -> Result[a, [DecodeError]] ! {}
+ensures { match result { Ok(_) => true, Err(es) => listLength(es) >= 1 } } =
+  match segments {
+    [] => dec(j),
+    seg :: rest => field(seg, \inner. atPath(rest, dec, inner), j)
+  }
+
+-- ── Error-Accumulating Combinators ──────────────────────────────────────────
+
+export pure func combine2[a, b, r](
+  ra: Result[a, [DecodeError]],
+  rb: Result[b, [DecodeError]],
+  f: ((a, b) -> r)
+) -> Result[r, [DecodeError]] ! {}
+ensures { match (ra, rb, result) { (Ok(_), Ok(_), Ok(_)) => true, (Ok(_), Ok(_), Err(_)) => false, (_, _, Ok(_)) => false, (_, _, Err(es)) => listLength(es) >= 1 } } =
+  match (ra, rb) {
+    (Ok(a), Ok(b)) => Ok(f(a, b)),
+    _ => Err(errsOf(ra) ++ errsOf(rb))
+  }
+
+export pure func combine3[a, b, c, r](
+  ra: Result[a, [DecodeError]],
+  rb: Result[b, [DecodeError]],
+  rc: Result[c, [DecodeError]],
+  f: ((a, b, c) -> r)
+) -> Result[r, [DecodeError]] ! {}
+ensures { match (ra, rb, rc, result) { (Ok(_), Ok(_), Ok(_), Ok(_)) => true, (Ok(_), Ok(_), Ok(_), Err(_)) => false, (_, _, _, Ok(_)) => false, (_, _, _, Err(es)) => listLength(es) >= 1 } } =
+  match (ra, rb, rc) {
+    (Ok(a), Ok(b), Ok(c)) => Ok(f(a, b, c)),
+    _ => Err(errsOf(ra) ++ errsOf(rb) ++ errsOf(rc))
+  }
+
+export pure func combine4[a, b, c, d, r](
+  ra: Result[a, [DecodeError]],
+  rb: Result[b, [DecodeError]],
+  rc: Result[c, [DecodeError]],
+  rd: Result[d, [DecodeError]],
+  f: ((a, b, c, d) -> r)
+) -> Result[r, [DecodeError]] ! {}
+ensures { match (ra, rb, rc, rd, result) { (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => true, (Ok(_), Ok(_), Ok(_), Ok(_), Err(_)) => false, (_, _, _, _, Ok(_)) => false, (_, _, _, _, Err(es)) => listLength(es) >= 1 } } =
+  match (ra, rb, rc, rd) {
+    (Ok(a), Ok(b), Ok(c), Ok(d)) => Ok(f(a, b, c, d)),
+    _ => Err(errsOf(ra) ++ errsOf(rb) ++ errsOf(rc) ++ errsOf(rd))
+  }
+
+pure func errsOf[a](r: Result[a, [DecodeError]]) -> [DecodeError] =
+  match r {
+    Ok(_) => [],
+    Err(es) => es
+  }
+
+-- ── Pure Validators ─────────────────────────────────────────────────────────
+
+export pure func inRangeInt(lo: int, hi: int, n: int) -> Result[int, [DecodeError]] ! {}
+requires { lo <= hi }
+ensures { match result { Ok(v) => v == n && v >= lo && v <= hi, Err(es) => (n < lo || n > hi) && listLength(es) == 1 } } =
+  if n >= lo && n <= hi then Ok(n)
+  else Err([makeError("", "int in [${show(lo)}, ${show(hi)}]", show(n), "value out of range")])
+
+export pure func inRangeFloat(lo: float, hi: float, x: float) -> Result[float, [DecodeError]] ! {}
+requires { lo <= hi }
+ensures { match result { Ok(v) => v == x && v >= lo && v <= hi, Err(es) => listLength(es) == 1 } } =
+  if isNanFloat(x) then Err([makeError("", "float in [${show(lo)}, ${show(hi)}]", "NaN", "value is NaN")])
+  else if x >= lo && x <= hi then Ok(x)
+  else Err([makeError("", "float in [${show(lo)}, ${show(hi)}]", show(x), "value out of range")])
+
+export pure func minLen(n: int, s: string) -> Result[string, [DecodeError]] ! {}
+requires { n >= 0 }
+ensures { match result { Ok(v) => v == s && length(v) >= n, Err(es) => length(s) < n && listLength(es) == 1 } } =
+  if length(s) >= n then Ok(s)
+  else Err([makeError("", "string length >= ${show(n)}", "length ${show(length(s))}", "string too short")])
+
+export pure func maxLen(n: int, s: string) -> Result[string, [DecodeError]] ! {}
+requires { n >= 0 }
+ensures { match result { Ok(v) => v == s && length(v) <= n, Err(es) => length(s) > n && listLength(es) == 1 } } =
+  if length(s) <= n then Ok(s)
+  else Err([makeError("", "string length <= ${show(n)}", "length ${show(length(s))}", "string too long")])
+
+export pure func nonEmpty(s: string) -> Result[string, [DecodeError]] ! {}
+ensures { match result { Ok(v) => v == s && length(trim(v)) > 0, Err(es) => length(trim(s)) == 0 && listLength(es) == 1 } } =
+  if length(trim(s)) > 0 then Ok(s)
+  else Err([makeError("", "non-empty string", "blank", "string must not be empty or blank")])
+
+export pure func oneOfStrings(allowed: [string], s: string) -> Result[string, [DecodeError]] ! {}
+ensures { match result { Ok(v) => v == s && any(\a. a == s, allowed), Err(es) => not any(\a. a == s, allowed) && listLength(es) == 1 } } =
+  if any(\a. a == s, allowed) then Ok(s)
+  else Err([makeError("", "one of [${join(", ", allowed)}]", s, "unexpected enum value")])

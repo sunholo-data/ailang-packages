@@ -1,0 +1,300 @@
+-- Reusable pure CLI formatters: aligned tables, bordered boxes, and progress bars.
+--
+-- All text is sanitized with ./ui.safeText (stripping C0/C1/bidi/ANSI escape codes)
+-- and measured by Unicode display column width via ./width.cells.
+-- Build custom options using the record-update idiom:
+--   let opts = { defaultTableOptions() | border: Ascii, alignments: [Left, Right] }
+
+module sunholo/terminal_ui/fmt
+
+import std/list (drop, foldl, length as listLength, map, nth, range, reverse, take)
+import std/option (Some, None, getOrElse)
+import std/string (contains, foldChars, join, length, repeat, split)
+import ./ui (safeText)
+import ./width (width as charWidth, cells)
+
+export type Align = Left | Center | Right deriving (Eq)
+
+export type BorderStyle = Ascii | Rounded | Square | Plain deriving (Eq)
+
+export type TableOptions = {
+  alignments: [Align],
+  border: BorderStyle,
+  padding: int,
+  maxWidth: int,
+  headerRule: bool
+} deriving (Eq)
+
+export type BoxOptions = {
+  title: string,
+  border: BorderStyle,
+  paddingX: int,
+  paddingY: int,
+  minWidth: int,
+  maxWidth: int
+} deriving (Eq)
+
+export type ProgressOptions = {
+  width: int,
+  fillChar: string,
+  emptyChar: string,
+  leftCap: string,
+  rightCap: string,
+  showPercent: bool,
+  showCounts: bool,
+  label: string
+} deriving (Eq)
+
+-- Default table styling: Rounded Unicode borders, 1-space padding, header rule enabled.
+export pure func defaultTableOptions() -> TableOptions ! {}
+ensures { result.border == Rounded && result.padding == 1 && result.maxWidth == 0 && result.headerRule } =
+  { alignments: [], border: Rounded, padding: 1, maxWidth: 0, headerRule: true }
+
+-- Default box styling: Rounded Unicode border, 1-column horizontal padding, no vertical padding.
+export pure func defaultBoxOptions() -> BoxOptions ! {}
+ensures { result.border == Rounded && result.paddingX == 1 && result.paddingY == 0 && result.minWidth == 0 && result.maxWidth == 0 } =
+  { title: "", border: Rounded, paddingX: 1, paddingY: 0, minWidth: 0, maxWidth: 0 }
+
+-- Default progress bar styling: 20-cell ASCII/Unicode bar with percentage shown.
+export pure func defaultProgressOptions() -> ProgressOptions ! {}
+ensures { result.width == 20 && result.showPercent && not result.showCounts } =
+  { width: 20, fillChar: "█", emptyChar: "░", leftCap: "[", rightCap: "]", showPercent: true, showCounts: false, label: "" }
+
+-- Clean single-line text: sanitize controls and replace newlines with spaces.
+pure func cleanOneLine(s: string) -> string =
+  foldChars(\acc c. if c == "\n" then "${acc} " else "${acc}${c}", "", safeText(s))
+
+-- Truncate sanitized single-line text to at most maxCols display cells, appending ellipsis if clipped.
+export pure func truncateCells(text: string, maxCols: int, ellipsis: string) -> string ! {}
+requires { maxCols >= 0 }
+ensures { not contains(result, "\u{1B}") && cells(result) <= maxCols } =
+  let s = cleanOneLine(text)
+  in if maxCols == 0 then ""
+     else if cells(s) <= maxCols then s
+     else
+       let ew = cells(cleanOneLine(ellipsis))
+       in if ew >= maxCols then takeCells(s, maxCols)
+          else "${takeCells(s, maxCols - ew)}${cleanOneLine(ellipsis)}"
+
+pure func takeCells(s: string, budget: int) -> string =
+  let st = foldChars(\acc c. {
+    let cw = charWidth(c)
+    if acc.done || acc.used + cw > budget then { acc | done: true }
+    else { text: "${acc.text}${c}", used: acc.used + cw, done: false }
+  }, { text: "", used: 0, done: false }, s)
+  in st.text
+
+-- Pad or truncate a single cell to exact display width according to alignment.
+export pure func alignCell(text: string, colWidth: int, align: Align) -> string ! {}
+requires { colWidth >= 0 }
+ensures { not contains(result, "\u{1B}") && cells(result) == colWidth } =
+  let s = truncateCells(text, colWidth, "…")
+  let gap = colWidth - cells(s)
+  in if gap <= 0 then s
+     else match align {
+       Left => "${s}${repeat(" ", gap)}",
+       Right => "${repeat(" ", gap)}${s}",
+       Center =>
+         let leftGap = gap / 2
+         let rightGap = gap - leftGap
+         in "${repeat(" ", leftGap)}${s}${repeat(" ", rightGap)}"
+     }
+
+-- ── Border glyphs ───────────────────────────────────────────────────────────
+
+type Glyphs = {
+  tl: string, tr: string, bl: string, br: string,
+  h: string, v: string,
+  lt: string, rt: string, mt: string, mb: string, cross: string
+}
+
+pure func glyphsFor(style: BorderStyle) -> Glyphs =
+  match style {
+    Ascii => { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", lt: "+", rt: "+", mt: "+", mb: "+", cross: "+" },
+    Rounded => { tl: "╭", tr: "╮", bl: "╰", br: "╯", h: "─", v: "│", lt: "├", rt: "┤", mt: "┬", mb: "┴", cross: "┼" },
+    Square => { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│", lt: "├", rt: "┤", mt: "┬", mb: "┴", cross: "┼" },
+    Plain => { tl: "", tr: "", bl: "", br: "", h: "-", v: " ", lt: "", rt: "", mt: "-", mb: "-", cross: "-" }
+  }
+
+pure func cellAt(row: [string], idx: int) -> string =
+  cleanOneLine(getOrElse(nth(row, idx), ""))
+
+pure func alignAt(aligns: [Align], idx: int) -> Align =
+  getOrElse(nth(aligns, idx), Left)
+
+pure func maxInt(a: int, b: int) -> int = if a >= b then a else b
+
+pure func minInt(a: int, b: int) -> int = if a <= b then a else b
+
+-- Compute the widest row length across headers and body rows.
+pure func columnCount(headers: [string], rows: [[string]]) -> int =
+  foldl(\n r. maxInt(n, listLength(r)), listLength(headers), rows)
+
+-- Compute natural display width for each column.
+pure func naturalWidths(headers: [string], rows: [[string]], cols: int) -> [int] =
+  let allRows = if headers == [] then rows else headers :: rows
+  in map(\i. foldl(\w r. maxInt(w, cells(cellAt(r, i))), 0, allRows), range(0, cols))
+
+-- Shrink widest column repeatedly until total row width fits inside room (min 1 col per cell).
+pure func shrinkOne(ws: [int], target: int) -> [int] =
+  match ws {
+    [] => [],
+    w :: rest => if w == target then (w - 1) :: rest else w :: shrinkOne(rest, target)
+  }
+
+pure func clampWidths(ws: [int], budget: int) -> [int] =
+  let total = foldl(\a b. a + b, 0, ws)
+  let most = foldl(\a b. maxInt(a, b), 0, ws)
+  in if total <= budget || most <= 1 then ws
+     else clampWidths(shrinkOne(ws, most), budget)
+
+pure func renderBorderLine(g: Glyphs, left: string, mid: string, right: string, widths: [int], padN: int) -> string =
+  let segs = map(\w. repeat(g.h, w + padN * 2), widths)
+  in "${left}${join(mid, segs)}${right}"
+
+pure func renderTableRow(g: Glyphs, border: BorderStyle, row: [string], widths: [int], aligns: [Align], padN: int, ell: string) -> string =
+  let padStr = repeat(" ", padN)
+  let cellsOut = map(\i. {
+    let w = getOrElse(nth(widths, i), 0)
+    let txt = truncateCells(cellAt(row, i), w, ell)
+    let aligned = alignCell(txt, w, alignAt(aligns, i))
+    "${padStr}${aligned}${padStr}"
+  }, range(0, listLength(widths)))
+  in match border {
+    Plain => join(g.v, cellsOut),
+    _ => "${g.v}${join(g.v, cellsOut)}${g.v}"
+  }
+
+-- Format a table using default Rounded borders and caller-supplied column alignments.
+export pure func formatTable(headers: [string], rows: [[string]], alignments: [Align]) -> string ! {}
+ensures { not contains(result, "\u{1B}") } =
+  formatTableWith({ defaultTableOptions() | alignments: alignments }, headers, rows)
+
+-- Format a table with full TableOptions (border style, padding, alignments, optional maxWidth).
+export pure func formatTableWith(opts: TableOptions, headers: [string], rows: [[string]]) -> string ! {}
+ensures { not contains(result, "\u{1B}") } =
+  let cols = columnCount(headers, rows)
+  in if cols == 0 then ""
+     else {
+       let padN = if opts.padding < 0 then 0 else opts.padding
+       let g = glyphsFor(opts.border)
+       let ell = if opts.border == Ascii then "..." else "…"
+       let rawWidths = naturalWidths(headers, rows, cols)
+       let chrome = match opts.border {
+         Plain => cols * padN * 2 + (cols - 1),
+         _ => cols * padN * 2 + cols + 1
+       }
+       let widths = if opts.maxWidth > 0 && opts.maxWidth > chrome
+                    then clampWidths(rawWidths, opts.maxWidth - chrome)
+                    else rawWidths
+       let topLine = match opts.border { Plain => [], _ => [renderBorderLine(g, g.tl, g.mt, g.tr, widths, padN)] }
+       let midLine = if opts.headerRule && headers != [] && rows != [] then
+                       match opts.border {
+                         Plain => [renderBorderLine(g, "", g.cross, "", widths, padN)],
+                         _ => [renderBorderLine(g, g.lt, g.cross, g.rt, widths, padN)]
+                       }
+                     else []
+       let botLine = match opts.border { Plain => [], _ => [renderBorderLine(g, g.bl, g.mb, g.br, widths, padN)] }
+       let headLine = if headers == [] then [] else [renderTableRow(g, opts.border, headers, widths, opts.alignments, padN, ell)]
+       let bodyLines = map(\r. renderTableRow(g, opts.border, r, widths, opts.alignments, padN, ell), rows)
+       join("\n", topLine ++ headLine ++ midLine ++ bodyLines ++ botLine)
+     }
+
+-- ── Bordered Boxes ──────────────────────────────────────────────────────────
+
+pure func wrapSimple(line: string, maxCols: int) -> [string] =
+  let clean = cleanOneLine(line)
+  in if maxCols <= 0 || cells(clean) <= maxCols then [clean]
+     else wrapSimpleLoop(clean, maxCols, [])
+
+pure func wrapSimpleLoop(s: string, maxCols: int, acc: [string]) -> [string] =
+  if cells(s) <= maxCols then reverse(s :: acc)
+  else
+    let chunk = takeCells(s, maxCols)
+    let chunkLen = length(chunk)
+    in if chunkLen == 0 then reverse(acc)
+       else
+         let rest = dropCharsStr(s, chunkLen)
+         in wrapSimpleLoop(rest, maxCols, chunk :: acc)
+
+pure func dropCharsStr(s: string, n: int) -> string =
+  let st = foldChars(\acc c.
+    if acc.skip > 0 then { acc | skip: acc.skip - 1 }
+    else { skip: 0, text: "${acc.text}${c}" }
+  , { skip: n, text: "" }, s)
+  in st.text
+
+pure func blankLines(count: int, innerW: int) -> [string] =
+  if count <= 0 then [] else repeat(" ", innerW) :: blankLines(count - 1, innerW)
+
+-- Format a bordered rounded box with optional title and multi-line body.
+export pure func formatBox(title: string, body: string) -> string ! {}
+ensures { not contains(result, "\u{1B}") && length(result) > 0 } =
+  formatBoxWith({ defaultBoxOptions() | title: title }, body)
+
+-- Format a bordered box with full BoxOptions (border style, title, padding, minWidth, maxWidth).
+export pure func formatBoxWith(opts: BoxOptions, body: string) -> string ! {}
+ensures { not contains(result, "\u{1B}") && length(result) > 0 } =
+  let g = glyphsFor(opts.border)
+  let px = if opts.paddingX < 0 then 0 else opts.paddingX
+  let py = if opts.paddingY < 0 then 0 else opts.paddingY
+  let rawLines = split(safeText(body), "\n")
+  let borderCols = match opts.border { Plain => 0, _ => 2 }
+  let maxContent = if opts.maxWidth > borderCols + px * 2 then opts.maxWidth - borderCols - px * 2 else 0
+  let wrapped = foldl(\acc l. acc ++ wrapSimple(l, maxContent), [], rawLines)
+  let lines = if wrapped == [] then [""] else wrapped
+  let cleanTitle = cleanOneLine(opts.title)
+  let titleMin = if cleanTitle == "" then 0 else cells(cleanTitle) + 2
+  let maxLineW = foldl(\w l. maxInt(w, cells(l)), 0, lines)
+  let minInner = if opts.minWidth > borderCols + px * 2 then opts.minWidth - borderCols - px * 2 else 0
+  let contentW = maxInt(maxLineW, maxInt(minInner, if titleMin > px * 2 then titleMin - px * 2 else 0))
+  let innerW = contentW + px * 2
+  let padXStr = repeat(" ", px)
+  let contentRows = map(\l. "${padXStr}${l}${repeat(" ", contentW - cells(l))}${padXStr}", lines)
+  let allInner = blankLines(py, innerW) ++ contentRows ++ blankLines(py, innerW)
+  in match opts.border {
+    Plain =>
+      let head = if cleanTitle == "" then [] else [cleanTitle, repeat(g.h, maxInt(cells(cleanTitle), innerW))]
+      in join("\n", head ++ allInner),
+    _ =>
+      let top = if cleanTitle == "" then "${g.tl}${repeat(g.h, innerW)}${g.tr}"
+                else
+                  let label = " ${cleanTitle} "
+                  let labelFit = truncateCells(label, innerW, if opts.border == Ascii then "..." else "…")
+                  let rem = maxInt(0, innerW - cells(labelFit))
+                  in "${g.tl}${g.h}${labelFit}${repeat(g.h, if rem > 0 then rem - 1 else 0)}${g.tr}"
+      let bot = "${g.bl}${repeat(g.h, innerW)}${g.br}"
+      let mid = map(\l. "${g.v}${l}${g.v}", allInner)
+      in join("\n", top :: (mid ++ [bot]))
+  }
+
+-- ── Progress Bars ───────────────────────────────────────────────────────────
+
+-- Format a compact progress bar of the given width (clamps current to [0, total], safe when total <= 0).
+export pure func formatProgress(current: int, total: int, barWidth: int) -> string ! {}
+requires { barWidth >= 1 && barWidth <= 200 }
+ensures { not contains(result, "\u{1B}") && contains(result, "%") } =
+  formatProgressWith({ defaultProgressOptions() | width: barWidth }, current, total)
+
+-- Format a progress bar with full ProgressOptions (custom chars, caps, label, percent, counts).
+export pure func formatProgressWith(opts: ProgressOptions, current: int, total: int) -> string ! {}
+requires { opts.width >= 1 && opts.width <= 200 }
+ensures { not contains(result, "\u{1B}") && length(result) > 0 } =
+  let safeTotal = if total < 0 then 0 else total
+  let clamped = if safeTotal == 0 then 0
+                else if current < 0 then 0
+                else if current > safeTotal then safeTotal
+                else current
+  let pct = if safeTotal == 0 then 0 else (clamped * 100) / safeTotal
+  let filled = if safeTotal == 0 then 0 else (clamped * opts.width) / safeTotal
+  let empty = opts.width - filled
+  let fill = cleanOneLine(opts.fillChar)
+  let blank = cleanOneLine(opts.emptyChar)
+  let left = cleanOneLine(opts.leftCap)
+  let right = cleanOneLine(opts.rightCap)
+  let bar = "${left}${repeat(if fill == "" then "#" else fill, filled)}${repeat(if blank == "" then "-" else blank, empty)}${right}"
+  let lbl = cleanOneLine(opts.label)
+  let parts0 = if lbl == "" then [bar] else [lbl, bar]
+  let parts1 = if opts.showPercent then parts0 ++ ["${show(pct)}%"] else parts0
+  let parts2 = if opts.showCounts then parts1 ++ ["${show(clamped)}/${show(safeTotal)}"] else parts1
+  in join(" ", parts2)

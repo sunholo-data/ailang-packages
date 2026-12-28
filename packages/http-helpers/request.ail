@@ -1,49 +1,221 @@
--- HTTP request builders with common auth patterns
+-- HTTP request builders, query string encoding, auth headers, timeouts, and pagination
 --
--- Eliminates repeated header construction across projects.
--- Every AILANG API project rebuilds Bearer headers, JSON content types, etc.
+-- Supports fluent options-record updates:
+--   let req = { defaultRequest() | method: "PUT", url: "https://api.example.com/item", body: payload, timeoutMs: 10000 }
 --
 -- Usage:
---   import pkg/sunholo/http_helpers/request (authGet, authPost, bearerHeaders, jsonHeaders)
+--   import pkg/sunholo/http_helpers/request (
+--     defaultRequest, execute, buildUrl, buildQueryString, authGet, authPost, authPut, authPatch, authDelete, authHead
+--   )
 
 module sunholo/http_helpers/request
 
-import std/net (httpRequest)
-import std/json (encode)
-import std/result (Ok, Err)
+import std/net (HttpResponse, NetError, httpRequest, httpRequestWith, urlEncode)
+import std/json (Json, encode)
+import std/list (filter, foldl, length as listLength, map, reverse)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains, endsWith, length, toUpper, trim)
+import ./response (HttpError, HttpInvalidRequest, HttpNetwork, extractNextLink)
 
--- Build Authorization: Bearer headers
-export pure func bearerHeaders(token: string) -> [{name: string, value: string}] =
+-- Name/value pair for HTTP headers or URL query parameters.
+export type Header = { name: string, value: string } deriving (Eq)
+
+-- Fluent HTTP request options record. Build with { defaultRequest() | field: value }.
+export type HttpRequestOptions = {
+  method: string,
+  url: string,
+  headers: [Header],
+  query: [Header],
+  body: string,
+  timeoutMs: int
+} deriving (Eq)
+
+-- Default HTTP GET request options with a 30-second timeout.
+export pure func defaultRequest() -> HttpRequestOptions ! {}
+ensures { result.method == "GET" && result.timeoutMs == 30000 && result.url == "" && result.body == "" } =
+  { method: "GET", url: "", headers: [], query: [], body: "", timeoutMs: 30000 }
+
+-- Build Authorization: Bearer headers.
+export pure func bearerHeaders(token: string) -> [Header] ! {}
+ensures { result != [] } =
   [
     { name: "Authorization", value: "Bearer ${token}" },
     { name: "Content-Type", value: "application/json" }
   ]
 
--- Build headers for JSON requests (no auth)
-export pure func jsonHeaders() -> [{name: string, value: string}] =
+-- Build headers for JSON requests (no auth).
+export pure func jsonHeaders() -> [Header] ! {}
+ensures { result != [] } =
   [{ name: "Content-Type", value: "application/json" }]
 
--- Build headers with API key
-export pure func apiKeyHeaders(key: string) -> [{name: string, value: string}] =
+-- Build headers with API key.
+export pure func apiKeyHeaders(key: string) -> [Header] ! {}
+ensures { result != [] } =
   [
     { name: "x-api-key", value: key },
     { name: "Content-Type", value: "application/json" }
   ]
 
--- GET with Bearer token
-export func authGet(url: string, token: string) -> Result[{status: int, headers: [{name: string, value: string}], body: string, bodyBytes: bytes, ok: bool}, string] ! {Net} =
-  match httpRequest("GET", url, bearerHeaders(token), "") {
-    Ok(resp) => Ok(resp),
-    Err(_) => Err("Network error: GET ${url}")
+-- Append or replace a header (case-sensitive name match) on a request.
+export pure func withHeader(req: HttpRequestOptions, name: string, value: string) -> HttpRequestOptions ! {}
+ensures { result.url == req.url && result.method == req.method && result.timeoutMs == req.timeoutMs } =
+  let filtered = filter(\h. h.name != name, req.headers)
+  in { req | headers: filtered ++ [{ name: name, value: value }] }
+
+-- Replace headers with Authorization: Bearer + Content-Type: application/json (preserving other headers).
+export pure func withBearer(req: HttpRequestOptions, token: string) -> HttpRequestOptions ! {}
+ensures { result.url == req.url && result.method == req.method && result.headers != [] } =
+  withHeader(withHeader(req, "Authorization", "Bearer ${token}"), "Content-Type", "application/json")
+
+-- Replace headers with x-api-key + Content-Type: application/json (preserving other headers).
+export pure func withApiKey(req: HttpRequestOptions, key: string) -> HttpRequestOptions ! {}
+ensures { result.url == req.url && result.method == req.method && result.headers != [] } =
+  withHeader(withHeader(req, "x-api-key", key), "Content-Type", "application/json")
+
+-- Append or replace a query parameter on a request.
+export pure func withQuery(req: HttpRequestOptions, name: string, value: string) -> HttpRequestOptions ! {}
+ensures { result.url == req.url && result.method == req.method && result.query != [] } =
+  let filtered = filter(\q. q.name != name, req.query)
+  in { req | query: filtered ++ [{ name: name, value: value }] }
+
+-- Set JSON body and Content-Type: application/json header on a request.
+export pure func withJsonBody(req: HttpRequestOptions, jsonBody: Json) -> HttpRequestOptions ! {}
+ensures { result.url == req.url && result.method == req.method && result.headers != [] } =
+  let req2 = withHeader(req, "Content-Type", "application/json")
+  in { req2 | body: encode(jsonBody) }
+
+-- Percent-encode a list of query parameters into "k1=v1&k2=v2" ("" when empty).
+export pure func buildQueryString(params: [Header]) -> string ! {}
+ensures { match params { [] => result == "", _ => result != "" } } =
+  joinQuery(params, "")
+
+pure func joinQuery(params: [Header], acc: string) -> string =
+  match params {
+    [] => acc,
+    p :: rest =>
+      let pair = "${urlEncode(p.name)}=${urlEncode(p.value)}"
+      let next = if acc == "" then pair else "${acc}&${pair}"
+      in joinQuery(rest, next)
   }
+
+-- Append percent-encoded query parameters to a base URL, preserving any existing query string.
+export pure func buildUrl(baseUrl: string, params: [Header]) -> string ! {}
+ensures { match params { [] => result == baseUrl, _ => length(result) > length(baseUrl) } } =
+  let qs = buildQueryString(params)
+  in if qs == "" then baseUrl
+     else if endsWith(baseUrl, "?") || endsWith(baseUrl, "&") then "${baseUrl}${qs}"
+     else if contains(baseUrl, "?") then "${baseUrl}&${qs}"
+     else "${baseUrl}?${qs}"
+
+-- Merge base and override query parameters (override replaces matching names).
+export pure func mergeQueryParams(base: [Header], overrides: [Header]) -> [Header] ! {}
+ensures { match (base, overrides) { ([], []) => result == [], _ => result != [] } } =
+  foldl(\acc p. filter(\existing. existing.name != p.name, acc) ++ [p], base, overrides)
+
+-- True when the HTTP method is supported by std/net (GET, POST, PUT, PATCH, DELETE, HEAD).
+export pure func isSupportedMethod(method: string) -> bool ! {}
+ensures { result == (toUpper(trim(method)) == "GET" || toUpper(trim(method)) == "POST" || toUpper(trim(method)) == "PUT" || toUpper(trim(method)) == "PATCH" || toUpper(trim(method)) == "DELETE" || toUpper(trim(method)) == "HEAD") } =
+  let m = toUpper(trim(method))
+  in m == "GET" || m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE" || m == "HEAD"
+
+pure func mapNetError(err: NetError) -> HttpError =
+  HttpNetwork(show(err))
+
+-- Send an HTTP request using HttpRequestOptions and std/net.httpRequestWith.
+export func execute(req: HttpRequestOptions) -> Result[HttpResponse, HttpError] ! {Net}
+requires { req.timeoutMs >= 0 }
+ensures { match result { Ok(_) => req.url != "" && isSupportedMethod(req.method), Err(_) => true } } =
+  let method = toUpper(trim(req.method))
+  in if trim(req.url) == "" then Err(HttpInvalidRequest("URL must not be empty"))
+     else if not isSupportedMethod(method) then Err(HttpInvalidRequest("Unsupported HTTP method: ${method}"))
+     else {
+       let fullUrl = buildUrl(req.url, req.query)
+       let effectiveTimeoutMs = if req.timeoutMs > 0 then req.timeoutMs else 30000
+       match httpRequestWith(method, fullUrl, req.headers, req.body, { timeoutMs: effectiveTimeoutMs }) {
+         Ok(resp) => Ok(resp),
+         Err(e) => Err(mapNetError(e))
+       }
+     }
+
+-- Send an HTTP request with explicit method, URL, headers, body, and timeout (ms).
+export func executeWith(method: string, url: string, headers: [Header], body: string, timeoutMs: int) -> Result[HttpResponse, HttpError] ! {Net}
+requires { timeoutMs >= 0 }
+ensures { match result { Ok(_) => url != "" && isSupportedMethod(method), Err(_) => true } } =
+  execute({ defaultRequest() | method: method, url: url, headers: headers, body: body, timeoutMs: timeoutMs })
+
+-- Internal adapter for v0.1.x string-error auth helpers.
+func authRequest(method: string, url: string, token: string, body: string) -> Result[HttpResponse, string] ! {Net} =
+  match httpRequest(method, url, bearerHeaders(token), body) {
+    Ok(resp) => Ok(resp),
+    Err(_) => Err("Network error: ${method} ${url}")
+  }
+
+-- GET with Bearer token
+export func authGet(url: string, token: string) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
+  authRequest("GET", url, token, "")
 
 -- POST with Bearer token and JSON body
-export func authPost(url: string, token: string, body: string) -> Result[{status: int, headers: [{name: string, value: string}], body: string, bodyBytes: bytes, ok: bool}, string] ! {Net} =
-  match httpRequest("POST", url, bearerHeaders(token), body) {
-    Ok(resp) => Ok(resp),
-    Err(_) => Err("Network error: POST ${url}")
-  }
+export func authPost(url: string, token: string, body: string) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
+  authRequest("POST", url, token, body)
 
 -- POST JSON object with Bearer token (encodes body automatically)
-export func authPostJson(url: string, token: string, jsonBody: Json) -> Result[{status: int, headers: [{name: string, value: string}], body: string, bodyBytes: bytes, ok: bool}, string] ! {Net} =
+export func authPostJson(url: string, token: string, jsonBody: Json) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
   authPost(url, token, encode(jsonBody))
+
+-- PUT with Bearer token and request body
+export func authPut(url: string, token: string, body: string) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
+  authRequest("PUT", url, token, body)
+
+-- PATCH with Bearer token and request body
+export func authPatch(url: string, token: string, body: string) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
+  authRequest("PATCH", url, token, body)
+
+-- DELETE with Bearer token
+export func authDelete(url: string, token: string) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
+  authRequest("DELETE", url, token, "")
+
+-- HEAD with Bearer token
+export func authHead(url: string, token: string) -> Result[HttpResponse, string] ! {Net}
+requires { url != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
+  authRequest("HEAD", url, token, "")
+
+-- Fetch up to maxPages responses by following a caller-supplied pure next-URL extractor.
+-- Stops when nextUrl(resp) returns None or maxPages responses have been collected.
+export func fetchAllPages(baseReq: HttpRequestOptions, maxPages: int, nextUrl: (HttpResponse -> Option[string])) -> Result[[HttpResponse], HttpError] ! {Net}
+requires { maxPages >= 1 && baseReq.timeoutMs >= 0 }
+ensures { match result { Ok(pages) => listLength(pages) >= 1 && listLength(pages) <= maxPages, Err(_) => true } } =
+  fetchPagesLoop(baseReq, maxPages, nextUrl, [])
+
+func fetchPagesLoop(req: HttpRequestOptions, remaining: int, nextUrl: (HttpResponse -> Option[string]), acc: [HttpResponse]) -> Result[[HttpResponse], HttpError] ! {Net} =
+  match execute(req) {
+    Err(e) => Err(e),
+    Ok(resp) =>
+      let nextAcc = resp :: acc
+      in if remaining <= 1 then Ok(reverse(nextAcc))
+         else match nextUrl(resp) {
+           None => Ok(reverse(nextAcc)),
+           Some(url) =>
+             if trim(url) == "" then Ok(reverse(nextAcc))
+             else fetchPagesLoop({ req | url: url, query: [] }, remaining - 1, nextUrl, nextAcc)
+         }
+  }
+
+-- Fetch up to maxPages responses following RFC 8288 Link: <...>; rel="next" headers.
+export func fetchLinkPages(baseReq: HttpRequestOptions, maxPages: int) -> Result[[HttpResponse], HttpError] ! {Net}
+requires { maxPages >= 1 && baseReq.timeoutMs >= 0 }
+ensures { match result { Ok(pages) => listLength(pages) >= 1 && listLength(pages) <= maxPages, Err(_) => true } } =
+  fetchAllPages(baseReq, maxPages, \resp. extractNextLink(resp.headers))

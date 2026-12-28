@@ -1,0 +1,328 @@
+module sunholo/format_num/format
+
+import std/list (concat as listConcat, foldl, length as listLen, reverse)
+import std/math (absFloat, floor, intToFloat, isNaN)
+import std/string (chars, concat, endsWith, floatToStr, formatFixed as stdFormatFixed, intToStr, join, length as strLen, startsWith, substring)
+
+-- Options for currency formatting.
+-- Override defaults with record-update syntax:
+--   { defaultCurrencyOptions() | symbol: "€", symbolAfter: true, spaceBeforeSymbol: true, thousandsSep: ".", decimalSep: "," }
+export type CurrencyOptions = {
+  symbol: string,
+  decimals: int,
+  symbolAfter: bool,
+  spaceBeforeSymbol: bool,
+  thousandsSep: string,
+  decimalSep: string
+}
+
+-- Byte unit prefix system: IEC (base 1024: KiB/MiB/...) or SI (base 1000: KB/MB/...).
+export type ByteUnitSystem =
+  | IEC
+  | SI
+
+-- Non-negative duration split into canonical calendar/clock components.
+export type DurationParts = {
+  days: int,
+  hours: int,
+  mins: int,
+  secs: int,
+  millis: int
+}
+
+-- Default USD-style currency formatting options ($1,234.56).
+export pure func defaultCurrencyOptions() -> CurrencyOptions ! {}
+ensures {
+  result.decimals == 2 &&
+  result.symbol == "$" &&
+  result.thousandsSep == "," &&
+  result.decimalSep == "." &&
+  !result.symbolAfter &&
+  !result.spaceBeforeSymbol
+}
+{
+  {
+    symbol: "$",
+    decimals: 2,
+    symbolAfter: false,
+    spaceBeforeSymbol: false,
+    thousandsSep: ",",
+    decimalSep: "."
+  }
+}
+
+-- Clamp requested decimal places into std/string.formatFixed's safe range [0, 1000].
+export pure func clampDecimals(decimals: int) -> int ! {}
+ensures { result >= 0 && result <= 1000 }
+{
+  if decimals < 0 then 0
+  else if decimals > 1000 then 1000
+  else decimals
+}
+
+-- True iff x is neither NaN nor ±Infinity (pure IEEE-754 check).
+export pure func isFiniteFloat(x: float) -> bool ! {}
+ensures { result == (!(isNaN(x)) && !(isNaN(x - x))) }
+{
+  !(isNaN(x)) && !(isNaN(x - x))
+}
+
+func nonFiniteStr(x: float) -> string ! {} {
+  if isNaN(x) then "NaN"
+  else if x > 0.0 then "+Inf"
+  else "-Inf"
+}
+
+func groupRight(revChars: [string], sep: string, count: int, acc: [string]) -> [string] ! {} {
+  match revChars {
+    [] => acc,
+    c :: rest =>
+      if count == 3 then
+        groupRight(rest, sep, 1, c :: sep :: acc)
+      else
+        groupRight(rest, sep, count + 1, c :: acc)
+  }
+}
+
+func insertThousandsSep(digits: string, sep: string) -> string ! {} {
+  if strLen(sep) == 0 || strLen(digits) <= 3 then digits
+  else concat(groupRight(reverse(chars(digits)), sep, 0, []))
+}
+
+func splitAtDot(s: string) -> (string, string) ! {} {
+  let n = strLen(s);
+  findDot(s, 0, n)
+}
+
+func findDot(s: string, i: int, n: int) -> (string, string) ! {} {
+  if i >= n then (s, "")
+  else if substring(s, i, i + 1) == "." then
+    (substring(s, 0, i), substring(s, i + 1, n))
+  else
+    findDot(s, i + 1, n)
+}
+
+func formatGroupedNumber(raw: string, thousandsSep: string, decimalSep: string) -> string ! {} {
+  let isNeg = startsWith(raw, "-");
+  let unsigned = if isNeg then substring(raw, 1, strLen(raw)) else raw;
+  let (intPart, fracPart) = splitAtDot(unsigned);
+  let grouped = insertThousandsSep(intPart, thousandsSep);
+  let body = if strLen(fracPart) == 0 then grouped else "${grouped}${decimalSep}${fracPart}";
+  if isNeg then "-${body}" else body
+}
+
+-- Format a signed 64-bit integer with comma thousands separators.
+-- Handles INT64_MIN safely without negation overflow.
+export pure func formatCommaInt(n: int) -> string ! {}
+ensures { strLen(result) >= 1 && (n < 0) == startsWith(result, "-") }
+{
+  if n == 0x8000000000000000 then
+    "-9,223,372,036,854,775,808"
+  else if n < 0 then
+    "-${insertThousandsSep(intToStr(0 - n), ",")}"
+  else
+    insertThousandsSep(intToStr(n), ",")
+}
+
+-- Format a float with fixed decimal places using IEEE-754 round-half-to-even
+-- (matches Python f"{x:.{d}f}"). Decimals are clamped to [0, 1000].
+export pure func formatFixed(x: float, decimals: int) -> string ! {}
+ensures { strLen(result) >= 1 }
+{
+  stdFormatFixed(x, clampDecimals(decimals))
+}
+
+-- Format a float with comma thousands separators and fixed decimals
+-- (matches Python f"{x:,.{d}f}").
+export pure func formatCommaFixed(x: float, decimals: int) -> string ! {}
+ensures { strLen(result) >= 1 }
+{
+  if !isFiniteFloat(x) then nonFiniteStr(x)
+  else formatGroupedNumber(formatFixed(x, decimals), ",", ".")
+}
+
+-- Format a float with comma thousands separators.
+-- Exact integers below 1e15 omit trailing decimals; fractional values keep their digits.
+-- Non-finite values return "NaN", "+Inf", or "-Inf".
+export pure func formatComma(x: float) -> string ! {}
+ensures { strLen(result) >= 1 }
+{
+  if !isFiniteFloat(x) then nonFiniteStr(x)
+  else if x == floor(x) && absFloat(x) < 1.0e15 then
+    formatGroupedNumber(formatFixed(x, 0), ",", ".")
+  else
+    let s = floatToStr(x);
+    if hasExp(s, 0, strLen(s)) then s
+    else formatGroupedNumber(s, ",", ".")
+}
+
+func hasExp(s: string, i: int, n: int) -> bool ! {} {
+  if i >= n then false
+  else
+    let c = substring(s, i, i + 1);
+    if c == "e" || c == "E" then true
+    else hasExp(s, i + 1, n)
+}
+
+-- Format a ratio as a percentage (e.g. 0.1234, 1 -> "12.3%").
+export pure func formatPercent(x: float, decimals: int) -> string ! {}
+ensures { !isFiniteFloat(x) || endsWith(result, "%") }
+{
+  if !isFiniteFloat(x) then nonFiniteStr(x)
+  else "${formatFixed(x * 100.0, decimals)}%"
+}
+
+-- Format a float as currency according to CurrencyOptions.
+-- Negative sign is always placed at the front (e.g. "-$1,234.56" or "-1.234,56 €").
+export pure func formatCurrency(opts: CurrencyOptions, x: float) -> string ! {}
+ensures { strLen(result) >= 1 && (!isFiniteFloat(x) || (x < 0.0) == startsWith(result, "-")) }
+{
+  if !isFiniteFloat(x) then nonFiniteStr(x)
+  else
+    let isNeg = x < 0.0;
+    let mag = absFloat(x);
+    let body = formatGroupedNumber(formatFixed(mag, opts.decimals), opts.thousandsSep, opts.decimalSep);
+    let gap = if opts.spaceBeforeSymbol then " " else "";
+    let withSym = if opts.symbolAfter then "${body}${gap}${opts.symbol}" else "${opts.symbol}${gap}${body}";
+    if isNeg then "-${withSym}" else withSym
+}
+
+-- Format a number using SI prefixes (T, G, M, k, "", m, u, n, p).
+export pure func formatSi(x: float, decimals: int) -> string ! {}
+ensures { strLen(result) >= 1 && (!isFiniteFloat(x) || (x < 0.0) == startsWith(result, "-")) }
+{
+  if !isFiniteFloat(x) then nonFiniteStr(x)
+  else if x == 0.0 then formatFixed(0.0, decimals)
+  else
+    let sign = if x < 0.0 then "-" else "";
+    let ax = absFloat(x);
+    let (scaled, prefix) =
+      if ax >= 1.0e12 then (ax / 1.0e12, "T")
+      else if ax >= 1.0e9 then (ax / 1.0e9, "G")
+      else if ax >= 1.0e6 then (ax / 1.0e6, "M")
+      else if ax >= 1.0e3 then (ax / 1.0e3, "k")
+      else if ax >= 1.0 then (ax, "")
+      else if ax >= 1.0e-3 then (ax / 1.0e-3, "m")
+      else if ax >= 1.0e-6 then (ax / 1.0e-6, "u")
+      else if ax >= 1.0e-9 then (ax / 1.0e-9, "n")
+      else (ax / 1.0e-12, "p");
+    "${sign}${formatFixed(scaled, decimals)}${prefix}"
+}
+
+func scaleByteLoop(val: float, base: float, units: [string]) -> (float, string) ! {} {
+  match units {
+    [] => (val, "B"),
+    [last] => (val, last),
+    u :: rest =>
+      if val < base then (val, u)
+      else scaleByteLoop(val / base, base, rest)
+  }
+}
+
+-- Format a byte count using IEC (base 1024: B, KiB, MiB, ...) or SI (base 1000: B, KB, MB, ...).
+-- Sub-unit values (< base) always render with 0 decimals as "<n> B".
+export pure func formatBytes(bytes: int, system: ByteUnitSystem, decimals: int) -> string ! {}
+ensures { strLen(result) >= 3 && endsWith(result, "B") && (bytes < 0) == startsWith(result, "-") }
+{
+  let base = match system { IEC => 1024.0, SI => 1000.0 };
+  let units = match system {
+    IEC => ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"],
+    SI => ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+  };
+  let isNeg = bytes < 0;
+  let av = if bytes == 0x8000000000000000 then 9223372036854775808.0
+           else absFloat(intToFloat(bytes));
+  let sign = if isNeg then "-" else "";
+  if av < base then "${sign}${formatFixed(av, 0)} B"
+  else
+    let (scaled, unit) = scaleByteLoop(av, base, units);
+    "${sign}${formatFixed(scaled, decimals)} ${unit}"
+}
+
+-- English ordinal suffix for any signed 64-bit integer ("st", "nd", "rd", or "th").
+export pure func ordinalSuffix(n: int) -> string ! {}
+ensures {
+  strLen(result) == 2 &&
+  (result == "st" || result == "nd" || result == "rd" || result == "th")
+}
+{
+  let r100 = n % 100;
+  let a100 = if r100 < 0 then 0 - r100 else r100;
+  if a100 >= 11 && a100 <= 13 then "th"
+  else
+    let ones = a100 % 10;
+    if ones == 1 then "st"
+    else if ones == 2 then "nd"
+    else if ones == 3 then "rd"
+    else "th"
+}
+
+-- Format an integer with its English ordinal suffix (e.g. 1 -> "1st", 11 -> "11th", 21 -> "21st").
+export pure func formatOrdinal(n: int) -> string ! {}
+ensures { strLen(result) >= 3 && endsWith(result, ordinalSuffix(n)) && (n < 0) == startsWith(result, "-") }
+{
+  "${intToStr(n)}${ordinalSuffix(n)}"
+}
+
+-- Decompose a non-negative millisecond duration into canonical days/hours/mins/secs/millis.
+export pure func splitDurationMs(ms: int) -> DurationParts ! {}
+requires { ms >= 0 }
+ensures {
+  result.days >= 0 &&
+  result.hours >= 0 && result.hours < 24 &&
+  result.mins >= 0 && result.mins < 60 &&
+  result.secs >= 0 && result.secs < 60 &&
+  result.millis >= 0 && result.millis < 1000 &&
+  result.days * 86400000 + result.hours * 3600000 + result.mins * 60000 + result.secs * 1000 + result.millis == ms
+}
+{
+  let days = ms / 86400000;
+  let r1 = ms % 86400000;
+  let hours = r1 / 3600000;
+  let r2 = r1 % 3600000;
+  let mins = r2 / 60000;
+  let r3 = r2 % 60000;
+  let secs = r3 / 1000;
+  let millis = r3 % 1000;
+  { days: days, hours: hours, mins: mins, secs: secs, millis: millis }
+}
+
+func appendPart(value: int, suffix: string, acc: [string]) -> [string] ! {} {
+  if value > 0 then "${intToStr(value)}${suffix}" :: acc else acc
+}
+
+-- Format a duration in milliseconds as a concise human string (e.g. "2h 15m 3s", "450ms", "0ms").
+-- Negative durations are prefixed with "-". Handles INT64_MIN safely.
+export pure func formatDurationMs(ms: int) -> string ! {}
+ensures { strLen(result) >= 2 && (ms < 0) == startsWith(result, "-") }
+{
+  if ms == 0 then "0ms"
+  else if ms == 0x8000000000000000 then "-106751991167d 7h 12m 55s 808ms"
+  else
+    let isNeg = ms < 0;
+    let parts = splitDurationMs(if isNeg then 0 - ms else ms);
+    let p0 = appendPart(parts.millis, "ms", []);
+    let p1 = appendPart(parts.secs, "s", p0);
+    let p2 = appendPart(parts.mins, "m", p1);
+    let p3 = appendPart(parts.hours, "h", p2);
+    let p4 = appendPart(parts.days, "d", p3);
+    let text = join(" ", p4);
+    if isNeg then "-${text}" else text
+}
+
+-- Format a number in compact human notation (K, M, B, T).
+-- Values with |x| < 1000 render directly (integers without decimals).
+export pure func formatCompact(x: float, decimals: int) -> string ! {}
+ensures { strLen(result) >= 1 && (!isFiniteFloat(x) || (x < 0.0) == startsWith(result, "-")) }
+{
+  if !isFiniteFloat(x) then nonFiniteStr(x)
+  else
+    let sign = if x < 0.0 then "-" else "";
+    let ax = absFloat(x);
+    if ax >= 1.0e12 then "${sign}${formatFixed(ax / 1.0e12, decimals)}T"
+    else if ax >= 1.0e9 then "${sign}${formatFixed(ax / 1.0e9, decimals)}B"
+    else if ax >= 1.0e6 then "${sign}${formatFixed(ax / 1.0e6, decimals)}M"
+    else if ax >= 1.0e3 then "${sign}${formatFixed(ax / 1.0e3, decimals)}K"
+    else if ax == floor(ax) then "${sign}${formatFixed(ax, 0)}"
+    else "${sign}${formatFixed(ax, decimals)}"
+}

@@ -1,40 +1,51 @@
 # sunholo/testing_utils
 
 ## When to use this package
-Use for test assertions in AILANG test files. Pure functions returning `Result[string, string]` — "PASS: context" on success, "FAIL: context — expected X but got Y" on failure.
+Pure test assertion helpers (`[effects] max = []`) returning `Result[string, string]` — `"PASS: <context>"` on success, `"FAIL: <context> — <detail>"` on failure.
 
 ## Quick start
 ```ailang
-import pkg/sunholo/testing_utils/assertions (assertEqual, assertContains, assertOk, assertTrue)
+import pkg/sunholo/testing_utils/assertions (
+  assertEqual, assertEqualInt, assertContains, assertOk, assertErr,
+  assertTrue, assertApprox, assertApproxWith, assertListEq,
+  assertDiff, normalizeLineEndings, assertGolden, assertGoldenExact
+)
 
--- String equality
 assertEqual("hello", actual, "greeting field")
-
--- Integer equality
 assertEqualInt(42, computed, "answer")
-
--- Contains check
-assertContains(responseBody, "success", "API response")
-
--- Result check
-assertOk(parseResult, "JSON parsing")
-
--- Boolean check
-assertTrue(isValid, "validation result")
+assertApprox(3.14159265, computed, 1.0e-9, 1.0e-12)
+assertListEq([1, 2, 3], actualList, "sorted values")
+assertDiff(expectedText, actualText, "rendered output")
+assertGolden(fixtureText, actualOutput, "golden snapshot")
 ```
 
-## Exported functions
+## Exported functions (`sunholo/testing_utils/assertions`)
 
-| Function | Module | Signature | Description |
-|----------|--------|-----------|-------------|
-| `assertEqual` | assertions | `(string, string, string) -> Result` | String equality |
-| `assertEqualInt` | assertions | `(int, int, string) -> Result` | Int equality |
-| `assertContains` | assertions | `(string, string, string) -> Result` | Substring check |
-| `assertOk` | assertions | `(Result, string) -> Result` | Result is Ok |
-| `assertErr` | assertions | `(Result, string) -> Result` | Result is Err |
-| `assertTrue` | assertions | `(bool, string) -> Result` | Boolean is true |
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `assertEqual` | `(string, string, string) -> Result[string, string]` | String equality |
+| `assertEqualInt` | `(int, int, string) -> Result[string, string]` | Integer equality |
+| `assertContains` | `(string, string, string) -> Result[string, string]` | Substring check |
+| `assertOk` | `(Result[string, string], string) -> Result[string, string]` | Result is `Ok` |
+| `assertErr` | `(Result[string, string], string) -> Result[string, string]` | Result is `Err` |
+| `assertTrue` | `(bool, string) -> Result[string, string]` | Boolean is `true` |
+| `assertApprox` | `(float, float, float, float) -> Result[string, string]` | Float tolerance check (`expected, actual, relTol, absTol`) |
+| `assertApproxWith` | `(float, float, float, float, string) -> Result[string, string]` | Float tolerance check with custom context |
+| `assertListEq` | `[a]([a], [a], string) -> Result[string, string]` | List equality with length / first mismatch index |
+| `assertDiff` | `(string, string, string) -> Result[string, string]` | String equality with numbered line-by-line diff |
+| `normalizeLineEndings` | `(string) -> string` | Normalize CRLF/CR to LF |
+| `assertGolden` | `(string, string, string) -> Result[string, string]` | Golden compare (LF-normalized, ignores one trailing newline) |
+| `assertGoldenExact` | `(string, string, string) -> Result[string, string]` | Golden compare (LF-normalized, trailing newline significant) |
 
-## Common patterns
-- All functions take a `context` string as last arg for clear error messages
-- Pure functions — no effects required
-- Use with AILANG's inline test system: `test "my test" = assertEqual("expected", actual, "field")`
+## Semantics
+- `assertApprox` uses Python `math.isclose` tolerance: `|expected - actual| <= max(absTol, relTol * max(|expected|, |actual|))`.
+- `assertApprox` rejects `NaN` inputs (including `NaN` vs `NaN`) and mismatched infinities; `+Inf == +Inf` and `-Inf == -Inf` pass.
+- All functions are 100% pure (`! {}`) and strict-bytecode compatible.
+
+## Validation
+```bash
+ailang check --package .
+ailang check --strict-bytecode
+ailang test --package .
+ailang pkg quality --strict .
+```

@@ -1,0 +1,114 @@
+module sunholo/retry/retry_test
+
+import std/datetime (makeDateTime)
+import std/option (Some, None)
+import ./retry (
+  BackoffStrategy, RetryPolicy, CircuitState, CircuitConfig,
+  Fixed, Linear, Exponential,
+  Closed, Open, HalfOpen,
+  defaultPolicy, defaultCircuitConfig, newCircuitBreaker,
+  clampDelay, delayMs, jitteredDelayMs,
+  shouldRetry, isRetryableStatus, parseRetryAfterMs,
+  allowRequest, recordSuccess, recordFailure
+)
+
+test "delayMs: Fixed, Linear, Exponential, and overflow capping" {
+  let base = defaultPolicy();
+  let fixedP = { base | strategy: Fixed, baseDelayMs: 100, maxDelayMs: 500 };
+  let linearP = { base | strategy: Linear, baseDelayMs: 100, maxDelayMs: 350 };
+  let expP = { base | strategy: Exponential, baseDelayMs: 250, maxDelayMs: 1500 };
+  delayMs(fixedP, 0) == 100 &&
+  delayMs(fixedP, 5) == 100 &&
+  delayMs(linearP, 0) == 100 &&
+  delayMs(linearP, 1) == 200 &&
+  delayMs(linearP, 2) == 300 &&
+  delayMs(linearP, 3) == 350 &&
+  delayMs(expP, 0) == 250 &&
+  delayMs(expP, 1) == 500 &&
+  delayMs(expP, 2) == 1000 &&
+  delayMs(expP, 3) == 1500 &&
+  delayMs(expP, 100) == 1500
+}
+
+test "jitteredDelayMs: deterministic and bounded" {
+  let p = { defaultPolicy() | baseDelayMs: 1000, maxDelayMs: 5000, jitterRatioPct: 25 };
+  let j1 = jitteredDelayMs(p, 1, 42);
+  let j2 = jitteredDelayMs(p, 1, 42);
+  let j3 = jitteredDelayMs(p, 1, 99);
+  j1 == j2 &&
+  j1 >= 1500 && j1 <= 2500 &&
+  j3 >= 1500 && j3 <= 2500 &&
+  jitteredDelayMs({ p | jitterRatioPct: 0 }, 1, 42) == 2000
+}
+
+test "shouldRetry and isRetryableStatus" {
+  let p = defaultPolicy();
+  shouldRetry(p, 0, true) &&
+  shouldRetry(p, 3, true) &&
+  !shouldRetry(p, 4, true) &&
+  !shouldRetry(p, 0, false) &&
+  !shouldRetry(p, -1, true) &&
+  isRetryableStatus(408) &&
+  isRetryableStatus(429) &&
+  isRetryableStatus(500) &&
+  isRetryableStatus(503) &&
+  !isRetryableStatus(200) &&
+  !isRetryableStatus(404) &&
+  !isRetryableStatus(400)
+}
+
+test "parseRetryAfterMs: delta-seconds, IMF-fixdate, past date, invalid" {
+  let target = makeDateTime(2026, 12, 28, 12, 0, 15);
+  let now = target - 15000;
+  let past = target + 5000;
+  parseRetryAfterMs("120", now) == Some(120000) &&
+  parseRetryAfterMs("0", now) == Some(0) &&
+  parseRetryAfterMs("  5  ", now) == Some(5000) &&
+  parseRetryAfterMs("-3", now) == None &&
+  parseRetryAfterMs("", now) == None &&
+  parseRetryAfterMs("Mon, 28 Dec 2026 12:00:15 GMT", now) == Some(15000) &&
+  parseRetryAfterMs("Mon, 28 Dec 2026 12:00:15 GMT", past) == Some(0) &&
+  parseRetryAfterMs("not a date", now) == None
+}
+
+test "circuit breaker: Closed -> Open -> HalfOpen -> Closed and failure re-open" {
+  let cfg = { failureThreshold: 2, recoveryTimeoutMs: 1000, halfOpenSuccesses: 2 };
+  let s0 = newCircuitBreaker();
+  let s1 = recordFailure(cfg, s0, 100);
+  let s2 = recordFailure(cfg, s1, 200);
+  let (allowEarly, sEarly) = allowRequest(cfg, s2, 1100);
+  let (allowProbe, s3) = allowRequest(cfg, s2, 1200);
+  let s4 = recordSuccess(cfg, s3);
+  let s5 = recordSuccess(cfg, s4);
+  let sReopen = recordFailure(cfg, s3, 1500);
+  s1 == Closed(1) &&
+  s2 == Open(200) &&
+  !allowEarly && sEarly == Open(200) &&
+  allowProbe && s3 == HalfOpen(0) &&
+  s4 == HalfOpen(1) &&
+  s5 == Closed(0) &&
+  sReopen == Open(1500)
+}
+
+-- Property tests
+
+property "delayMs is always within [0, maxDelayMs]" {
+  forall(attempt: int) =>
+    let p = { defaultPolicy() | baseDelayMs: 100, maxDelayMs: 2000 } in
+    let d = delayMs(p, attempt) in
+    d >= 0 && d <= 2000
+}
+
+property "jitteredDelayMs is always within [0, maxDelayMs]" {
+  forall(attempt: int, seed: int) =>
+    let p = { defaultPolicy() | baseDelayMs: 200, maxDelayMs: 1000, jitterRatioPct: 50 } in
+    let d = jitteredDelayMs(p, attempt, seed) in
+    d >= 0 && d <= 1000
+}
+
+property "exponential delayMs is monotonically non-decreasing in attempt" {
+  forall(raw: int) =>
+    let a = (if raw < 0 then 0 - (raw % 20) else raw % 20) in
+    let p = { defaultPolicy() | baseDelayMs: 50, maxDelayMs: 50000 } in
+    delayMs(p, a) <= delayMs(p, a + 1)
+}

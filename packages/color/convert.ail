@@ -1,0 +1,323 @@
+-- sunholo/color/convert — Pure hex, HSL, CIE L*a*b*, interpolation, and WCAG 2.1 contrast.
+module sunholo/color/convert
+
+import std/math (absFloat, floor, intToFloat, floatToInt, pow, sqrt)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAt, charCode, concat, length, stripPrefix, substring, toLower, trim)
+import ./types (Rgb, Rgba, Hsl, Lab, clampByte, clampUnit, normalizeHue, rgb, rgba, hsl, lab)
+
+-- Hex helpers (private)
+
+pure func hexDigitValue(ch: string) -> Option[int] {
+  let code = charCode(ch);
+  if code >= 48 && code <= 57 then Some(code - 48)
+  else if code >= 97 && code <= 102 then Some(code - 87)
+  else if code >= 65 && code <= 70 then Some(code - 55)
+  else None
+}
+
+pure func parseHexPair(s: string, idx: int) -> Result[int, string] {
+  match (hexDigitValue(charAt(s, idx)), hexDigitValue(charAt(s, idx + 1))) {
+    (Some(hi), Some(lo)) => Ok(hi * 16 + lo),
+    _ => Err("invalid hex character in '${s}'")
+  }
+}
+
+pure func parseHexSingle(s: string, idx: int) -> Result[int, string] {
+  match hexDigitValue(charAt(s, idx)) {
+    Some(d) => Ok(d * 17),
+    None => Err("invalid hex character in '${s}'")
+  }
+}
+
+pure func hexNibble(n: int) -> string
+requires { n >= 0 && n <= 15 }
+ensures { length(result) == 1 }
+{
+  let digits = "0123456789abcdef";
+  charAt(digits, n)
+}
+
+pure func byteToHex(b: int) -> string
+ensures { length(result) == 2 }
+{
+  let c = clampByte(b);
+  concat([hexNibble(c / 16), hexNibble(c % 16)])
+}
+
+pure func roundToByte(x: float) -> int
+ensures { result >= 0 && result <= 255 }
+{
+  clampByte(floatToInt(floor(x + 0.5)))
+}
+
+-- Parse a CSS-style hex color (#RGB, RGB, #RRGGBB, or RRGGBB).
+export pure func fromHex(s: string) -> Result[Rgb, string]
+ensures { match result { Ok(c) => c.r >= 0 && c.r <= 255 && c.g >= 0 && c.g <= 255 && c.b >= 0 && c.b <= 255, Err(msg) => length(msg) > 0 } }
+{
+  let cleaned = toLower(stripPrefix(trim(s), "#"));
+  let n = length(cleaned);
+  if n == 3 then
+    match (parseHexSingle(cleaned, 0), parseHexSingle(cleaned, 1), parseHexSingle(cleaned, 2)) {
+      (Ok(r), Ok(g), Ok(b)) => Ok(rgb(r, g, b)),
+      (Err(e), _, _) => Err(e),
+      (_, Err(e), _) => Err(e),
+      (_, _, Err(e)) => Err(e)
+    }
+  else if n == 6 then
+    match (parseHexPair(cleaned, 0), parseHexPair(cleaned, 2), parseHexPair(cleaned, 4)) {
+      (Ok(r), Ok(g), Ok(b)) => Ok(rgb(r, g, b)),
+      (Err(e), _, _) => Err(e),
+      (_, Err(e), _) => Err(e),
+      (_, _, Err(e)) => Err(e)
+    }
+  else Err("expected 3 or 6 hex digits, got ${show(n)} in '${s}'")
+}
+
+-- Format an Rgb color as lowercase #rrggbb.
+export pure func toHex(c: Rgb) -> string
+ensures { length(result) == 7 }
+{
+  concat(["#", byteToHex(c.r), byteToHex(c.g), byteToHex(c.b)])
+}
+
+-- Parse a CSS-style hex color with optional alpha (#RGB, #RGBA, #RRGGBB, #RRGGBBAA).
+export pure func fromHexRgba(s: string) -> Result[Rgba, string]
+ensures { match result { Ok(c) => c.r >= 0 && c.r <= 255 && c.g >= 0 && c.g <= 255 && c.b >= 0 && c.b <= 255 && c.a >= 0.0 && c.a <= 1.0, Err(msg) => length(msg) > 0 } }
+{
+  let cleaned = toLower(stripPrefix(trim(s), "#"));
+  let n = length(cleaned);
+  if n == 3 || n == 6 then
+    match fromHex(cleaned) {
+      Ok(c) => Ok(rgba(c.r, c.g, c.b, 1.0)),
+      Err(e) => Err(e)
+    }
+  else if n == 4 then
+    match (parseHexSingle(cleaned, 0), parseHexSingle(cleaned, 1), parseHexSingle(cleaned, 2), parseHexSingle(cleaned, 3)) {
+      (Ok(r), Ok(g), Ok(b), Ok(a)) => Ok(rgba(r, g, b, intToFloat(a) / 255.0)),
+      (Err(e), _, _, _) => Err(e),
+      (_, Err(e), _, _) => Err(e),
+      (_, _, Err(e), _) => Err(e),
+      (_, _, _, Err(e)) => Err(e)
+    }
+  else if n == 8 then
+    match (parseHexPair(cleaned, 0), parseHexPair(cleaned, 2), parseHexPair(cleaned, 4), parseHexPair(cleaned, 6)) {
+      (Ok(r), Ok(g), Ok(b), Ok(a)) => Ok(rgba(r, g, b, intToFloat(a) / 255.0)),
+      (Err(e), _, _, _) => Err(e),
+      (_, Err(e), _, _) => Err(e),
+      (_, _, Err(e), _) => Err(e),
+      (_, _, _, Err(e)) => Err(e)
+    }
+  else Err("expected 3, 4, 6, or 8 hex digits, got ${show(n)} in '${s}'")
+}
+
+-- Format an Rgba color as lowercase #rrggbbaa.
+export pure func toHexRgba(c: Rgba) -> string
+ensures { length(result) == 9 }
+{
+  let aByte = roundToByte(clampUnit(c.a) * 255.0);
+  concat(["#", byteToHex(c.r), byteToHex(c.g), byteToHex(c.b), byteToHex(aByte)])
+}
+
+-- Float helpers (private)
+
+pure func maxF(a: float, b: float) -> float {
+  if a >= b then a else b
+}
+
+pure func minF(a: float, b: float) -> float {
+  if a <= b then a else b
+}
+
+-- Convert 8-bit sRGB to HSL (h in [0, 360), s and l in [0, 1]).
+export pure func rgbToHsl(c: Rgb) -> Hsl
+ensures { result.h >= 0.0 && result.h < 360.0 && result.s >= 0.0 && result.s <= 1.0 && result.l >= 0.0 && result.l <= 1.0 }
+{
+  let r = intToFloat(clampByte(c.r)) / 255.0;
+  let g = intToFloat(clampByte(c.g)) / 255.0;
+  let b = intToFloat(clampByte(c.b)) / 255.0;
+  let cMax = maxF(r, maxF(g, b));
+  let cMin = minF(r, minF(g, b));
+  let delta = cMax - cMin;
+  let l = (cMax + cMin) / 2.0;
+  if delta == 0.0 then hsl(0.0, 0.0, l)
+  else
+    let denom = 1.0 - absFloat(2.0 * l - 1.0) in
+    let s = if denom == 0.0 then 0.0 else delta / denom in
+    let hRaw =
+      if cMax == r then 60.0 * ((g - b) / delta)
+      else if cMax == g then 60.0 * ((b - r) / delta + 2.0)
+      else 60.0 * ((r - g) / delta + 4.0) in
+    hsl(normalizeHue(hRaw), s, l)
+}
+
+-- Convert HSL to 8-bit sRGB.
+export pure func hslToRgb(c: Hsl) -> Rgb
+ensures { result.r >= 0 && result.r <= 255 && result.g >= 0 && result.g <= 255 && result.b >= 0 && result.b <= 255 }
+{
+  let h = normalizeHue(c.h);
+  let s = clampUnit(c.s);
+  let l = clampUnit(c.l);
+  let chroma = (1.0 - absFloat(2.0 * l - 1.0)) * s;
+  let hp = h / 60.0;
+  let hMod2 = hp - floor(hp / 2.0) * 2.0;
+  let x = chroma * (1.0 - absFloat(hMod2 - 1.0));
+  let m = l - chroma / 2.0;
+  let (r1, g1, b1) =
+    if hp < 1.0 then (chroma, x, 0.0)
+    else if hp < 2.0 then (x, chroma, 0.0)
+    else if hp < 3.0 then (0.0, chroma, x)
+    else if hp < 4.0 then (0.0, x, chroma)
+    else if hp < 5.0 then (x, 0.0, chroma)
+    else (chroma, 0.0, x);
+  rgb(roundToByte((r1 + m) * 255.0), roundToByte((g1 + m) * 255.0), roundToByte((b1 + m) * 255.0))
+}
+
+-- sRGB transfer functions (IEC 61966-2-1 / WCAG 2.1)
+
+pure func srgbToLinear(u: float) -> float {
+  let c = clampUnit(u);
+  if c <= 0.04045 then c / 12.92
+  else pow((c + 0.055) / 1.055, 2.4)
+}
+
+pure func linearToSrgb(u: float) -> float {
+  let c = clampUnit(u);
+  if c <= 0.0031308 then 12.92 * c
+  else 1.055 * pow(c, 1.0 / 2.4) - 0.055
+}
+
+pure func labF(t: float) -> float {
+  let delta = 6.0 / 29.0;
+  let cube = delta * delta * delta;
+  if t > cube then pow(t, 1.0 / 3.0)
+  else t / (3.0 * delta * delta) + 4.0 / 29.0
+}
+
+pure func labFInv(t: float) -> float {
+  let delta = 6.0 / 29.0;
+  if t > delta then t * t * t
+  else 3.0 * delta * delta * (t - 4.0 / 29.0)
+}
+
+-- Convert 8-bit sRGB to CIE L*a*b* (D65 white point).
+export pure func rgbToLab(c: Rgb) -> Lab
+ensures { result.l >= 0.0 && result.l <= 100.0 }
+{
+  let rl = srgbToLinear(intToFloat(clampByte(c.r)) / 255.0);
+  let gl = srgbToLinear(intToFloat(clampByte(c.g)) / 255.0);
+  let bl = srgbToLinear(intToFloat(clampByte(c.b)) / 255.0);
+  let x = 0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl;
+  let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
+  let z = 0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl;
+  let fx = labF(x / 0.95047);
+  let fy = labF(y / 1.0);
+  let fz = labF(z / 1.08883);
+  lab(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+-- Convert CIE L*a*b* (D65 white point) to 8-bit sRGB, clamping out-of-gamut channels.
+export pure func labToRgb(c: Lab) -> Rgb
+ensures { result.r >= 0 && result.r <= 255 && result.g >= 0 && result.g <= 255 && result.b >= 0 && result.b <= 255 }
+{
+  let fy = (c.l + 16.0) / 116.0;
+  let fx = fy + c.a / 500.0;
+  let fz = fy - c.b / 200.0;
+  let x = 0.95047 * labFInv(fx);
+  let y = 1.0 * labFInv(fy);
+  let z = 1.08883 * labFInv(fz);
+  let rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+  let gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+  let bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+  rgb(
+    roundToByte(linearToSrgb(rl) * 255.0),
+    roundToByte(linearToSrgb(gl) * 255.0),
+    roundToByte(linearToSrgb(bl) * 255.0)
+  )
+}
+
+-- Linearly interpolate between two sRGB colors (t clamped to [0, 1]).
+export pure func lerpRgb(c1: Rgb, c2: Rgb, t: float) -> Rgb
+ensures { result.r >= 0 && result.r <= 255 && result.g >= 0 && result.g <= 255 && result.b >= 0 && result.b <= 255 }
+{
+  let u = clampUnit(t);
+  let r = intToFloat(clampByte(c1.r)) + (intToFloat(clampByte(c2.r)) - intToFloat(clampByte(c1.r))) * u;
+  let g = intToFloat(clampByte(c1.g)) + (intToFloat(clampByte(c2.g)) - intToFloat(clampByte(c1.g))) * u;
+  let b = intToFloat(clampByte(c1.b)) + (intToFloat(clampByte(c2.b)) - intToFloat(clampByte(c1.b))) * u;
+  rgb(roundToByte(r), roundToByte(g), roundToByte(b))
+}
+
+-- Perceptually interpolate between two sRGB colors via CIE L*a*b* (t clamped to [0, 1]).
+export pure func lerpLab(c1: Rgb, c2: Rgb, t: float) -> Rgb
+ensures { result.r >= 0 && result.r <= 255 && result.g >= 0 && result.g <= 255 && result.b >= 0 && result.b <= 255 }
+{
+  let u = clampUnit(t);
+  let l1 = rgbToLab(c1);
+  let l2 = rgbToLab(c2);
+  let mixed = lab(
+    l1.l + (l2.l - l1.l) * u,
+    l1.a + (l2.a - l1.a) * u,
+    l1.b + (l2.b - l1.b) * u
+  );
+  labToRgb(mixed)
+}
+
+-- Euclidean CIE76 color difference between two L*a*b* colors.
+export pure func deltaE76(a: Lab, b: Lab) -> float
+ensures { result >= 0.0 }
+{
+  let dl = a.l - b.l;
+  let da = a.a - b.a;
+  let db = a.b - b.b;
+  sqrt(dl * dl + da * da + db * db)
+}
+
+-- WCAG 2.1 relative luminance in [0.0, 1.0].
+export pure func relativeLuminance(c: Rgb) -> float
+ensures { result >= 0.0 && result <= 1.0 }
+{
+  let rl = srgbToLinear(intToFloat(clampByte(c.r)) / 255.0);
+  let gl = srgbToLinear(intToFloat(clampByte(c.g)) / 255.0);
+  let bl = srgbToLinear(intToFloat(clampByte(c.b)) / 255.0);
+  clampUnit(0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+}
+
+-- WCAG 2.1 contrast ratio in [1.0, 21.0].
+export pure func contrastRatio(a: Rgb, b: Rgb) -> float
+ensures { result >= 1.0 && result <= 21.0 }
+{
+  let l1 = relativeLuminance(a);
+  let l2 = relativeLuminance(b);
+  let hi = maxF(l1, l2);
+  let lo = minF(l1, l2);
+  (hi + 0.05) / (lo + 0.05)
+}
+
+-- True iff contrastRatio(fg, bg) >= 4.5 (WCAG 2.1 AA normal text).
+export pure func meetsWcagAA(fg: Rgb, bg: Rgb) -> bool
+ensures { result == (contrastRatio(fg, bg) >= 4.5) }
+{
+  contrastRatio(fg, bg) >= 4.5
+}
+
+-- True iff contrastRatio(fg, bg) >= 3.0 (WCAG 2.1 AA large text / UI).
+export pure func meetsWcagAALarge(fg: Rgb, bg: Rgb) -> bool
+ensures { result == (contrastRatio(fg, bg) >= 3.0) }
+{
+  contrastRatio(fg, bg) >= 3.0
+}
+
+-- True iff contrastRatio(fg, bg) >= 7.0 (WCAG 2.1 AAA normal text).
+export pure func meetsWcagAAA(fg: Rgb, bg: Rgb) -> bool
+ensures { result == (contrastRatio(fg, bg) >= 7.0) }
+{
+  contrastRatio(fg, bg) >= 7.0
+}
+
+-- True iff contrastRatio(fg, bg) >= 4.5 (WCAG 2.1 AAA large text).
+export pure func meetsWcagAAALarge(fg: Rgb, bg: Rgb) -> bool
+ensures { result == (contrastRatio(fg, bg) >= 4.5) }
+{
+  contrastRatio(fg, bg) >= 4.5
+}

@@ -1,5 +1,15 @@
 # sunholo/http_helpers
 
+## 0.2.0
+
+- feature: add fluent `HttpRequestOptions` record and `defaultRequest()` (`{ defaultRequest() | method: "PUT", timeoutMs: 5000 }`) plus `withHeader`, `withBearer`, `withApiKey`, `withQuery`, `withJsonBody`.
+- feature: add percent-encoded query helpers (`buildQueryString`, `buildUrl`, `mergeQueryParams`) using `std/net.urlEncode`.
+- feature: add `execute` and `executeWith` backed by `std/net.httpRequestWith` (supporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and per-request `timeoutMs`), plus `authPut`, `authPatch`, `authDelete`, `authHead`.
+- feature: add typed `HttpError` ADT (`HttpStatus`, `HttpNetwork`, `HttpParseError`, `HttpInvalidRequest`), status classifiers (`isSuccess`, `isRedirect`, `isClientError`, `isServerError`, `isRetryable`, `isRetryableError`), `formatHttpError`, `requireOkTyped`, `parseJsonResponse`, and RFC 8288 `extractNextLink`.
+- feature: add bounded pagination helpers (`fetchAllPages`, `fetchLinkPages`).
+- fix: align `response.requireOk` parameter type with `std/net.HttpResponse` (includes `bodyBytes: bytes`).
+- quality: add contracts on all exported functions, native tests (`request_test.ail`, `response_test.ail`), and offline `_smoke.ail`.
+
 ## 0.1.5
 
 - fix: align `authGet`/`authPost`/`authPostJson` return type annotations with the

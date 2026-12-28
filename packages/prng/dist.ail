@@ -1,0 +1,265 @@
+-- Continuous and discrete probability distribution samplers built on sunholo/prng/rng.
+--
+-- Pure (! {}) and deterministic. Uses explicit Rng threading throughout.
+-- Note: Uses an internal Lanczos log-gamma helper for large-lambda Poisson/Binomial
+-- rejection sampling until std/math.lgamma (Core-1) is available in stable releases.
+module sunholo/prng/dist
+
+import std/math (PI, absFloat, cos, exp, floatToInt, floor, intToFloat, log, pow, sqrt)
+import ./rng (Rng, nextFloat)
+
+-- Pure Box-Muller transform for a single standard normal variate.
+-- Caller ensures u1 in (0, 1] and u2 in [0, 1).
+export pure func boxMullerZ0(u1: float, u2: float) -> float
+  requires { u1 > 0.0, u1 <= 1.0, u2 >= 0.0, u2 < 1.0 }
+{
+  sqrt(-2.0 * log(u1)) * cos(2.0 * PI() * u2)
+}
+
+-- Pure inverse-CDF transform for Exponential(rate).
+export pure func expTransform(u: float, rate: float) -> float
+  requires { u >= 0.0, u < 1.0, rate > 0.0 }
+  ensures { result >= 0.0 }
+{
+  (0.0 - log(1.0 - u)) / rate
+}
+
+-- Internal Lanczos approximation for log(Gamma(x)), x > 0 (g = 7, n = 9).
+-- Accurate to ~1e-13 for all positive integers (log(k!) = logGammaPos(k + 1)).
+pure func logGammaPos(x: float) -> float {
+  let xm = x - 1.0
+  let s0 = 0.99999999999980993
+  let s1 = s0 + 676.5203681218851 / (xm + 1.0)
+  let s2 = s1 - 1259.1392167224028 / (xm + 2.0)
+  let s3 = s2 + 771.32342877765313 / (xm + 3.0)
+  let s4 = s3 - 176.61502916214059 / (xm + 4.0)
+  let s5 = s4 + 12.507343278686905 / (xm + 5.0)
+  let s6 = s5 - 0.13857109526572012 / (xm + 6.0)
+  let s7 = s6 + 9.9843695780195716e-6 / (xm + 7.0)
+  let s8 = s7 + 1.5056327351493116e-7 / (xm + 8.0)
+  let t = xm + 7.5
+  0.9189385332046727 + (xm + 0.5) * log(t) - t + log(s8)
+}
+
+pure func logFact(k: int) -> float =
+  if k <= 1 then 0.0 else logGammaPos(intToFloat(k) + 1.0)
+
+-- Draw a standard normal variate N(0, 1) via the Box-Muller transform.
+export pure func nextNormal(rng: Rng) -> (float, Rng)
+  ensures { match result { (_, r1) => r1.gamma == rng.gamma } }
+{
+  let (u1Raw, r1) = nextFloat(rng)
+  let (u2, r2) = nextFloat(r1)
+  let u1 = if u1Raw < 1.0e-300 then 1.0e-300 else u1Raw
+  (boxMullerZ0(u1, u2), r2)
+}
+
+-- Draw a normal variate N(mean, stdDev). Caller ensures stdDev >= 0.0.
+export pure func nextNormalWith(mean: float, stdDev: float, rng: Rng) -> (float, Rng)
+  requires { stdDev >= 0.0 }
+  ensures { match result { (_, r1) => r1.gamma == rng.gamma } }
+{
+  let (z, r1) = nextNormal(rng)
+  (mean + stdDev * z, r1)
+}
+
+-- Draw an exponential variate Exp(rate) with mean 1/rate. Caller ensures rate > 0.0.
+export pure func nextExponential(rate: float, rng: Rng) -> (float, Rng)
+  requires { rate > 0.0 }
+  ensures { match result { (x, r1) => x >= 0.0 && r1.gamma == rng.gamma } }
+{
+  let (u, r1) = nextFloat(rng)
+  (expTransform(u, rate), r1)
+}
+
+-- Marsaglia-Tsang rejection loop for Gamma(shape >= 1, scale = 1).
+pure func gammaStandardLoop(d: float, c: float, rng: Rng, remaining: int) -> (float, Rng) {
+  let (x, r1) = nextNormal(rng)
+  let vBase = 1.0 + c * x
+  if vBase <= 0.0 then
+    if remaining <= 0 then (d, r1) else gammaStandardLoop(d, c, r1, remaining - 1)
+  else {
+    let v = vBase * vBase * vBase
+    let (uRaw, r2) = nextFloat(r1)
+    let u = if uRaw < 1.0e-300 then 1.0e-300 else uRaw
+    let x2 = x * x
+    let accepted =
+      if u < 1.0 - 0.0331 * x2 * x2 then true
+      else log(u) < 0.5 * x2 + d * (1.0 - v + log(v))
+    if accepted || remaining <= 0 then
+      (d * v, r2)
+    else
+      gammaStandardLoop(d, c, r2, remaining - 1)
+  }
+}
+
+-- Draw a Gamma(shape, scale) variate (mean = shape * scale, variance = shape * scale^2)
+-- using the Marsaglia-Tsang method (with Ahrens-Dieter boost for shape < 1).
+export pure func nextGamma(shape: float, scale: float, rng: Rng) -> (float, Rng)
+  requires { shape > 0.0, scale > 0.0 }
+  ensures { match result { (x, r1) => x >= 0.0 && r1.gamma == rng.gamma } }
+{
+  if shape < 1.0 then {
+    let (g, r1) = nextGamma(shape + 1.0, 1.0, rng)
+    let (uRaw, r2) = nextFloat(r1)
+    let u = if uRaw < 1.0e-300 then 1.0e-300 else uRaw
+    (g * pow(u, 1.0 / shape) * scale, r2)
+  } else {
+    let d = shape - 1.0 / 3.0
+    let c = 1.0 / sqrt(9.0 * d)
+    let (g, r1) = gammaStandardLoop(d, c, rng, 1024)
+    (g * scale, r1)
+  }
+}
+
+-- Draw a Beta(alpha, beta) variate in [0.0, 1.0] via the ratio of independent Gammas.
+export pure func nextBeta(alpha: float, beta: float, rng: Rng) -> (float, Rng)
+  requires { alpha > 0.0, beta > 0.0 }
+  ensures { match result { (x, r1) => x >= 0.0 && x <= 1.0 && r1.gamma == rng.gamma } }
+{
+  let (x, r1) = nextGamma(alpha, 1.0, rng)
+  let (y, r2) = nextGamma(beta, 1.0, r1)
+  let total = x + y
+  if total <= 0.0 then (0.5, r2) else (x / total, r2)
+}
+
+-- Knuth product method for Poisson(lambda), exact and fast for lambda <= 30.
+pure func poissonKnuthLoop(limit: float, k: int, prod: float, rng: Rng) -> (int, Rng) {
+  let (u, r1) = nextFloat(rng)
+  let nextProd = prod * u
+  if nextProd <= limit then (k, r1) else poissonKnuthLoop(limit, k + 1, nextProd, r1)
+}
+
+-- Hormann (1993) PTRS transformed rejection method for Poisson(lambda > 30).
+pure func poissonPtrsLoop(lam: float, logLam: float, a: float, b: float, logInvAlpha: float, vr: float, rng: Rng, remaining: int) -> (int, Rng) {
+  let (uRaw, r1) = nextFloat(rng)
+  let (v, r2) = nextFloat(r1)
+  let u = uRaw - 0.5
+  let us = 0.5 - absFloat(u)
+  if us <= 0.0 then
+    if remaining <= 0 then (floatToInt(floor(lam)), r2)
+    else poissonPtrsLoop(lam, logLam, a, b, logInvAlpha, vr, r2, remaining - 1)
+  else {
+    let k = floatToInt(floor((2.0 * a / us + b) * u + lam + 0.43))
+    if us >= 0.07 && v <= vr then
+      (k, r2)
+    else if k < 0 || (us < 0.013 && v > us) then
+      if remaining <= 0 then (0, r2)
+      else poissonPtrsLoop(lam, logLam, a, b, logInvAlpha, vr, r2, remaining - 1)
+    else if v <= 0.0 || log(v) + logInvAlpha - log(a / (us * us) + b) <= (0.0 - lam) + intToFloat(k) * logLam - logFact(k) then
+      (k, r2)
+    else if remaining <= 0 then
+      (k, r2)
+    else
+      poissonPtrsLoop(lam, logLam, a, b, logInvAlpha, vr, r2, remaining - 1)
+  }
+}
+
+-- Draw a Poisson(lambda) integer count. Uses Knuth for lambda <= 30 and PTRS for lambda > 30.
+export pure func nextPoisson(lambda: float, rng: Rng) -> (int, Rng)
+  requires { lambda >= 0.0 }
+  ensures { match result { (k, r1) => k >= 0 && r1.gamma == rng.gamma } }
+{
+  if lambda == 0.0 then (0, rng)
+  else if lambda <= 30.0 then poissonKnuthLoop(exp(0.0 - lambda), 0, 1.0, rng)
+  else {
+    let b = 0.931 + 2.53 * sqrt(lambda)
+    let a = -0.059 + 0.02483 * b
+    let invAlpha = 1.1239 + 1.1328 / (b - 3.4)
+    let vr = 0.9277 - 3.6224 / (b - 2.0)
+    poissonPtrsLoop(lambda, log(lambda), a, b, log(invAlpha), vr, rng, 1024)
+  }
+}
+
+-- Direct Bernoulli sum for small n or small np.
+pure func binomBernoulliLoop(remaining: int, p: float, acc: int, rng: Rng) -> (int, Rng) =
+  if remaining <= 0 then (acc, rng)
+  else {
+    let (u, r1) = nextFloat(rng)
+    let nextAcc = if u < p then acc + 1 else acc
+    binomBernoulliLoop(remaining - 1, p, nextAcc, r1)
+  }
+
+-- Devroye first-waiting-time geometric method for Binomial(n, p) with small np.
+pure func binomWaitingLoop(n: int, logQ: float, x: int, sumG: float, rng: Rng) -> (int, Rng) {
+  let (uRaw, r1) = nextFloat(rng)
+  let u = if uRaw < 1.0e-300 then 1.0e-300 else uRaw
+  let nextSum = sumG + log(u) / logQ
+  if nextSum > intToFloat(n) then (x, r1)
+  else binomWaitingLoop(n, logQ, x + 1, nextSum, r1)
+}
+
+-- Hormann (1993) BTRS transformed rejection method for Binomial(n, p) with p <= 0.5, np > 30.
+pure func binomBtrsLoop(
+  n: int, a: float, b: float, c: float, vr: float, alpha: float,
+  lpq: float, m: float, h: float, rng: Rng, remaining: int
+) -> (int, Rng) {
+  let (uRaw, r1) = nextFloat(rng)
+  let (v, r2) = nextFloat(r1)
+  let u = uRaw - 0.5
+  let us = 0.5 - absFloat(u)
+  if us <= 0.0 then
+    if remaining <= 0 then (floatToInt(m), r2)
+    else binomBtrsLoop(n, a, b, c, vr, alpha, lpq, m, h, r2, remaining - 1)
+  else {
+    let k = floatToInt(floor((2.0 * a / us + b) * u + c))
+    if k < 0 || k > n then
+      if remaining <= 0 then (floatToInt(m), r2)
+      else binomBtrsLoop(n, a, b, c, vr, alpha, lpq, m, h, r2, remaining - 1)
+    else if us >= 0.07 && v <= vr then
+      (k, r2)
+    else if us < 0.013 && v > us then
+      if remaining <= 0 then (floatToInt(m), r2)
+      else binomBtrsLoop(n, a, b, c, vr, alpha, lpq, m, h, r2, remaining - 1)
+    else {
+      let vs = v * alpha / (a / (us * us) + b)
+      if vs <= 0.0 || log(vs) <= h - logFact(k) - logFact(n - k) + (intToFloat(k) - m) * lpq then
+        (k, r2)
+      else if remaining <= 0 then
+        (k, r2)
+      else
+        binomBtrsLoop(n, a, b, c, vr, alpha, lpq, m, h, r2, remaining - 1)
+    }
+  }
+}
+
+pure func binomHalf(n: int, p: float, rng: Rng) -> (int, Rng) =
+  if n <= 64 then binomBernoulliLoop(n, p, 0, rng)
+  else if intToFloat(n) * p <= 30.0 then {
+    -- Waiting time counts geometric jumps until > n.
+    let (uRaw, r1) = nextFloat(rng)
+    let u = if uRaw < 1.0e-300 then 1.0e-300 else uRaw
+    let logQ = log(1.0 - p)
+    let g0 = floor(log(u) / logQ)
+    if g0 > intToFloat(n) then (0, r1)
+    else binomWaitingLoop(n, logQ, 1, g0 + 1.0, r1)
+  } else {
+    let q = 1.0 - p
+    let np = intToFloat(n) * p
+    let spq = sqrt(np * q)
+    let b = 1.15 + 2.53 * spq
+    let a = -0.0873 + 0.0248 * b + 0.01 * p
+    let c = np + 0.5
+    let vr = 0.92 - 4.2 / b
+    let alpha = (2.83 + 5.1 / b) * spq
+    let lpq = log(p / q)
+    let m = floor(intToFloat(n + 1) * p)
+    let mi = floatToInt(m)
+    let h = logFact(mi) + logFact(n - mi)
+    binomBtrsLoop(n, a, b, c, vr, alpha, lpq, m, h, rng, 1024)
+  }
+
+-- Draw a Binomial(n, p) integer count in [0, n].
+-- Uses exact Bernoulli trials for n <= 64, waiting-time for np <= 30, and BTRS otherwise.
+export pure func nextBinomial(n: int, p: float, rng: Rng) -> (int, Rng)
+  requires { n >= 0, p >= 0.0, p <= 1.0 }
+  ensures { match result { (k, r1) => k >= 0 && k <= n && r1.gamma == rng.gamma } }
+{
+  if n == 0 || p == 0.0 then (0, rng)
+  else if p == 1.0 then (n, rng)
+  else if p <= 0.5 then binomHalf(n, p, rng)
+  else {
+    let (k, r1) = binomHalf(n, 1.0 - p, rng)
+    (n - k, r1)
+  }
+}
