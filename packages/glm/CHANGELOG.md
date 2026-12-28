@@ -5,7 +5,7 @@
 Version 0.1.1 was withdrawn for revision.
 
 - `glm` computes its own p-values and no longer depends on `sunholo/special_math`. Same functions, types and error cases.
-- Student-t p-values are written from the NIST Digital Library of Mathematical Functions and Abramowitz and Stegun, section 26.7. They agree with SciPy 1.18.0 to 7e-13 relative or better, from 1 to 10^7 degrees of freedom. Before, the difference grew to about 9e-9 at 10^6.
+- Student-t p-values are written from the NIST Digital Library of Mathematical Functions and Abramowitz and Stegun, section 26.7. They agree with SciPy 1.18.0 to about 6e-13 relative in random tests from 2 to 10^7 degrees of freedom, and with the exact formula to 1e-15 at 1. Before, the difference grew to about 9e-9 at 10^6.
 - Normal p-values (logistic and Poisson) use `erfc`, so small ones are no longer rounded to zero: before, everything beyond about |z| = 8.3 was reported as 0.
 - New tests with SciPy reference values for both, down to 1e-300.
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

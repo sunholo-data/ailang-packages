@@ -18,7 +18,7 @@ import pkg/sunholo/glm/fit (fitOls, fitWls, fitRidge, fitLasso, fitLogistic, fit
 - `fitRidge` solves `(X^T X + alpha * I_p) beta = X^T y` and computes sandwich standard errors.
 - `fitLasso` minimizes `(1/(2n)) ||y - X beta||_2^2 + alpha * ||beta||_1` via cyclic coordinate descent (the objective of `sklearn.linear_model.Lasso(fit_intercept=False)`). Because L1 penalties have no closed-form OLS standard errors, `stdErrors`/`testStats` are `0.0` and `pValues` are `1.0` (placeholders; inspect `coefs` directly).
 - `fitLogistic` and `fitPoisson` run Iteratively Reweighted Least Squares (IRLS) with Wald z-statistics, two-sided normal p-values (`erfc` from `std/math`), exact log-likelihood AIC/BIC (`lgamma` for Poisson), deviance, and pseudo-R^2 (`1 - dev / dev_null`).
-- Very small p-values keep their digits: neither test subtracts from 1. Compared with SciPy 1.18.0, the largest relative difference seen was 7e-13, for p-values from 1 down to 1e-307 and 1 to 10^7 degrees of freedom. The exception is |t| above about 1e154, where SciPy returns 0 even if the p-value is not that small. The time per p-value does not grow with the degrees of freedom.
+- Very small p-values keep their digits: neither test subtracts from 1. Compared with SciPy 1.18.0, the largest relative difference seen in random tests was about 6e-13, for p-values from 1 down to 1e-305 and 2 to 10^7 degrees of freedom. At 1 degree of freedom the results match the exact formula `1 - (2/pi) atan(t)` to 1e-15, while SciPy differs from it by up to 2e-11 for very small |t|. SciPy also returns 0 for |t| above about 1e154, even if the p-value is not that small. The time per p-value does not grow with the degrees of freedom.
 
 ## Validation
 
