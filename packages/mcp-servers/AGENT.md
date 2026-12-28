@@ -2,6 +2,7 @@
 
 - `pool`: `read`, `find`, `call`, `refresh`, `stop`. This is all a harness needs, with `schemas` below.
 - `offer` (pure): `schemas` for the model, `meant` for what a call means, `answer` for a result as text.
+- `signin`: `signIn` and `signOut`, the commands `/login` and `/logout`. `login`, `finish` and `logout` in `pool` are under them.
 - `config` (pure): `parse` for the `mcpServers` format.
 - `pipe`: `start`, `ask`, `stop` for one local server.
 
@@ -9,14 +10,14 @@
 import pkg/sunholo/mcp_servers/offer (schemas)
 import pkg/sunholo/mcp_servers/pool (call, find, read, stop)
 
-let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), hidden: modelKeys(), client: "my-agent" }
+let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), hidden: modelKeys(), client: "My agent", page: "" }
 let (servers, wrong) = read(["${home}/.my-agent/mcp.json"])
 let (found, bad) = find(place, servers)      -- once for each session; show `wrong ++ bad` to the person
 -- Offer schemas(found, 12). For a tool call: call(place, found, 12, name, arguments) is Some(answer), or None if it isn't theirs.
 -- At the end: stop(place, servers)
 ```
 
-Run with `--caps FS,Env,Process,Stream,SharedMem,Clock,Net`, and `sh` in `--process-allowlist`. For a remote server on this machine add
+Run with `--caps FS,Env,Process,Stream,SharedMem,Clock,Net,Rand`, and `sh` in `--process-allowlist`. For a remote server on this machine add
 `--net-allow-http --net-allow-localhost`. `--net-timeout` limits remote calls.
 
 ## The file
@@ -30,6 +31,20 @@ Run with `--caps FS,Env,Process,Stream,SharedMem,Clock,Net`, and `sh` in `--proc
 
 `${NAME}` and `${NAME:-default}` come from the environment. `timeout` is in milliseconds, 300,000 if left out. `cwd` works, and
 `"enabled": false` turns a server off.
+
+`"oauth": { "clientId": "...", "clientSecret": "${SECRET}", "callbackPort": 8765 }` is for a service that knows only programs registered by hand.
+
+## Signing in
+
+```ailang
+import pkg/sunholo/mcp_servers/signin (signIn, signOut)
+
+signIn(place, servers, words, "ailang", \line. println(line))   -- `words` is what came after /login. True: signed in, so `find` again
+```
+
+A line that starts with `http` is the address to open: show it in one piece. It waits up to five minutes for the browser, so
+`--process-timeout` must be longer. The model is told to ask the person for `/login NAME`, so offer that command. `page` in `Place` is an https address
+that describes your program, or `""`: see [`mcp_login`](../mcp-login/AGENT.md).
 
 ## Rules
 
@@ -47,4 +62,4 @@ Run with `--caps FS,Env,Process,Stream,SharedMem,Clock,Net`, and `sh` in `--proc
 
 ## Not here
 
-Signing in through a browser (OAuth), the old `sse` kind, resources, prompts, and pictures in results (the model is told there was one).
+The old `sse` kind, resources, prompts, and pictures in results (the model is told there was one).

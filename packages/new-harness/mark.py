@@ -30,10 +30,10 @@ def marked(s):
         s = s.replace(old, new)
 
     # Effects
-    s = s.replace(", Net}", NET + "}")
+    s = s.replace(", Net, Rand}", NET + "⟦mcp:, Rand⟧}").replace(", Net}", NET + "}")
     # Imports
     whole("web", "import pkg/sunholo/web_pages/web")
-    whole("mcp", "import pkg/sunholo/mcp_servers/config", "import pkg/sunholo/mcp_servers/offer", "import pkg/sunholo/mcp_servers/pool")
+    whole("mcp", "import pkg/sunholo/mcp_servers/config", "import pkg/sunholo/mcp_servers/offer", "import pkg/sunholo/mcp_servers/pool", "import pkg/sunholo/mcp_servers/signin")
     whole("skills", "import pkg/sunholo/skills/file", "import pkg/sunholo/skills/folder")
     whole("helpers", "import pkg/sunholo/subagents/pool", "import pkg/sunholo/subagents/task")
     whole("todo", "import pkg/sunholo/todo/list")
@@ -41,7 +41,7 @@ def marked(s):
     whole("undo", "import pkg/sunholo/undo/journal", "import pkg/sunholo/undo/store")
     swap("calls (Action, Write, Edit, EditLines, decodeAction, schemas)", "calls (⟦undo:Action, Write, Edit, EditLines, ⟧decodeAction, schemas)")
     swap("log (Entry, Said, Counted, fromHarness, isPerson, message, messages, toolResult, sent, leftOut)", "log (Entry, Said, Counted, ⟦undo:fromHarness, ⟧⟦questions:isPerson, ⟧message, ⟦todo|questions:messages, ⟧toolResult, sent, leftOut)")
-    swap("file (Extension, changes, commandOf, findTool, withBuiltIns)", "file (Extension, changes, ⟦skills|undo:commandOf, ⟧findTool, withBuiltIns)")
+    swap("file (Extension, changes, commandOf, findTool, withBuiltIns)", "file (Extension, changes, ⟦skills|undo|mcp:commandOf, ⟧findTool, withBuiltIns)")
     swap("file (Session, changesAt, pickTurn, rewindNews, stepsBy, turnRows)", "file (Session, ⟦undo:changesAt, pickTurn, rewindNews, ⟧stepsBy⟦undo:, turnRows⟧)")
     swap("Store (add, folder, keepStep, latest, rewind, turn, turns, useModel)", "Store (add, folder, keepStep, latest, ⟦undo:rewind, turn, turns, ⟧useModel)")
     swap("import std/list (map, forEachE, foldlE, drop, dropWhile, filter, last, length as listLength)", "import std/list (⟦helpers:map, ⟧forEachE, foldlE, drop, ⟦helpers:dropWhile, ⟧⟦questions:filter, ⟧last, length as listLength)")
@@ -71,7 +71,7 @@ def marked(s):
     block("questions", "-- A question ends the turn", "⟦LAST")if "⟦LAST" in s else block("questions", "-- A question ends the turn", "pure func lastWords")
     block("helpers", "pure func lastWords", "-- One line from the person")
     # What the person types
-    swap("-- One line from the person, except /rewind: /undo, /redo, /todo, a /skill with what to do, or a message for the model.", "-- One line from the person⟦undo:, except /rewind⟧: ⟦undo:/undo, /redo, ⟧⟦todo:/todo, ⟧⟦skills:a /skill with what to do, or ⟧a message for the model.")
+    swap("-- One line from the person, except /rewind, /login and /logout: /undo, /redo, /todo, a /skill with what to do, or a message for the model.", "-- One line from the person⟦undo:⟦mcp:, except /rewind, /login and /logout⟧⟦!mcp:, except /rewind⟧⟧⟦!undo:⟦mcp:, except /login and /logout⟧⟧: ⟦undo:/undo, /redo, ⟧⟦todo:/todo, ⟧⟦skills:a /skill with what to do, or ⟧a message for the model.")
     whole("undo", '  "/undo" => turnedBack', '  "/redo" => turnedBack')
     block("todo", '  "/todo" => {', "  _ => {\n⟦" if False else "  _ => {\n    let _ = Undo.begin")
     block("undo", "    let _ = Undo.begin", "    let called = match")
@@ -79,9 +79,14 @@ def marked(s):
     plain = 'answer(s, say(chat, Said(message("user", ⟦questions:Ask.answer(unanswered(chat), line)⟧⟦!questions:line⟧))), 50)'
     block("skills", "    let called = match", "  }\n}\n\n-- The model is told too")
     swap("None => " + said + "\n    }\n⟧", "None => " + plain + "\n    }\n⟧⟦!skills:    " + plain + "\n⟧")
-    block("undo", "-- The model is told too, or it", "func talk(")
-    block("undo", "match commandOf(line) {\n      Some((\"rewind\"", "\n  }\n}\n\ntype Options")
-    swap("\n    }⟧\n  }\n}\n\ntype Options", "\n    }⟧⟦!undo:talk(s, respond(s, chat, line))⟧\n  }\n}\n\ntype Options")
+    block("undo", "-- The model is told too, or it", "-- With the tools the MCP")
+    whole("undo", '      Some(("rewind", n)) =>')
+    whole("mcp", '      Some(("login", words)) =>', '      Some(("logout", words)) =>')
+    block("mcp", "-- With the tools the MCP servers offer now", "func talk(")
+    i = s.index("match commandOf(line) {\n⟦undo:      Some((\"rewind\"")
+    j = s.index("\n  }\n}\n\ntype Options")
+    s = s[:i] + "⟦undo|mcp:" + s[i:j] + "⟧" + s[j:]
+    swap("\n    }⟧\n  }\n}\n\ntype Options", "\n    }⟧⟦!undo:⟦!mcp:talk(s, respond(s, chat, line))⟧⟧\n  }\n}\n\ntype Options")
     # Options
     swap("type Options = { said: string, undo: string, resume: bool, helper: bool,", "type Options = { said: string, ⟦undo:undo: string, ⟧resume: bool, ⟦helpers:helper: bool, ⟧")
     s = s.replace("⟦helpers:helper: bool, ⟧ list", "⟦helpers:helper: bool, ⟧list")
@@ -93,8 +98,8 @@ def marked(s):
     swap('match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => if', '⟦web:match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => ⟧if')
     swap("\n  }) }\n}\n", "\n  })⟦web: }⟧\n}\n")
     swap('session: "", asks: false,', 'session: "",⟦questions: asks: false,⟧')
-    swap('    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter" }, servers: [], found: [], search: search,\n',
-         '⟦web|mcp:    ⟦mcp:mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter" }, servers: [], found: [],⟧⟦web:⟦mcp: ⟧search: search,⟧\n⟧')
+    swap('    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter", page: "" }, servers: [], found: [], search: search,\n',
+         '⟦web|mcp:    ⟦mcp:mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter", page: "" }, servers: [], found: [],⟧⟦web:⟦mcp: ⟧search: search,⟧\n⟧')
     swap("hooks: [onCall(), onResult()] },\n", "hooks: [onCall(), onResult()] }⟦undo|skills:,⟧\n")
     swap('    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },\n', '⟦undo:    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) }⟦skills:,⟧\n⟧')
     block("skills", "    -- Your own first, so a project can't", "  })⟦web")

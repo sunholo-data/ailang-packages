@@ -2,6 +2,7 @@
 
     uvx pytest run_test.py
 """
+import importlib.util
 import json
 import os
 import pathlib
@@ -125,7 +126,7 @@ def play(api, tmp_path, script, *words, stdin="", context="100000", env=None, se
             (home / shared).symlink_to(pathlib.Path.home() / shared)
     env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port), **more}
     setup(home)
-    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net", "--stream-allow-http", "--stream-allow-localhost", "--net-allow-http", "--net-allow-localhost",
+    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net,Rand", "--stream-allow-http", "--stream-allow-localhost", "--net-allow-http", "--net-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--"]
     itself.write_text(f"#!/bin/sh\nexec {shlex.join(map(str, args))} \"$@\"\n")  # for helpers; installed, it is harness-starter
     itself.chmod(0o755)
@@ -438,3 +439,19 @@ def test_rewind_goes_back_with_the_files_in_a_new_session(run, tmp_path):
     assert (tmp_path / "f").read_text() == "one"
     run([], "--resume", "/redo")
     assert (tmp_path / "f").read_text() == "two"
+
+
+def test_signing_in_to_an_mcp_server(run, tmp_path):
+    spec = importlib.util.spec_from_file_location("test_service", pathlib.Path(__file__).parent.parent / "mcp-login/test_service.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    st = m.serve()
+    (tmp_path / "home/.harness").mkdir(parents=True)
+    (tmp_path / "home/.harness/mcp.json").write_text(json.dumps({"mcpServers": {"s": {"url": st.url}}}))
+    browser = tmp_path / "browser"
+    browser.write_text(f"#!{sys.executable}\nimport sys, urllib.request\nurllib.request.urlopen(sys.argv[1]).read()\n")
+    browser.chmod(0o755)
+    seen, lines = run([{"tools": [("mcp__s__who", {})]}, {"say": "ok"}], stdin="/login\n/login s\nwho am I?\n/logout s\n", env={"BROWSER": str(browser)})
+    said = "\n".join(t for _, t in lines)
+    assert "You can sign in to: s." in said and "Signed in to s." in said and "Forgot the login for s." in said
+    assert "mcp__s__who" in seen[0][1] and held(seen[1], "result") == ["you, with access-3"]

@@ -1,0 +1,63 @@
+module sunholo/mcp_servers/signin
+
+-- The commands /login and /logout, for any harness.
+import std/env (getEnvOr)
+import std/list (filter, find, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join, split, toLower, trim)
+import ./config (Address, Program, Server)
+import ./pool (Place, finish, login, logout, refresh)
+
+-- The servers a person could have to sign in to: those that are remote, and have no key in their settings.
+export pure func remote(servers: [Server]) -> [string] ! {}
+ensures { servers != [] || result == [] }
+= map(\s. s.name, filter(\s. match s.way { Program(_) => false, Address(a) => find(\h. toLower(h.name) == "authorization", a.headers) == None }, servers))
+
+pure func named(servers: [Server], name: string) -> Result[Server, string] = match find(\s. s.name == name, servers) {
+  Some(s) => Ok(s),
+  None => Err(match remote(servers) { [] => "None of your MCP servers can be signed in to.", ns => "${if name == "" then "" else "There is no MCP server called ${name}. "}You can sign in to: ${join(", ", ns)}." })
+}
+
+-- After /login: NAME signs in, and NAME ADDRESS ends a login that was done in a browser on another machine. `say` shows a line;
+-- the address to open is a line of its own, starting with http, and must stay in one piece. True if the person is now signed in.
+export func signIn(p: Place, servers: [Server], words: string, ailang: string, say: string -> () ! {IO}) -> bool ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net, Rand}
+requires { p.dir != "", ailang != "" }
+{
+  let (name, answer) = match filter(\w. w != "", split(trim(words), " ")) { n :: rest => (n, join("", rest)), [] => ("", "") }
+  match named(servers, name) {
+    Err(e) => { say(e); false },
+    Ok(s) => if answer != "" then ended(p, s, say, finish(p, s, answer)) else {
+      -- Over ssh the browser is on the machine in front of the person, and can't reach a page on this one.
+      let far = getEnvOr("SSH_CONNECTION", "") != ""
+      match login(p, s, ailang, if far then 0 else 300, \address. told(name, address, far, say)) {
+        Ok(true) => ended(p, s, say, Ok(())),
+        Ok(false) => { if far then () else say("Nobody signed in. /login ${name} starts again."); false },
+        Err(e) => ended(p, s, say, Err(e))
+      }
+    }
+  }
+}
+
+func told(name: string, address: string, far: bool, say: string -> () ! {IO}) -> () ! {IO} {
+  say("To sign in to ${name}, open:")
+  say(address)
+  say(if far then "The page you end on will not load, because it is on this machine and your browser is not. Copy its address and type: /login ${name} ADDRESS"
+    else "Waiting for the browser. If yours is on another machine, the page you end on will not load: stop this, copy that page's address and type: /login ${name} ADDRESS")
+}
+
+func ended(p: Place, s: Server, say: string -> () ! {IO}, r: Result[(), string]) -> bool ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match r {
+  Err(e) => { say("Not signed in to ${s.name}: ${e}."); false },
+  Ok(_) => match refresh(p, s) {
+    Ok(_) => { say("Signed in to ${s.name}."); true },
+    Err(e) => { say("Signed in to ${s.name}, but: ${e}"); true }
+  }
+}
+
+-- After /logout NAME. The login is forgotten on this machine; the service is not told.
+export func signOut(p: Place, servers: [Server], words: string, say: string -> () ! {IO}) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net}
+requires { p.dir != "" }
+= match named(servers, trim(words)) {
+  Err(e) => say(e),
+  Ok(s) => say(if logout(p, s) then "Forgot the login for ${s.name}." else "You were not signed in to ${s.name}.")
+}

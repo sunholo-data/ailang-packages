@@ -1,0 +1,283 @@
+module sunholo/mcp_login/login
+
+-- Signs in to one MCP server, and gives its token. Everything secret is in one file for each server, that only the user can read.
+import std/bytes (toBase64URL, toString)
+import std/clock (now, sleep)
+import std/crypto (sha256Hex)
+import std/fs (createTemp, fileExists, mkdirAllResult, mkdirResult, readFileResult, removeDirResult, removeFileResult, renameFileResult, stat, writeFileResult)
+import std/json (Json, decode, encode, getInt, getString, getBool, jb, jint, jo, js, kv)
+import std/list (filterMap, foldl, length as listLength, map)
+import std/net (HttpResponse, httpRequestWith, urlEncodeForm)
+import std/option (Option, Some, None, getOrElse)
+import std/process (execWith)
+import std/rand (randInt, randomBytes)
+import std/result (Result, Ok, Err)
+import std/string (contains, lines, startsWith, toLower, trim)
+import ./rules (Back, Client, Code, NotOurs, Param, Refused, Resource, Service, Tokens, address, allowed, fromHeader, origin, pasted, readBack, readClient, readResource, readService, readTokens, registration, resourcePlaces, scopes, servicePlaces, tokenRequest, whyNot)
+
+-- `dir` keeps the logins. `url` is the MCP server's. `name` is what the person sees when they are asked to allow you.
+-- `page` is an https address with a description of your program, or "". `client` is a client id the person got from the
+-- service, with its secret, or two "". `port` is the one it was registered with, or 0 for any.
+export type Site = { dir: string, url: string, name: string, page: string, client: string, secret: string, port: int }
+
+-- ---- The file ----
+
+pure func fileOf(dir: string, url: string) -> string = "${dir}/${sha256Hex(url)}.json"
+
+type Login = { url: string, issuer: string, token: string, resource: string, client: Client, tokens: Tokens }
+
+pure func text(j: Json, field: string) -> string = getOrElse(getString(j, field), "")
+
+pure func written(l: Login) -> string = encode(jo([kv("url", js(l.url)), kv("issuer", js(l.issuer)), kv("token", js(l.token)), kv("resource", js(l.resource)), kv("client", js(l.client.id)), kv("secret", js(l.client.secret)), kv("way", js(l.client.way)), kv("access", js(l.tokens.access)), kv("refresh", js(l.tokens.refresh)), kv("until", jint(l.tokens.until)), kv("scope", js(l.tokens.scope))]))
+
+pure func clientIn(j: Json) -> Client = { id: text(j, "client"), secret: text(j, "secret"), way: text(j, "way") }
+
+func load(dir: string, url: string) -> Option[Login] ! {FS} = match readFileResult(fileOf(dir, url)) {
+  Err(_) => None,
+  Ok(t) => match decode(t) {
+    Err(_) => None,
+    Ok(j) => if text(j, "url") != url || text(j, "access") == "" then None else Some({ url: url, issuer: text(j, "issuer"), token: text(j, "token"), resource: text(j, "resource"), client: clientIn(j), tokens: { access: text(j, "access"), refresh: text(j, "refresh"), until: getOrElse(getInt(j, "until"), 0), scope: text(j, "scope") } })
+  }
+}
+
+-- Written beside it first, so that a file is never half there. A temporary file is only for the user, and stays so.
+func put(dir: string, file: string, content: string) -> Result[(), string] ! {FS} = match mkdirAllResult(dir) {
+  Err(e) => Err(e),
+  Ok(_) => match createTemp(dir, "new-*") {
+    Err(e) => Err(e),
+    Ok(tmp) => match writeFileResult(tmp, content) { Err(e) => Err(e), Ok(_) => renameFileResult(tmp, file) }
+  }
+}
+
+-- ---- Asking servers ----
+
+func ask(method: string, url: string, headers: [Param], body: string) -> Result[HttpResponse, string] ! {Net} = match httpRequestWith(method, url, map(\h. { name: h.name, value: h.value }, headers), body, { timeoutMs: 30000 }) {
+  Ok(r) => Ok(r),
+  Err(_) => Err("${origin(url)} could not be reached")
+}
+
+pure func header(r: HttpResponse, name: string) -> string = foldl(\out h. if out == "" && toLower(h.name) == name then h.value else out, "", r.headers)
+
+-- The first place that has something, read.
+func first[a](places: [string], read: string -> Result[a, string], none: string) -> Result[a, string] ! {Net} = match places {
+  [] => Err(none),
+  p :: rest => match ask("GET", p, [{ name: "Accept", value: "application/json" }], "") { Ok(r) if r.ok => read(r.body), _ => first(rest, read, none) }
+}
+
+pure func hello() -> string = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"login\",\"version\":\"1\"}}}"
+
+type Found = { resource: Resource, service: Service, asked: string }
+
+-- Who signs people in for this server.
+func discover(url: string) -> Result[Found, string] ! {Net} = match ask("POST", url, [{ name: "Content-Type", value: "application/json" }, { name: "Accept", value: "application/json, text/event-stream" }], hello()) {
+  Err(e) => Err(e),
+  Ok(r) => if r.ok then Err("it doesn't ask for a login") else if r.status != 401 then Err("it answered HTTP ${show(r.status)}, and not that it wants a login") else {
+    let challenge = header(r, "www-authenticate")
+    let meta = fromHeader(challenge, "resource_metadata")
+    let described = if meta == "" then first(resourcePlaces(url), \b. readResource(url, b), "") else if allowed(url, meta) then first([meta], \b. readResource(url, b), "it doesn't say how to sign in") else Err("it sends you to an address that is not safe to sign in at")
+    let resource = match described {
+      -- Servers from before 2025-06 sign people in themselves, and don't describe it.
+      Err("") => Ok({ resource: url, issuer: origin(url), scopes: [] }),
+      other => other
+    }
+    match resource {
+      Err(e) => Err(e),
+      Ok(res) => match first(servicePlaces(res.issuer), \b. readService(url, res.issuer, b), "it doesn't say how to sign in. It may want a key in its `headers` instead") {
+        Err(e) => Err(if startsWith(e, "it doesn't say") then e else "${origin(res.issuer)}, which signs people in, can't be used: ${e}"),
+        Ok(service) => Ok({ resource: res, service: service, asked: fromHeader(challenge, "scope") })
+      }
+    }
+  }
+}
+
+func clientFor(s: Site, service: Service, redirect: string) -> Result[Client, string] ! {Net} =
+  if s.client != "" then Ok({ id: s.client, secret: s.secret, way: if s.secret == "" then "none" else "client_secret_basic" })
+  else if service.pages && s.page != "" then Ok({ id: s.page, secret: "", way: "none" })
+  else if service.register == "" then Err("it only knows programs that were registered by hand. Register one there, and put its id in the server's settings")
+  else match ask("POST", service.register, [{ name: "Content-Type", value: "application/json" }, { name: "Accept", value: "application/json" }], registration(s.name, redirect)) {
+    Err(e) => Err(e),
+    Ok(r) => if r.ok then readClient(r.body) else Err("${origin(service.register)} would not register this program: ${whyNot(r.status, r.body)}")
+  }
+
+-- ---- Signing in ----
+
+pure func pendingOf(s: Site) -> string = "${fileOf(s.dir, s.url)}.pending"
+
+type Started = { address: string, state: string, port: int }
+
+func secret() -> Result[string, string] ! {Rand} = match randomBytes(32) { Ok(b) => Ok(toBase64URL(b)), Err(e) => Err(e) }
+
+func begin(s: Site) -> Result[Started, string] ! {FS, Net, Rand, Clock} = match (discover(s.url), secret(), secret()) {
+  (Err(e), _, _) => Err(e),
+  (Ok(f), Ok(state), Ok(verifier)) => {
+    let port = if s.port > 0 then s.port else randInt(20000, 60000)
+    let redirect = "http://127.0.0.1:${show(port)}/callback"
+    match clientFor(s, f.service, redirect) {
+      Err(e) => Err(e),
+      Ok(c) => {
+        let before = match load(s.dir, s.url) { Some(l) => if l.issuer == f.service.issuer then l.tokens.scope else "", None => "" }
+        let scope = scopes(f.asked, f.resource.scopes, before, f.service.scopes)
+        let keep = jo([kv("state", js(state)), kv("verifier", js(verifier)), kv("redirect", js(redirect)), kv("at", jint(now())), kv("issuer", js(f.service.issuer)), kv("sendsIssuer", jb(f.service.sendsIssuer)), kv("token", js(f.service.token)), kv("resource", js(f.resource.resource)), kv("scope", js(scope)), kv("client", js(c.id)), kv("secret", js(c.secret)), kv("way", js(c.way))])
+        match put(s.dir, pendingOf(s), encode(keep)) {
+          Err(e) => Err(e),
+          Ok(_) => Ok({ address: address(f.service.authorize, c.id, redirect, scope, state, verifier, f.resource.resource), state: state, port: port })
+        }
+      }
+    }
+  },
+  _ => Err("there is no randomness to make a safe login with")
+}
+
+-- The page the browser comes back to, on this machine only. It writes down what it is given, and says nothing about it.
+pure func page() -> string = "module back
+import std/env (getEnvOr)
+import std/fs (appendFile)
+import std/json (Json, encode, jint, jo, js, kv)
+
+@raw
+@route(\"GET\", \"/callback\")
+export func callback(request: { body: string, headers: Json, method: string, path: string, query: Json }) -> { _body: string, _status: int, _headers: Json } ! {FS, Env} {
+  appendFile(getEnvOr(\"BACK_TO\", \"\"), \"\${encode(request.query)}\\n\")
+  { _body: \"Thank you. You can close this page and go back to the terminal.\", _status: 200, _headers: jo([kv(\"Content-Type\", js(\"text/plain; charset=utf-8\"))]) }
+}
+"
+
+-- Ends when the answer is there, after $LIMIT seconds, or when the program that started it is gone.
+pure func waiting() -> string = "umask 077
+d=$(mktemp -d) || exit 4
+trap 'kill $s 2>/dev/null; rm -rf \"$d\"' EXIT
+trap 'exit 5' INT TERM HUP
+printf '%s' \"$PAGE\" > \"$d/back.ail\"
+BACK_TO=$d/got \"$1\" serve-api --routes-only --no-introspection --port \"$2\" --bind 127.0.0.1 --caps FS,Env \"$d/back.ail\" >/dev/null 2>&1 &
+s=$!
+sleep 0.5
+kill -0 $s 2>/dev/null || exit 3
+if [ -n \"$BROWSER\" ]; then \"$BROWSER\" \"$ADDRESS\"; else for b in open xdg-open; do command -v $b >/dev/null 2>&1 && { $b \"$ADDRESS\"; break; }; done; fi >/dev/null 2>&1 </dev/null &
+n=0
+while kill -0 $PPID 2>/dev/null && kill -0 $s 2>/dev/null && [ $n -lt $((LIMIT * 4)) ]; do
+  grep -qF -- \"$STATE\" \"$d/got\" 2>/dev/null && { cat \"$d/got\"; exit 0; }
+  sleep 0.25
+  n=$((n + 1))
+done
+exit 2
+"
+
+pure func params(line: string) -> [Param] = match decode(line) { Ok(JObject(kvs)) => filterMap(\p. match p.value { JString(v) => Some({ name: p.key, value: v }), _ => None }, kvs), _ => [] }
+
+-- None if nobody answered in time.
+func caught(ailang: string, b: Started, seconds: int) -> Result[Option[[[Param]]], string] ! {Process} = match execWith({ cmd: "sh", args: ["-c", waiting(), "sh", ailang, show(b.port)], env: [{ key: "PAGE", value: page() }, { key: "ADDRESS", value: b.address }, { key: "STATE", value: b.state }, { key: "LIMIT", value: show(seconds) }], clearEnv: false, cwd: "", timeoutMs: (seconds + 15) * 1000 }) {
+  Ok(o) => if o.exitCode == 0 then Ok(Some(map(params, lines(toString(o.stdout))))) else if o.exitCode == 3 then Err("nothing could listen on port ${show(b.port)} for the browser") else Ok(None),
+  Err(_) => Ok(None)
+}
+
+-- Signs in. `tell` gets the address to open, before the browser is opened. With `seconds` over 0 it then waits that long for
+-- the browser, which must be on this machine. With 0, or if nobody answers, `finish` can still end it. Ok(false) means that.
+export func signIn(s: Site, ailang: string, seconds: int, tell: string -> () ! {IO}) -> Result[bool, string] ! {IO, FS, Process, Clock, Net, Rand}
+requires { s.dir != "", s.url != "" }
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+= match begin(s) {
+  Err(e) => Err(e),
+  Ok(b) => {
+    tell(b.address)
+    if seconds <= 0 then Ok(false) else match caught(ailang, b, seconds) {
+      Err(e) => Err(e),
+      Ok(None) => Ok(false),
+      Ok(Some(all)) => match ended(s, all) { Err(e) => Err(e), Ok(_) => Ok(true) }
+    }
+  }
+}
+
+-- Ends a login with the address the browser was sent to, for a browser on another machine. It works for fifteen minutes.
+export func finish(s: Site, answer: string) -> Result[(), string] ! {FS, Clock, Net}
+requires { s.dir != "" }
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+= ended(s, [pasted(trim(answer))])
+
+-- Anything on this machine can call the page, so an answer that isn't ours is passed over, not refused.
+pure func ours(all: [[Param]], j: Json) -> Back = foldl(\out ps. match out { NotOurs => readBack(ps, text(j, "state"), text(j, "issuer"), getBool(j, "sendsIssuer") == Some(true)), _ => out }, NotOurs, all)
+
+func ended(s: Site, all: [[Param]]) -> Result[(), string] ! {FS, Clock, Net} = match readFileResult(pendingOf(s)) {
+  Err(_) => Err("no login is under way"),
+  Ok(t) => match decode(t) {
+    Err(_) => Err("no login is under way"),
+    Ok(j) => if now() - getOrElse(getInt(j, "at"), 0) > 900000 then { let _ = removeFileResult(pendingOf(s)); Err("that login is too old. Start again") } else match ours(all, j) {
+      NotOurs => Err("that is not the answer to this login"),
+      Refused(why) => { let _ = removeFileResult(pendingOf(s)); Err(why) },
+      Code(code) => {
+        -- A code works once, so this can't be tried again.
+        let _ = removeFileResult(pendingOf(s))
+        let l = { url: s.url, issuer: text(j, "issuer"), token: text(j, "token"), resource: text(j, "resource"), client: clientIn(j), tokens: { access: "", refresh: "", until: 0, scope: text(j, "scope") } }
+        match exchange(l, [{ name: "grant_type", value: "authorization_code" }, { name: "code", value: code }, { name: "redirect_uri", value: text(j, "redirect") }, { name: "code_verifier", value: text(j, "verifier") }]) {
+          Err(e) => Err(why(e)),
+          Ok(ts) => put(s.dir, fileOf(s.dir, s.url), written({ l | tokens: ts }))
+        }
+      }
+    }
+  }
+}
+
+-- ---- Tokens ----
+
+-- `over`: the service refused. Otherwise it could not be reached, and may work later.
+type Failed = Over(string) | Later(string)
+
+pure func why(f: Failed) -> string = match f { Over(e) => e, Later(e) => e }
+
+func exchange(l: Login, form: [Param]) -> Result[Tokens, Failed] ! {Net, Clock} = match tokenRequest(l.client, form ++ [{ name: "resource", value: l.resource }]) {
+  (headers, body) => match ask("POST", l.token, headers, body) {
+    Err(e) => Err(Later(e)),
+    Ok(r) => if r.status >= 500 || r.status == 429 then Err(Later("${origin(l.token)} answered HTTP ${show(r.status)}")) else if not r.ok then Err(Over("${origin(l.token)} refused: ${whyNot(r.status, r.body)}")) else match readTokens(r.body, now(), l.tokens) { Ok(t) => Ok(t), Err(e) => Err(Over("${origin(l.token)}: ${e}")) }
+  }
+}
+
+-- The token for a server, renewed if it is about to end. None if nobody has signed in there. `refused` is a token
+-- the server has just turned down, or "": then that one isn't given again.
+export func bearer(dir: string, url: string, refused: string) -> Result[Option[string], string] ! {FS, Clock, Net}
+requires { dir != "" }
+ensures { match result { Ok(Some(t)) => t != "" && (refused == "" || t != refused), Ok(None) => true, Err(e) => e != "" } }
+= match load(dir, url) {
+  None => Ok(None),
+  Some(l) => if good(l, refused, now()) then Ok(Some(l.tokens.access)) else match lock("${fileOf(dir, url)}.lock", 100) {
+    false => Err("another program is renewing the login, and doesn't finish"),
+    true => {
+      let r = renewed(dir, url, refused)
+      let _ = removeDirResult("${fileOf(dir, url)}.lock")
+      r
+    }
+  }
+}
+
+pure func good(l: Login, refused: string, at: int) -> bool = l.tokens.access != refused && (l.tokens.until == 0 || l.tokens.until - at > 30000)
+
+-- A service takes a refresh token used twice for a stolen one, and ends the login. So only one program renews at a time,
+-- and the others then find the new token here.
+func renewed(dir: string, url: string, refused: string) -> Result[Option[string], string] ! {FS, Clock, Net} = match load(dir, url) {
+  None => Ok(None),
+  Some(l) => if good(l, refused, now()) then Ok(Some(l.tokens.access)) else if l.tokens.refresh == "" then { signOut(dir, url); Ok(None) } else match exchange(l, [{ name: "grant_type", value: "refresh_token" }, { name: "refresh_token", value: l.tokens.refresh }]) {
+    Ok(ts) => match put(dir, fileOf(dir, url), written({ l | tokens: ts })) { Ok(_) => if ts.access == refused then Err("the service gives the same token again") else Ok(Some(ts.access)), Err(e) => Err(e) },
+    Err(Later(e)) => Err(e),
+    Err(Over(_)) => { signOut(dir, url); Ok(None) }
+  }
+}
+
+-- A folder can be made only once. One left behind by a program that was stopped is taken away after a minute.
+func lock(d: string, tries: int) -> bool ! {FS, Clock} = match mkdirResult(d) {
+  Ok(_) => true,
+  Err(_) => if tries <= 0 then false else {
+    match stat(d) { Ok(i) => if now() - i.modTimeMs > 60000 then { let _ = removeDirResult(d); () } else sleep(400), Err(_) => sleep(50) }
+    lock(d, tries - 1)
+  }
+}
+
+-- Forgets the login on this machine. The service is not told.
+export func signOut(dir: string, url: string) -> () ! {FS}
+requires { dir != "" }
+= {
+  let _ = removeFileResult(fileOf(dir, url))
+  let _ = removeFileResult("${fileOf(dir, url)}.pending")
+  ()
+}
+
+export func signedIn(dir: string, url: string) -> bool ! {FS}
+requires { dir != "" }
+= match load(dir, url) { Some(_) => true, None => false }

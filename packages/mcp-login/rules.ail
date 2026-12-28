@@ -1,0 +1,237 @@
+module sunholo/mcp_login/rules
+
+-- What the MCP authorization spec (2026-07-28) says a client must check, and the messages it sends. Pure.
+import std/bytes (fromHex, fromString, toBase64, toBase64URL)
+import std/crypto (sha256Hex)
+import std/json (Json, decode, encode, getArray, getBool, getInt, getString, ja, jo, js, kv)
+import std/list (any, filter, filterMap, find as findIn, foldl, map)
+import std/net (parseQuery, parseUrl, urlEncodeForm)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (contains, endsWith, find, join, length, split, startsWith, substring, toLower)
+
+export type Param = { name: string, value: string } deriving (Eq)
+
+-- ---- Addresses ----
+
+pure func upTo(s: string, stop: string) -> string { let i = find(s, stop); if i < 0 then s else substring(s, 0, i) }
+
+pure func after(s: string, start: string) -> string { let i = find(s, start); if i < 0 then "" else substring(s, i + length(start), length(s)) }
+
+-- "https://a.example:8443", in small letters, or "" if it is not a web address that is safe to use.
+export pure func origin(url: string) -> string ! {}
+ensures { url != "" || result == "" }
+tests [("https://A.example:8443/x?y#z", "https://a.example:8443"), ("http://a.example", "http://a.example"), ("https://a@b.example/", ""), ("ftp://a.example", ""), ("https://a.example\\@b/", ""), ("https:///x", ""), ("https://a.example/x y", "")] {
+  let host = toLower(upTo(upTo(upTo(after(url, "://"), "/"), "?"), "#"))
+  let scheme = toLower(upTo(url, "://"))
+  if (scheme != "https" && scheme != "http") || host == "" || startsWith(host, ":") || any(\c. contains(url, c), [" ", "\n", "\r", "\t", "\"", "\\", "<", ">", "`"]) || contains(host, "@") then ""
+  else match parseUrl(url) { Ok(_) => "${scheme}://${host}", Err(_) => "" }
+}
+
+-- The path as it is written, with no slash at the end.
+pure func path(url: string) -> string tests [("https://a.example/x/y/?q", "/x/y"), ("https://a.example/", ""), ("https://a.example", ""), ("https://a.example?u=/x", "")] {
+  let rest = after(upTo(upTo(url, "?"), "#"), "://")
+  let p = substring(rest, length(upTo(rest, "/")), length(rest))
+  if endsWith(p, "/") then substring(p, 0, length(p) - 1) else p
+}
+
+pure func isHere(url: string) -> bool = any(\h. origin(url) == h || startsWith(origin(url), "${h}:"), ["http://127.0.0.1", "http://localhost", "http://[::1]"])
+
+-- Everything about a login goes over https. Only a server on this machine may send you to this machine.
+export pure func allowed(server: string, url: string) -> bool ! {}
+ensures { url != "" || not result }
+tests [(("https://a.example", "https://b.example/x"), true), (("https://a.example", "http://b.example/x"), false), (("https://a.example", "http://127.0.0.1:80/x"), false), (("http://localhost:1/mcp", "http://127.0.0.1:80/x"), true), (("http://localhost:1", "http://localhost.evil.example/"), false), (("https://a.example", "javascript:alert(1)"), false)] {
+  startsWith(origin(url), "https://") || (isHere(server) && isHere(url))
+}
+
+-- Where a server says who signs people in, in the order to try.
+export pure func resourcePlaces(server: string) -> [string] ! {}
+ensures { result != [] }
+tests [("https://a.example/public/mcp", ["https://a.example/.well-known/oauth-protected-resource/public/mcp", "https://a.example/.well-known/oauth-protected-resource"]), ("https://a.example", ["https://a.example/.well-known/oauth-protected-resource"])] {
+  let root = "${origin(server)}/.well-known/oauth-protected-resource"
+  if path(server) == "" then [root] else ["${root}${path(server)}", root]
+}
+
+-- Where the one who signs people in describes itself, in the order to try.
+export pure func servicePlaces(issuer: string) -> [string] ! {}
+ensures { result != [] }
+tests [("https://a.example/t1", ["https://a.example/.well-known/oauth-authorization-server/t1", "https://a.example/.well-known/openid-configuration/t1", "https://a.example/t1/.well-known/openid-configuration"]), ("https://a.example/", ["https://a.example/.well-known/oauth-authorization-server", "https://a.example/.well-known/openid-configuration"])] {
+  let known = "${origin(issuer)}/.well-known"
+  let p = path(issuer)
+  if p == "" then ["${known}/oauth-authorization-server", "${known}/openid-configuration"] else ["${known}/oauth-authorization-server${p}", "${known}/openid-configuration${p}", "${origin(issuer)}${p}/.well-known/openid-configuration"]
+}
+
+-- A token asked for `resource` is meant for `server`: the same place, or one above it.
+export pure func covers(resource: string, server: string) -> bool ! {}
+ensures { resource != "" || not result }
+tests [(("https://a.example", "https://a.example/mcp"), true), (("https://a.example/mcp/", "https://a.example/mcp"), true), (("https://a.example/mc", "https://a.example/mcp"), false), (("https://b.example", "https://a.example/mcp"), false), (("", ""), false)] {
+  origin(resource) != "" && origin(resource) == origin(server) && (path(server) == path(resource) || startsWith(path(server), "${path(resource)}/"))
+}
+
+-- ---- What servers say ----
+
+-- One value from a WWW-Authenticate header. What is inside other quotes is not looked at.
+export pure func fromHeader(header: string, name: string) -> string ! {}
+ensures { header != "" || result == "" }
+tests [(("Bearer resource_metadata=\"https://a/b\", scope=\"x y\"", "scope"), "x y"), (("Bearer error=\"say scope=\", scope=z", "scope"), "z"), (("Bearer my_scope=\"q\"", "scope"), ""), (("", "scope"), "")] {
+  look(split(header, "\""), "${name}=")
+}
+
+pure func look(pieces: [string], key: string) -> string = match pieces {
+  outside :: inside :: rest => {
+    let words = split(outside, ",")
+    if any(\w. endsWith(" ${w}", " ${key}"), words) then inside else match bare(outside, key) { "" => look(rest, key), v => v }
+  },
+  [outside] => bare(outside, key),
+  [] => ""
+}
+
+pure func bare(outside: string, key: string) -> string = foldl(\out w. if out == "" && startsWith(w, key) then substring(w, length(key), length(w)) else out, "", split(join(" ", split(outside, ",")), " "))
+
+pure func text(j: Json, field: string) -> string = getOrElse(getString(j, field), "")
+
+pure func texts(j: Json, field: string) -> [string] = filterMap(\x. match x { JString(s) => Some(s), _ => None }, getOrElse(getArray(j, field), []))
+
+export type Resource = { resource: string, issuer: string, scopes: [string] } deriving (Eq)
+
+export pure func readResource(server: string, body: string) -> Result[Resource, string] ! {}
+ensures { match result { Ok(r) => covers(r.resource, server), Err(e) => e != "" } }
+= match decode(body) {
+  Err(_) => Err("what it says about signing in is not JSON"),
+  Ok(j) => if not covers(text(j, "resource"), server) then Err("it describes the login of another server") else match texts(j, "authorization_servers") {
+    first :: _ => if allowed(server, first) then Ok({ resource: text(j, "resource"), issuer: first, scopes: texts(j, "scopes_supported") }) else Err("it sends you to an address that is not safe to sign in at"),
+    [] => Err("it doesn't say who signs people in")
+  }
+}
+
+-- `pages`: it takes the address of a page about the client as the client's id. `sendsIssuer`: it says who it is when it answers.
+export type Service = { issuer: string, authorize: string, token: string, register: string, pages: bool, sendsIssuer: bool, scopes: [string] } deriving (Eq)
+
+export pure func readService(server: string, issuer: string, body: string) -> Result[Service, string] ! {}
+ensures { match result { Ok(s) => s.issuer == issuer && allowed(server, s.authorize) && allowed(server, s.token), Err(e) => e != "" } }
+= match decode(body) {
+  Err(_) => Err("its description is not JSON"),
+  Ok(j) => {
+    let register = text(j, "registration_endpoint")
+    if text(j, "issuer") != issuer then Err("it says that it is someone else")
+    else if not allowed(server, text(j, "authorization_endpoint")) || not allowed(server, text(j, "token_endpoint")) then Err("its addresses are missing or not safe")
+    else if not any(\m. m == "S256", texts(j, "code_challenge_methods_supported")) then Err("it doesn't protect logins with PKCE")
+    else Ok({ issuer: issuer, authorize: text(j, "authorization_endpoint"), token: text(j, "token_endpoint"), register: if allowed(server, register) then register else "", pages: getBool(j, "client_id_metadata_document_supported") == Some(true), sendsIssuer: getBool(j, "authorization_response_iss_parameter_supported") == Some(true), scopes: texts(j, "scopes_supported") })
+  }
+}
+
+-- ---- Who we are ----
+
+-- `way` is how the secret is sent: "none", "client_secret_post" or "client_secret_basic".
+export type Client = { id: string, secret: string, way: string } deriving (Eq)
+
+export pure func registration(name: string, redirect: string) -> string ! {}
+ensures { result != "" }
+= encode(jo([kv("client_name", js(name)), kv("redirect_uris", ja([js(redirect)])), kv("application_type", js("native")), kv("grant_types", ja([js("authorization_code"), js("refresh_token")])), kv("response_types", ja([js("code")])), kv("token_endpoint_auth_method", js("none"))]))
+
+export pure func readClient(body: string) -> Result[Client, string] ! {}
+ensures { match result { Ok(c) => c.id != "", Err(e) => e != "" } }
+= match decode(body) {
+  Err(_) => Err("its answer is not JSON"),
+  Ok(j) => {
+    let secret = text(j, "client_secret")
+    let way = text(j, "token_endpoint_auth_method")
+    if text(j, "client_id") == "" then Err("it gave no client id") else Ok({ id: text(j, "client_id"), secret: secret, way: if secret == "" then "none" else if way == "" || way == "none" then "client_secret_basic" else way })
+  }
+}
+
+-- ---- Asking ----
+
+export pure func challenge(verifier: string) -> string ! {}
+ensures { result != "" }
+tests [("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")] {
+  match fromHex(sha256Hex(verifier)) { Ok(b) => toBase64URL(b), Err(_) => "" }
+}
+
+-- The scopes to ask for: what the server just asked for, or else all it lists, with what was asked for before.
+export pure func scopes(asked: string, listed: [string], before: string, service: [string]) -> string ! {}
+ensures { asked != "" || listed != [] || before != "" || result == "" }
+tests [(("a b", ["c"], "", []), "a b"), (("", ["c", "d"], "", []), "c d"), (("a", [], "b a", ["offline_access"]), "a b offline_access"), (("", [], "", []), ""), (("", [], "", ["offline_access"]), "")] {
+  let first = if asked != "" then split(asked, " ") else listed
+  let all = foldl(\out s. if s == "" || any(\o. o == s, out) then out else out ++ [s], [], first ++ split(before, " "))
+  -- With no scope at all the service uses its own, and naming one would take those away.
+  let more = if all != [] && any(\s. s == "offline_access", service) && not any(\s. s == "offline_access", all) then ["offline_access"] else []
+  join(" ", all ++ more)
+}
+
+export pure func address(authorize: string, client: string, redirect: string, scope: string, state: string, verifier: string, resource: string) -> string ! {}
+ensures { startsWith(result, authorize) }
+= "${authorize}${if contains(authorize, "?") then "&" else "?"}${urlEncodeForm([{ name: "response_type", value: "code" }, { name: "client_id", value: client }, { name: "redirect_uri", value: redirect }, { name: "state", value: state }, { name: "code_challenge", value: challenge(verifier) }, { name: "code_challenge_method", value: "S256" }, { name: "resource", value: resource }] ++ (if scope == "" then [] else [{ name: "scope", value: scope }]))}"
+
+-- ---- The answer ----
+
+export type Back = NotOurs | Refused(string) | Code(string) deriving (Eq)
+
+-- The first value of a name. If it is there twice, it isn't there: no honest service does that.
+pure func one(ps: [Param], name: string) -> Option[string] = match filter(\p. p.name == name, ps) { [p] => Some(p.value), _ => None }
+
+pure func short(s: string) -> string = if length(s) > 300 then substring(s, 0, 300) else s
+
+-- What came back from the browser. Nothing in it is believed, or shown, before its state and issuer are right.
+export pure func readBack(ps: [Param], state: string, issuer: string, sendsIssuer: bool) -> Back ! {}
+ensures { state != "" || result == NotOurs }
+tests [
+  (([{ name: "state", value: "s" }, { name: "code", value: "c" }], "s", "i", false), Code("c")),
+  (([{ name: "state", value: "x" }, { name: "code", value: "c" }], "s", "i", false), NotOurs),
+  (([{ name: "state", value: "" }, { name: "code", value: "c" }], "", "i", false), NotOurs),
+  (([{ name: "state", value: "s" }, { name: "code", value: "c" }], "s", "i", true), Refused("the answer doesn't say who it is from")),
+  (([{ name: "state", value: "s" }, { name: "error", value: "evil" }, { name: "iss", value: "j" }], "s", "i", false), Refused("the answer came from someone else")),
+  (([{ name: "state", value: "s" }, { name: "error", value: "access_denied" }], "s", "i", false), Refused("access_denied"))
+] {
+  if state == "" || one(ps, "state") != Some(state) then NotOurs else match one(ps, "iss") {
+    Some(who) if who != issuer => Refused("the answer came from someone else"),
+    None if sendsIssuer => Refused("the answer doesn't say who it is from"),
+    _ => match (one(ps, "error"), one(ps, "code")) {
+      (Some(e), _) => Refused(short(match one(ps, "error_description") { Some(d) => "${e}: ${d}", None => e })),
+      (_, Some(c)) => if c == "" then Refused("the answer has no code") else Code(c),
+      _ => Refused("the answer has no code")
+    }
+  }
+}
+
+-- An address pasted from the browser, or only the part after its ?.
+export pure func pasted(s: string) -> [Param] ! {}
+ensures { s != "" || result == [] }
+tests [("http://127.0.0.1:1/callback?code=a%2Bb&state=s", [{ name: "code", value: "a+b" }, { name: "state", value: "s" }]), ("code=a#x", [{ name: "code", value: "a" }])] {
+  let q = if contains(s, "?") then after(s, "?") else s
+  map(\p. { name: p.name, value: p.value }, parseQuery(upTo(q, "#")))
+}
+
+-- ---- Tokens ----
+
+-- `until` is in milliseconds, and 0 if the service didn't say.
+export type Tokens = { access: string, refresh: string, until: int, scope: string } deriving (Eq)
+
+-- A form and its headers for the token endpoint.
+export pure func tokenRequest(c: Client, form: [Param]) -> ([Param], string) ! {}
+ensures { match result { (headers, _) => headers != [] } }
+= {
+  let named = \more. urlEncodeForm(form ++ [{ name: "client_id", value: c.id }] ++ more)
+  let base = [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }, { name: "Accept", value: "application/json" }]
+  if c.secret == "" then (base, named([]))
+  else if c.way == "client_secret_post" then (base, named([{ name: "client_secret", value: c.secret }]))
+  else (base ++ [{ name: "Authorization", value: "Basic ${toBase64(fromString("${formed(c.id)}:${formed(c.secret)}"))}" }], urlEncodeForm(form))
+}
+
+pure func formed(s: string) -> string = after(urlEncodeForm([{ name: "x", value: s }]), "x=")
+
+-- `before` is what we had: a service may leave out what hasn't changed.
+export pure func readTokens(body: string, now: int, before: Tokens) -> Result[Tokens, string] ! {}
+ensures { match result { Ok(t) => t.access != "", Err(e) => e != "" } }
+= match decode(body) {
+  Err(_) => Err("its answer is not JSON"),
+  Ok(j) => if text(j, "access_token") == "" then Err("it gave no token") else if toLower(text(j, "token_type")) != "bearer" then Err("it gave a kind of token that is not supported") else Ok({
+    access: text(j, "access_token"), refresh: getOrElse(getString(j, "refresh_token"), before.refresh),
+    until: match getInt(j, "expires_in") { Some(s) => now + s * 1000, None => 0 }, scope: getOrElse(getString(j, "scope"), before.scope)
+  })
+}
+
+-- Why a token was refused, without the rest of the answer, which could hold one.
+export pure func whyNot(status: int, body: string) -> string ! {}
+ensures { result != "" }
+= match decode(body) { Ok(j) => if text(j, "error") == "" then "HTTP ${show(status)}" else short("${text(j, "error")}${if text(j, "error_description") == "" then "" else ": ${text(j, "error_description")}"}"), Err(_) => "HTTP ${show(status)}" }
