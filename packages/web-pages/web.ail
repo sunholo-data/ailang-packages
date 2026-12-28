@@ -10,7 +10,8 @@ import std/net (HttpResponse, NetError, Transport, DisallowedHost, InvalidHeader
 import std/option (Option, Some, None, getOrElse)
 import std/result (Result, Ok, Err)
 import std/string (contains, find, join, length, replace, startsWith, substring, toLower, trim)
-import ./page (part, readable)
+import ./file (kindOf, markdown)
+import ./page (Page, part, readable)
 import ./search (Service, services, request, hits, listed)
 
 -- A search service and its key. Keep it out of what you print.
@@ -44,7 +45,7 @@ pure func field(kind: string, about: string) -> Json = jo([kv("type", js(kind)),
 export pure func tools(s: Option[Search]) -> [ToolSchema] ! {}
 ensures { listLength(result) > 0 }
 {
-  let fetch = schema("web_fetch", "Read a web page as Markdown, or a text file from the web. A long one comes in parts. It can't run the page's scripts, and it can't sign in.", [
+  let fetch = schema("web_fetch", "Read a web page as Markdown, or a file from the web: text, PDF, Word, Excel, PowerPoint or an e-book. A long one comes in parts. It can't run the page's scripts, and it can't sign in.", [
     kv("url", field("string", "The full address")),
     kv("from", field("integer", "The line to start from, when an earlier part told you to go on")),
     kv("raw", field("boolean", "The page's own HTML instead of Markdown"))
@@ -59,7 +60,7 @@ ensures { listLength(result) > 0 }
 }
 
 -- The answer to a call, or None if the tool is not one of these.
-export func call(s: Option[Search], name: string, arguments: string) -> Option[string] ! {Net}
+export func call(s: Option[Search], name: string, arguments: string) -> Option[string] ! {Net, FS, Process}
 ensures { name != "web_fetch" || result != None }
 =
   if name != "web_fetch" && (name != "web_search" || s == None) then None else match decode(arguments) {
@@ -123,7 +124,7 @@ pure func isText(r: HttpResponse) -> bool {
   named && not contains(start(r.body, 2000), "\u0000")
 }
 
-func fetch(j: Json) -> string ! {Net} = match address(getOrElse(getString(j, "url"), "")) {
+func fetch(j: Json) -> string ! {Net, FS, Process} = match address(getOrElse(getString(j, "url"), "")) {
   Err(e) => "error: ${e}",
   Ok(url) => {
     let asked = getOrElse(getInt(j, "from"), 1)
@@ -137,15 +138,24 @@ func fetch(j: Json) -> string ! {Net} = match address(getOrElse(getString(j, "ur
   }
 }
 
-pure func shown(r: HttpResponse, url: string, from: int, raw: bool) -> string {
+func shown(r: HttpResponse, url: string, from: int, raw: bool) -> string ! {FS, Process} = match kindOf(header(r, "content-type"), url) {
+  Some(kind) if r.ok => match markdown(kind, r.bodyBytes) {
+    Ok(text) => inPart({ title: "", text: text }, from, ""),
+    Err(e) => "error: could not read ${url} as ${kind}: ${e}"
+  },
+  _ => text(r, url, from, raw)
+}
+
+pure func text(r: HttpResponse, url: string, from: int, raw: bool) -> string {
   let page = if isHtml(r) && not raw then readable(r.body, url) else { title: "", text: r.body }
   if not r.ok then "error: ${url} answered ${show(r.status)}${if isText(r) && page.text != "" then ". It says:\n${start(page.text, 500)}" else ""}"
   else if not isText(r) then "error: ${url} is not text but ${header(r, "content-type")}, ${show(size(r.bodyBytes))} bytes. Save it with a command, such as curl -L -o FILE, to work with it"
-  else {
-    let p = part(page.text, from, 16000)
-    let empty = if isHtml(r) && not raw && length(page.text) < 200 && contains(toLower(r.body), "<script") then "\n\n[There is little text here. The page probably needs a browser to draw it.]" else ""
-    let more = if p.next > 0 then "\n\n[There is more. Go on with from: ${show(p.next)}]" else ""
-    let text = if trim(p.text) == "" then (if from > 1 then "[There is nothing from line ${show(from)} on.]" else "[The page is empty.]") else p.text
-    "${notice("A page")}\n${if page.title == "" then "" else "Title: ${page.title}\n"}\n${text}${more}${empty}"
-  }
+  else inPart(page, from, if isHtml(r) && not raw && length(page.text) < 200 && contains(toLower(r.body), "<script") then "\n\n[There is little text here. The page probably needs a browser to draw it.]" else "")
+}
+
+pure func inPart(page: Page, from: int, note: string) -> string {
+  let p = part(page.text, from, 16000)
+  let more = if p.next > 0 then "\n\n[There is more. Go on with from: ${show(p.next)}]" else ""
+  let body = if trim(p.text) == "" then (if from > 1 then "[There is nothing from line ${show(from)} on.]" else "[The page is empty.]") else p.text
+  "${notice("A page")}\n${if page.title == "" then "" else "Title: ${page.title}\n"}\n${body}${more}${note}"
 }
