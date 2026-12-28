@@ -4,7 +4,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 
 | To change | Edit in `main.ail` |
 |---|---|
-| What the model may do | `tools` (what it reads) and `use` (what happens) |
+| What the model may do | `tools` (what it reads) and `use` (what happens). To edit by line numbers, or check each saved file, see [`coding_tools`](../coding-tools/AGENT.md) |
 | Which models it can use | `models` for the short names and keys, `think` and `setup` for another provider |
 | How it behaves | the system message in `main` |
 | How it looks | `show1`, `called` |

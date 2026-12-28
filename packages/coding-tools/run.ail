@@ -1,0 +1,112 @@
+module sunholo/coding_tools/run
+
+-- Does what the model asked for. Nothing here asks the person first.
+import std/bytes (toString)
+import std/crypto (sha256Hex)
+import std/fs (readFileResult, writeFileResult, isDir, listDir, mkdirAllResult)
+import std/list (length as listLength, reverse, take, drop)
+import std/option (Option, Some, None)
+import std/process (execWith, ProcessOutput, ProcessError, NotAllowed, NotFound as NoProgram, PermissionDenied, Timeout, OutputLimitExceeded, SpawnFailed, AbnormalExit)
+import std/result (Result, Ok, Err)
+import std/string (split, join, contains, trim, length, startsWith, substring)
+import ./calls (Action, Read, Write, Edit, EditLines, Bash, Grep, Glob, Bad)
+import ./lines (Applied, Refused, tagOf, edit as editLines)
+import ./text (applyEdit, Edited, NotFound, Ambiguous, Unchanged, clip, numbered, commandLimitMs)
+
+-- `edit` is what schemas was given. For "lines", texts the model has seen are kept in the folder `seen`.
+-- `hidden` are variables that commands don't get: modelKeys(), for instance.
+export type Place = { edit: string, seen: string, hidden: [string] }
+
+pure func parentOf(path: string) -> string tests [("a/b/c.txt", "a/b"), ("c.txt", "."), ("/c", "/")] {
+  let up = join("/", reverse(drop(1, reverse(split(path, "/")))))
+  if up != "" then up else if startsWith(path, "/") then "/" else "."
+}
+
+pure func outcome(r: Result[ProcessOutput, ProcessError]) -> (int, string) = match r {
+  Ok(o) => (o.exitCode, "${toString(o.stdout)}${toString(o.stderr)}"),
+  Err(Timeout(ms, out, err)) => (124, "${toString(out)}${toString(err)}\n[stopped after ${show(ms / 1000)} s]"),
+  Err(OutputLimitExceeded(n, out, err)) => (1, "${toString(out)}${toString(err)}\n[stopped: more than ${show(n)} bytes of output]"),
+  Err(AbnormalExit(_, sig, out, err)) => (1, "${toString(out)}${toString(err)}\n[killed by ${sig}]"),
+  Err(NotAllowed(m)) => (126, "not allowed: ${m}"),
+  Err(NoProgram(m)) => (127, "not found: ${m}"),
+  Err(PermissionDenied(m)) => (126, "permission denied: ${m}"),
+  Err(SpawnFailed(m)) => (1, "could not start: ${m}")
+}
+
+export func command(cmd: string, args: [string], ms: int) -> (int, string) ! {Process}
+requires { cmd != "", ms > 0 }
+{ outcome(execWith({ cmd: cmd, args: args, env: [], clearEnv: false, cwd: "", timeoutMs: ms })) }
+
+-- Model keys are for calling the model, not for commands the model writes.
+export pure func modelKeys() -> [string] ! {}
+ensures { listLength(result) > 0 }
+= ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OLLAMA_API_KEY"]
+
+pure func without(hidden: [string], c: string) -> string tests [((["A", "B"], "ls"), "unset A B\nexec 2>&1\nls"), (([], "ls"), "exec 2>&1\nls")] {
+  "${if hidden == [] then "" else "unset ${join(" ", hidden)}\n"}exec 2>&1\n${c}"
+}
+
+-- Text the model has seen, kept by path and tag, so a late edit can be placed or refused.
+pure func seenFile(at: Place, path: string, tag: string) -> string = "${at.seen}/${substring(sha256Hex(path), 0, 16)}-${tag}"
+
+func remember(at: Place, path: string, text: string) -> string ! {FS} = if at.edit != "lines" then "" else {
+  let tag = tagOf(text)
+  let _ = mkdirAllResult(at.seen)
+  let _ = writeFileResult(seenFile(at, path, tag), text)
+  "[${path}#${tag}]\n"
+}
+
+func recall(at: Place, path: string, tag: string) -> Option[string] ! {FS} = if length(tag) != 4 || contains(tag, "/") then None else match readFileResult(seenFile(at, path, tag)) {
+  Ok(t) => Some(t),
+  Err(_) => None
+}
+
+func save[e](path: string, text: string, done: string, at: Place, check: (string, string) -> string ! {e}) -> string ! {FS, e} = match mkdirAllResult(parentOf(path)) {
+  Err(e) => "error: ${e}",
+  Ok(_) => match writeFileResult(path, text) {
+    Err(e) => "error: ${e}",
+    Ok(_) => "${remember(at, path, text)}${done}${check(path, text)}"
+  }
+}
+
+-- Does what was asked, and gives the text for the model. `check(path, text)` runs after each save, and what it gives is added:
+-- noCheck, ailangCheck, or your own linter.
+export func run[e](a: Action, at: Place, check: (string, string) -> string ! {e}) -> string ! {FS, Process, e}
+requires { at.edit != "lines" || at.seen != "" }
+{ match a {
+  Bad(why) => "error: ${why}",
+  Read(p, from, n) => if isDir(p) then join("\n", take(1000, listDir(p))) else match readFileResult(p) {
+    Err(e) => "error: ${e}",
+    Ok(t) => "${remember(at, p, t)}${clip(numbered(t, from, n), 60000)}"
+  },
+  Write(p, c) => save(p, c, "wrote ${show(length(c))} characters to ${p}", at, check),
+  Edit(p, old, new) => match readFileResult(p) {
+    Err(e) => "error: ${e}",
+    Ok(t) => match applyEdit(t, old, new) {
+      Edited(t2) => save(p, t2, "edited ${p}", at, check),
+      NotFound => "error: `old` was not found in ${p}. Read the file again and copy the text exactly.",
+      Ambiguous(n) => "error: `old` occurs ${show(n)} times in ${p}. Include more of the text around it.",
+      Unchanged => "error: `old` and `new` are the same"
+    }
+  },
+  EditLines(p, tag, cs) => match readFileResult(p) {
+    Err(e) => "error: ${e}",
+    Ok(t) => match editLines(t, tag, recall(at, p, tag), cs) {
+      Applied(t2, line) => save(p, t2, "edited ${p}; it now reads:\n${numbered(t2, line - 2, 12)}", at, check),
+      Refused(why) => "error: ${why}"
+    }
+  },
+  Bash(c, s) => {
+    let (code, out) = command("sh", ["-c", without(at.hidden, c)], commandLimitMs(s))
+    "${clip(out, 30000)}\n[exit ${show(code)}]"
+  },
+  Grep(p, where) => {
+    let (code, out) = command("grep", ["-rnIE", "--exclude-dir=.git", "--exclude-dir=node_modules", "-e", p, "--", where], 60000)
+    if code == 1 && trim(out) == "" then "no matches" else clip(out, 30000)
+  },
+  Glob(p, where) => {
+    let test = if contains(p, "/") then ["-path", "*/${p}"] else ["-name", p]
+    let (_, out) = command("find", [where, "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f"] ++ test ++ ["-print"], 60000)
+    if trim(out) == "" then "no matches" else clip(out, 30000)
+  }
+} }
