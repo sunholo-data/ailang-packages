@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0
+
+- `/undo` puts back the files changed for your last message, what helpers did included. `/redo` brings the changes back. With `sunholo/undo`.
+
 ## 0.8.1
 
 - New tool results that are too big to fit are shortened, with `sunholo/compaction` 0.2.0. Before, a step that read many files could pass the limit.

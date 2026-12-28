@@ -15,11 +15,11 @@ import std/process (exec)
 import std/result (Result, Ok, Err)
 import std/sharedmem as Memory
 import std/string (join, trim, length, substring, startsWith, stringToInt)
-import pkg/sunholo/coding_tools/calls (decodeAction, schemas)
+import pkg/sunholo/coding_tools/calls (Action, Write, Edit, EditLines, decodeAction, schemas)
 import pkg/sunholo/coding_tools/check (noCheck)
 import pkg/sunholo/coding_tools/run (modelKeys, run)
 import pkg/sunholo/coding_tools/text (clip)
-import pkg/sunholo/compaction/log (Entry, Said, Counted, message, toolResult, sent, leftOut)
+import pkg/sunholo/compaction/log (Entry, Said, Counted, fromHarness, message, toolResult, sent, leftOut)
 import pkg/sunholo/compaction/room (Why, Full, Refused, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, recallTool, tooLong)
 import pkg/sunholo/anthropic_messages/client as Claude
 import pkg/sunholo/anthropic_messages/wire (Text as ClaudeText)
@@ -39,9 +39,11 @@ import pkg/sunholo/subagents/pool (runAll)
 import pkg/sunholo/subagents/task as Helpers (Rules, brief, parse, report, tool as helperTool)
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
+import pkg/sunholo/undo/journal (Report, news as undoNews, rows as undoRows)
+import pkg/sunholo/undo/store as Undo (Place, saving, undo, redo)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host }
+type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place }
 type Chat = { log: [Entry], native: [Native], saved: int, exts: [Extension] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -83,10 +85,18 @@ export pure func tools() -> [ToolSchema] ! {}
 ensures { listLength(result) > 0 }
 = schemas("text")
 
-func use(c: ToolCall, log: [Entry]) -> string ! {FS, Process} = match c.name {
+func use(s: Setup, c: ToolCall, log: [Entry]) -> string ! {IO, FS, Process} = match c.name {
   "recall" => recall(log, c.arguments),
-  _ => run(decodeAction(c.name, c.arguments), { edit: "text", seen: "", hidden: modelKeys() }, noCheck)
+  _ => {
+    let action = decodeAction(c.name, c.arguments)
+    let done = saving(s.undo, fileOf(action), \_. run(action, { edit: "text", seen: "", hidden: modelKeys() }, noCheck))
+    if done.problem == "" then () else println(done.problem)
+    done.result
+  }
 }
+
+-- The file a call changes, so that /undo can put it back. What a command changes is not known.
+pure func fileOf(a: Action) -> string = match a { Write(p, _) => p, Edit(p, _, _) => p, EditLines(p, _, _) => p, _ => "" }
 
 -- ---- Extensions: tools the model writes itself, and hooks ----
 
@@ -100,7 +110,7 @@ func renew(s: Setup, chat: Chat) -> (Chat, [string]) ! {IO, FS, Process} {
 
 func perform(s: Setup, chat: Chat, c: ToolCall) -> string ! {IO, FS, Process, Stream} = match findTool(chat.exts, c.name) {
   Some(t) => match call(s.host, t, c.arguments, 120000) { Ok(out) => out, Err(e) => "error: ${e}" },
-  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else use(c, chat.log)
+  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else use(s, c, chat.log)
 }
 
 -- ---- Helpers: parts of a job, each done by another run of this program ----
@@ -113,7 +123,7 @@ pure func marker() -> string = "--- answer ---"
 func help(s: Setup, arguments: string) -> string ! {IO, FS, Process, Stream} = match parse(arguments, rules()) {
   Err(e) => "error: ${e}",
   Ok(ts) => {
-    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--helper", brief(t)] }, ts), 4, ".harness-helpers", \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
+    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--undo", s.undo.dir, "--helper", brief(t)] }, ts), 4, ".harness-helpers", \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
     report(map(\e. { name: e.name, failed: e.code != 0, answer: join("\n", drop(1, dropWhile(\l. l != marker(), e.lines))) }, done))
   }
 }
@@ -191,20 +201,43 @@ func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Strea
 
 pure func lastWords(c: Chat) -> string = match last(sent(c.log)) { Some(m) => if m.role == "assistant" then m.content else "It ended without an answer.", None => "" }
 
+-- One line from the person: /undo, /redo, or a message for the model.
+func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Process, Stream, SharedMem} = match trim(line) {
+  "/undo" => turnedBack(s, chat, undo(s.undo)),
+  "/redo" => turnedBack(s, chat, redo(s.undo)),
+  _ => {
+    let _ = Undo.begin(s.undo, line)
+    answer(s, say(chat, Said(message("user", line))), 50)
+  }
+}
+
+-- The model is told too, or it would believe its changes still stand.
+func turnedBack(s: Setup, chat: Chat, r: Result[Report, string]) -> Chat ! {IO, FS} = match r {
+  Err(e) => {
+    println(e)
+    chat
+  },
+  Ok(done) => {
+    forEachE(\l. println(plain(l)), undoRows(s.undo.cwd, done))
+    save(s, say(chat, Said(fromHarness(undoNews(s.undo.cwd, done)))))
+  }
+}
+
 func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
   print("> ")
   flush()
   match readLineOpt() {
     None => println(""),
-    Some(line) => if trim(line) == "" then talk(s, chat) else talk(s, answer(s, say(chat, Said(message("user", line))), 50))
+    Some(line) => if trim(line) == "" then talk(s, chat) else talk(s, respond(s, chat, line))
   }
 }
 
-type Options = { said: string, resume: bool, helper: bool, list: bool, words: [string] }
+type Options = { said: string, undo: string, resume: bool, helper: bool, list: bool, words: [string] }
 
 pure func options(words: [string], o: Options) -> Options = match words {
   "-m" :: m :: rest => options(rest, { o | said: m }),
   "--resume" :: rest => options(rest, { o | resume: true }),
+  "--undo" :: dir :: rest => options(rest, { o | undo: dir }),
   "--helper" :: rest => { o | helper: true, words: rest },
   "--models" :: _ => { o | list: true },
   _ => { o | words: words }
@@ -226,13 +259,14 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
   Ok(key) => if stringToInt(getEnvOr("HARNESS_CONTEXT", "1")) == None || startsWith(getEnvOr("HARNESS_CONTEXT", "1"), "-") then Err("HARNESS_CONTEXT must be a number of tokens") else Ok({
     url: if isClaude(c.model) then "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1" else getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
     key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "",
-    host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", hidden: modelKeys(), hooks: [onCall(), onResult()] }
+    host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", hidden: modelKeys(), hooks: [onCall(), onResult()] },
+    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) }
   })
 }
 
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
   let h = models(getEnvOr("HOME", "."))
-  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), resume: false, helper: false, list: false, words: [] })
+  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), undo: "", resume: false, helper: false, list: false, words: [] })
   if o.list then forEachE(println, rows(available(h), "")) else match previous(o.resume) {
     Err(e) => stop(e),
     Ok(old) => match choose(h, o.said, old) {
@@ -243,16 +277,16 @@ export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
 }
 
 func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
-  let asked = Said(message("user", join(" ", o.words)))
+  let asked = join(" ", o.words)
   if o.helper then {
     let (chat, _) = renew(s0, fresh(s0))
-    println("${marker()}\n${lastWords(answer({ s0 | command: "" }, say(chat, asked), 50))}")
+    println("${marker()}\n${lastWords(answer({ s0 | command: "", undo: { s0.undo | dir: o.undo } }, say(chat, Said(message("user", asked))), 50))}")
   } else match open(s0, old, c) {
     Err(e) => stop(e),
     Ok((chat0, path)) => {
-      let s = { s0 | session: path }
+      let s = { s0 | session: path, undo: { s0.undo | dir: "${path}.undo" } }
       let (chat, _) = renew(s, chat0)
-      if o.words == [] then talk(s, chat) else { let _ = answer(s, say(chat, asked), 50); () }
+      if o.words == [] then talk(s, chat) else { let _ = respond(s, chat, asked); () }
     }
   }
 }
