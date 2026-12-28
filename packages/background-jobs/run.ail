@@ -1,0 +1,171 @@
+module sunholo/background_jobs/run
+
+-- Starts jobs that go on when the call that started them returns, and even when that whole program ends: a harness that
+-- starts a process for each message can use them too. A job is a folder with its output and how it ended. Each is watched by a
+-- shell that stops it when `owner`, the program the person sees, is gone.
+import std/clock (now, sleep)
+import std/fs (fileExists, isDir, listDir, mkdirAllResult, readFileResult, removeDirResult, removeFileResult, writeFileResult)
+import std/list (all, any, filter, flatMapE, forEachE, length as listLength, map, mapE, sortBy)
+import std/option (Option, Some, None, getOrElse)
+import std/process (exec)
+import std/result (Result, Ok, Err)
+import std/string (join, split, stringToInt, trim)
+import std/bytes (toString)
+import ./job (Job, Request, Command, Helper, Check, Wait, Stop, end, fits, news, parse, row)
+
+-- `dir` holds a folder for each job, and no other program may use it. `owner` is a process id; 0 is no owner, and then
+-- jobs run until they end. `hidden` are environment variables a command doesn't get, such as your model keys. A helper gets them.
+export type Place = { dir: string, owner: int, hidden: [string] }
+
+-- $1 is the job's folder, $2 the owner, the rest the command. The job gets a process group of its own, so that all
+-- it starts can be stopped with it: `setsid` does that on Linux, and `set -m` where there is none.
+pure func script() -> string = "d=$1 owner=$2; shift 2
+(
+  if command -v setsid >/dev/null; then setsid \"$@\" >\"$d/out\" 2>&1 & else set -m; \"$@\" >\"$d/out\" 2>&1 & fi
+  job=$!; echo $job >\"$d/pid\"
+  watch=
+  if [ \"$owner\" != 0 ]; then
+    ( while kill -0 $owner && [ -d \"$d\" ]; do sleep 1; done; kill -TERM -$job; sleep 2; kill -KILL -$job ) & watch=$!
+  fi
+  wait $job; code=$?
+  [ -z \"$watch\" ] || kill $watch
+  { echo $code; date +%s; } >\"$d/new\"; mv \"$d/new\" \"$d/ended\"
+) </dev/null >/dev/null 2>&1 &
+n=0; while [ ! -s \"$d/pid\" ] && [ $n -lt 100 ]; do sleep 0.05; n=$((n + 1)); done"
+
+func sh(code: string, args: [string]) -> Result[string, string] ! {Process} = match exec("sh", ["-c", code, "sh"] ++ args) {
+  Ok(o) => if o.exitCode == 0 then Ok(toString(o.stdout)) else Err(trim(toString(o.stderr))),
+  Err(e) => Err(show(e))
+}
+
+func said(path: string) -> string ! {FS} = match readFileResult(path) { Ok(t) => trim(t), Err(_) => "" }
+
+func load(dir: string, name: string) -> Option[Job] ! {FS} {
+  let d = "${dir}/${name}"
+  if not fits(name) || not isDir(d) then None else {
+    let number = \t. getOrElse(stringToInt(t), 0)
+    let (code, ended) = match split(said("${d}/ended"), "\n") { [c, at] => (Some(number(c)), number(at) * 1000), _ => (None, 0) }
+    let began = number(said("${d}/began"))
+    Some({ name: name, what: said("${d}/what"), began: began, ended: if ended < began then began else ended, code: code, told: fileExists("${d}/told") })
+  }
+}
+
+pure func byStart(a: Job, b: Job) -> int = if a.began < b.began then 0 - 1 else if a.began > b.began then 1 else 0
+
+-- Every job there has been, oldest first.
+export func jobs(dir: string) -> [Job] ! {FS}
+ensures { all(\j. fits(j.name), result) }
+= if not isDir(dir) then [] else sortBy(byStart, flatMapE(\n. match load(dir, n) { Some(j) => [j], None => [] }, listDir(dir)))
+
+func remove(d: string) -> () ! {FS} {
+  forEachE(\f. { let _ = removeFileResult("${d}/${f}"); () }, ["what", "began", "pid", "out", "new", "ended", "told"])
+  let _ = removeDirResult(d)
+  ()
+}
+
+func going(dir: string, name: string) -> bool ! {FS} = match load(dir, name) { Some(j) => j.code == None, None => false }
+
+-- `command` is a program and its arguments; `what` is how it is shown. The name of a job that has ended may be used again.
+export func start(p: Place, name: string, what: string, command: [string]) -> Result[(), string] ! {FS, Process, Clock}
+ensures { match result { Err(why) => why != "", Ok(_) => true } }
+= if not fits(name) then Err("${name} can't be a job's name")
+else if going(p.dir, name) then Err("there is a job called ${name} already; choose another name")
+else {
+  let d = "${p.dir}/${name}"
+  remove(d)
+  match mkdirAllResult(d) {
+    Err(e) => Err("could not make ${d}: ${e}"),
+    Ok(_) => {
+      let _ = writeFileResult("${d}/what", join(" ", split(what, "\n")))
+      let _ = writeFileResult("${d}/began", show(now()))
+      match sh("${if p.hidden == [] then "" else "unset ${join(" ", p.hidden)}\n"}${script()}", [d, show(p.owner)] ++ command) { Ok(_) => Ok(()), Err(e) => Err("could not start it: ${e}") }
+    }
+  }
+}
+
+-- The end of what a job has printed. It may still be running.
+export func output(dir: string, name: string, most: int) -> string ! {FS, Process}
+requires { most > 0 }
+= if not fits(name) then "" else match sh("tail -c \"$2\" \"$1\" 2>/dev/null || true", ["${dir}/${name}/out", show(most + 200)]) { Ok(t) => end(t, most), Err(_) => "" }
+
+-- Stops a job and all it has started, and waits until it is gone. False if there is no such job running.
+export func stop(dir: string, name: string) -> bool ! {FS, Process}
+requires { name != "" }
+= if not going(dir, name) then false else {
+    let _ = sh("p=$(cat \"$1/pid\") || exit 0; kill -TERM -$p 2>/dev/null; n=0
+while [ ! -e \"$1/ended\" ] && [ $n -lt 60 ]; do [ $n != 40 ] || kill -KILL -$p 2>/dev/null; sleep 0.05; n=$((n + 1)); done", ["${dir}/${name}"])
+    true
+}
+
+pure func running(js: [Job]) -> [Job] = filter(\j. j.code == None, js)
+
+-- Stops every job and removes the folder. Call it when the person leaves, and before the first job of a new run.
+export func clear(dir: string) -> int ! {FS, Process}
+ensures { result >= 0 }
+{
+  let all = jobs(dir)
+  let left = running(all)
+  forEachE(\j. { let _ = stop(dir, j.name); () }, left)
+  forEachE(\j. remove("${dir}/${j.name}"), all)
+  let _ = removeDirResult(dir)
+  listLength(left)
+}
+
+-- The jobs that have ended since the last call, each with the end of its output. Each is given once.
+export func ended(dir: string, most: int) -> [(Job, string)] ! {FS, Process}
+requires { most > 0 }
+{
+  let done = filter(\j. j.code != None && not j.told, jobs(dir))
+  mapE(\j. {
+    let _ = writeFileResult("${dir}/${j.name}/told", "")
+    (j, output(dir, j.name, most))
+  }, done)
+}
+
+-- True once a job has ended that nobody has been told about; false if none does in time, or none is running.
+export func wait(dir: string, ms: int) -> bool ! {FS, Clock}
+requires { ms >= 0 }
+{
+  let js = jobs(dir)
+  if any(\j. j.code != None && not j.told, js) then true
+  else if ms <= 0 || running(js) == [] then false
+  else {
+    sleep(200)
+    wait(dir, ms - 200)
+  }
+}
+
+pure func most() -> int = 8000
+
+-- Answers a call of the tool. `helper` turns a helper's name and task into the command that runs it; with None, a
+-- job can only be a command.
+export func call(p: Place, helper: Option[(string, string) -> [string]], arguments: string) -> string ! {FS, Process, Clock}
+ensures { result != "" }
+{
+  let begin = \at name what command. match start(at, name, what, command) { Ok(_) => "Started ${name}. You will be told when it ends.", Err(e) => "error: ${e}" }
+  match parse(arguments, match helper { Some(_) => true, None => false }) {
+    Err(e) => "error: ${e}",
+    Ok(Command(name, c)) => begin(p, name, c, ["sh", "-c", c]),
+    Ok(Helper(name, t)) => match helper { Some(f) => begin({ p | hidden: [] }, name, "helper: ${t}", f(name, t)), None => "error: there are no helpers" },
+    Ok(Check(name)) => match load(p.dir, name) {
+      None => "error: there is no job called ${name}${names(jobs(p.dir))}",
+      Some(j) => {
+        let _ = if j.code == None then Ok(()) else writeFileResult("${p.dir}/${name}/told", "")
+        "${row(j, now())}\n${output(p.dir, name, most())}"
+      }
+    },
+    Ok(Stop(name)) => if stop(p.dir, name) then {
+      let _ = writeFileResult("${p.dir}/${name}/told", "")
+      "Stopped ${name}. The end of its output:\n${output(p.dir, name, 2000)}"
+    } else "error: no job called ${name} is running${names(running(jobs(p.dir)))}",
+    Ok(Wait(s)) => if wait(p.dir, s * 1000) then news(ended(p.dir, most())) else match running(jobs(p.dir)) {
+      [] => "No job is running.",
+      js => {
+        let at = now()
+        "Nothing has ended yet:\n${join("\n", map(\j. row(j, at), js))}"
+      }
+    }
+  }
+}
+
+pure func names(js: [Job]) -> string = if js == [] then "" else "; there is ${join(", ", map(\j. j.name, js))}"

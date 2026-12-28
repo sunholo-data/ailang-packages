@@ -1,0 +1,93 @@
+module sunholo/background_jobs/job
+
+-- The tool a model calls to run something in the background, and what it is told about it. All of it is pure:
+-- run.ail starts and stops the jobs.
+import std/ai (ToolSchema)
+import std/json (Json, decode, encode, getInt, getString, ja, jo, js, kv)
+import std/list (all, any, filter, length as listLength, map)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (chars, contains, endsWith, join, length, split, substring, trim)
+
+-- `code` is there once it has ended; `told` once the model knows that. `began` and `ended` are clock times in ms.
+export type Job = { name: string, what: string, began: int, ended: int, code: Option[int], told: bool } deriving (Eq)
+
+export type Request = Command(string, string) | Helper(string, string) | Check(string) | Wait(int) | Stop(string) deriving (Eq)
+
+pure func text(about: string) -> Json = jo([kv("type", js("string")), kv("description", js(about))])
+
+-- With `helpers`, a job may also be a task for a helper, which the harness starts.
+export pure func tool(helpers: bool) -> ToolSchema ! {}
+ensures { result.name == "background" }
+{
+  let task = if helpers then [kv("task", text("With start, in place of a command: a task for a helper with your tools, which works on it while you go on. It sees nothing of this conversation, so say everything it needs, and what to answer"))] else []
+  {
+    name: "background",
+    description: "Run something that takes long, or that must keep running, while you go on: a long test or build, a server${if helpers then ", a helper with a task of its own" else ""}. `start` returns at once. When a job ends you are told, with the end of its output, even after you have answered the person; so don't check again and again. `check` shows what a job has printed so far, `wait` waits for the next one to end, `stop` stops one. Jobs stop when the person leaves the program.",
+    parameters: encode(jo([
+      kv("type", js("object")),
+      kv("properties", jo([
+        kv("do", jo([kv("type", js("string")), kv("enum", ja([js("start"), js("check"), js("wait"), js("stop")]))])),
+        kv("name", text("A short name for the job, such as tests: letters, digits, - and _. Not needed for wait")),
+        kv("command", text("With start: the shell command")),
+        kv("seconds", jo([kv("type", js("integer")), kv("description", js("With wait: at most this long, up to 300"))]))
+      ] ++ task)),
+      kv("required", ja([js("do")]))
+    ]))
+  }
+}
+
+-- A name is also the name of a folder.
+export pure func fits(name: string) -> bool ! {}
+ensures { not result || name != "" }
+= name != "" && length(name) <= 40 && all(\c. contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c), chars(name))
+
+-- What a call asks for, or what the model should be told is wrong with it.
+export pure func parse(arguments: string, helpers: bool) -> Result[Request, string] ! {}
+ensures { match result { Err(why) => why != "", Ok(_) => true } }
+= match decode(arguments) {
+  Err(_) => Err("the arguments are not valid JSON"),
+  Ok(j) => {
+    let said = \k. trim(getOrElse(getString(j, k), ""))
+    let name = said("name")
+    let act = said("do")
+    if act == "wait" then {
+      let n = getOrElse(getInt(j, "seconds"), 60)
+      Ok(Wait(if n < 1 then 1 else if n > 300 then 300 else n))
+    }
+    else if act != "start" && act != "check" && act != "stop" then Err("`do` must be start, check, wait or stop")
+    else if not fits(name) then Err("`name` must be 1 to 40 letters, digits, - or _")
+    else if act == "check" then Ok(Check(name))
+    else if act == "stop" then Ok(Stop(name))
+    else match (said("command"), if helpers then said("task") else "") {
+      ("", "") => Err(if helpers then "start needs a `command` or a `task`" else "start needs a `command`"),
+      (c, "") => Ok(Command(name, c)),
+      ("", t) => Ok(Helper(name, t)),
+      _ => Err("give a `command` or a `task`, not both")
+    }
+  }
+}
+
+pure func span(ms: int) -> string tests [(900, "0 s"), (61000, "1 min 1 s"), (3600000, "60 min 0 s")] { if ms < 60000 then "${show(ms / 1000)} s" else "${show(ms / 60000)} min ${show(ms % 60000 / 1000)} s" }
+
+-- One line about a job: its name, how it stands, and what it is.
+export pure func row(j: Job, now: int) -> string ! {}
+ensures { result != "" }
+= "${j.name}: ${match j.code {
+  None => "running for ${span(now - j.began)}",
+  Some(0) => "done after ${span(j.ended - j.began)}",
+  Some(c) => "ended with code ${show(c)} after ${span(j.ended - j.began)}"
+}} (${j.what})"
+
+-- The last whole lines of a text, at most `most` characters.
+export pure func end(s: string, most: int) -> string ! {}
+requires { most > 0 }
+= if length(s) <= most then s else match split(substring(s, length(s) - most, length(s)), "\n") {
+  _ :: a :: rest => "...\n${join("\n", a :: rest)}",
+  _ => "...${substring(s, length(s) - most, length(s))}"
+}
+
+-- What the model is told when jobs have ended: each with the end of its output.
+export pure func news(done: [(Job, string)]) -> string ! {}
+ensures { (listLength(done) == 0) == (result == "") }
+= if listLength(done) == 0 then "" else join("\n\n", map(\d. match d { (j, out) => "Background job ${row(j, j.ended)}\n${if trim(out) == "" then "(it printed nothing)" else trim(out)}" }, done))
