@@ -61,7 +61,7 @@ This package builds on the work of others, and we are grateful to them. It is no
 
 | Project | Relationship | What | Authors | Licence |
 |---|---|---|---|---|
-| [Graphics Gems](https://github.com/erich666/GraphicsGems) | close to | niceNum, tick step and nice domain, plus the 105-543 test example | Paul Heckbert (Label.c); repository kept by Eric Haines | [free to use in any program; the code text may not be resold as one's own](https://github.com/erich666/GraphicsGems/blob/master/LICENSE.md) |
+| [Graphics Gems](https://github.com/erich666/GraphicsGems) | ported from | niceNum (nice.ail), tick step and nice domain, plus the 105-543 test example | Paul Heckbert (Label.c); repository kept by Eric Haines | [free to use in any program; the code text may not be resold as one's own](https://github.com/erich666/GraphicsGems/blob/master/LICENSE.md) |
 | [d3-scale](https://github.com/d3/d3-scale) 4.0.3 | method from | Band step and bandwidth formula | Mike Bostock | [ISC](https://github.com/d3/d3-scale/blob/v4.0.3/LICENSE) |
 | [d3-scale](https://github.com/d3/d3-scale) 4.0.3 | interface modelled on | linear, log, band and threshold scales | Mike Bostock | [ISC](https://github.com/d3/d3-scale/blob/v4.0.3/LICENSE) |
 | [scales (R)](https://cran.r-project.org/package=scales) 1.4.0 | interface modelled on | linear, log, band and threshold scales | Hadley Wickham, Thomas Lin Pedersen, Dana Seidel | [MIT](https://cran.r-project.org/package=scales) |
@@ -70,9 +70,9 @@ Publications and standards:
 
 - Heckbert, P. S. (1990). Nice Numbers for Graph Labels. In A. S. Glassner (ed.), Graphics Gems, Academic Press, 61-63. <https://github.com/erich666/GraphicsGems/blob/master/gems/Label.c> — Nice-number tick algorithm.
 
-Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs. The 105 to 543 example is from Heckbert (1990).
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs; for `nice_test.ail`, the compiled `Label.c`. The 105 to 543 example is from Heckbert (1990).
 
-AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+AI agents wrote this code. `nicenum` was written from `Label.c`. For the rest, the saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 
 `CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/scales) holds the same list for programs.
 
@@ -80,7 +80,7 @@ AI agents wrote this code. The saved logs show no source code of the credited pr
 
 ### Graphics Gems
 
-`niceNum` in `ticks.ail` is close to `nicenum` in `Label.c` by Paul Heckbert. The package adds reversed and equal bounds, whole-number tick multiples and a cap on the number of ticks.
+`nice.ail` is ported from `nicenum` in `Label.c` by Paul Heckbert. `ticks.ail` uses it for the tick step and nice domain. The package adds reversed and equal bounds, whole-number tick multiples and a cap on the number of ticks.
 
 ```text
 This code repository predates the concept of Open Source, and predates most licenses along such lines. As such, the official license truly is:

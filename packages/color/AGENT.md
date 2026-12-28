@@ -89,10 +89,10 @@ This package builds on the work of others, and we are grateful to them. It is no
 |---|---|---|---|---|
 | [ColorBrewer](https://colorbrewer2.org/) 2.0 | data from | Set2 and Blues palettes | Cynthia Brewer, Mark Harrower and The Pennsylvania State University | [Apache-2.0](https://github.com/axismaps/colorbrewer/blob/master/LICENCE.txt) |
 | [mpl-colormaps](https://github.com/BIDS/colormap) | data from | Viridis and plasma colour stops | Nathaniel Smith and Stefan van der Walt | [CC0-1.0](https://github.com/BIDS/colormap/blob/master/LICENSE.txt) |
-| [cmaputil (cividis)](https://github.com/pnnl/cmaputil) | data from | Cividis colour stops (approximate) | Jamie R. Nuñez, Christopher R. Anderton, Ryan S. Renslow; Battelle Memorial Institute | [BSD-style (Battelle)](https://github.com/pnnl/cmaputil/blob/master/LICENSE) |
+| [cmaputil (cividis)](https://github.com/pnnl/cmaputil) | data from | Cividis, the original colour map | Jamie R. Nuñez, Christopher R. Anderton, Ryan S. Renslow; Battelle Memorial Institute | [BSD-style (Battelle)](https://github.com/pnnl/cmaputil/blob/master/LICENSE) |
 | [Color Universal Design palette](https://jfly.uni-koeln.de/color/) 2008 | data from | Okabe-Ito palette | Masataka Okabe and Kei Ito | [not stated](https://jfly.uni-koeln.de/color/) |
 | [Bruce Lindbloom colour formulas](http://www.brucelindbloom.com/) | method from | sRGB/XYZ D65 matrices | Bruce Justin Lindbloom | [not stated](http://www.brucelindbloom.com/) |
-| [Matplotlib](https://github.com/matplotlib/matplotlib) 3.11.2 | interface modelled on | Names of the colour maps | John D. Hunter, Michael Droettboom and the Matplotlib development team | [Matplotlib licence (PSF-style)](https://github.com/matplotlib/matplotlib/blob/v3.11.2/LICENSE/LICENSE) |
+| [Matplotlib](https://github.com/matplotlib/matplotlib) 3.11.2 | data from | Cividis colour stops; names of the colour maps | John D. Hunter, Michael Droettboom and the Matplotlib development team | [Matplotlib licence (PSF-style)](https://github.com/matplotlib/matplotlib/blob/v3.11.2/LICENSE/LICENSE) |
 
 Publications and standards:
 
@@ -101,7 +101,7 @@ Publications and standards:
 
 Expected values in the tests: Python 3.14.5 `colorsys` for HSL; for Lab and WCAG, formulas the writing agent coded itself in plain Python, not the credited programs.
 
-AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened up to version 0.2.0; for 0.2.1 the plasma and cividis stops were read from the published tables. AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 
 `CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/color) holds the same list for programs.
 
@@ -157,7 +157,7 @@ implementing the ColorBrewer color schemes.
 
 ### cmaputil (cividis)
 
-`cividis` holds nine approximate stops of the cividis colour map.
+`cividis` holds nine stops of the cividis colour map.
 
 ```text
 Copyright (c) 2017, Battelle Memorial Institute
@@ -191,4 +191,112 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Matplotlib
+
+The nine stops in `cividis` are taken from the 256-entry table in Matplotlib 3.11.2 and rounded to 8 bits per channel. Nothing else in this package comes from Matplotlib.
+
+```text
+Copyright (c) 2012- Matplotlib Development Team; All Rights Reserved
+
+License agreement for matplotlib versions 1.3.0 and later
+=========================================================
+
+1. This LICENSE AGREEMENT is between the Matplotlib Development Team
+("MDT"), and the Individual or Organization ("Licensee") accessing and
+otherwise using matplotlib software in source or binary form and its
+associated documentation.
+
+2. Subject to the terms and conditions of this License Agreement, MDT
+hereby grants Licensee a nonexclusive, royalty-free, world-wide license
+to reproduce, analyze, test, perform and/or display publicly, prepare
+derivative works, distribute, and otherwise use matplotlib
+alone or in any derivative version, provided, however, that MDT's
+License Agreement and MDT's notice of copyright, i.e., "Copyright (c)
+2012- Matplotlib Development Team; All Rights Reserved" are retained in
+matplotlib  alone or in any derivative version prepared by
+Licensee.
+
+3. In the event Licensee prepares a derivative work that is based on or
+incorporates matplotlib or any part thereof, and wants to
+make the derivative work available to others as provided herein, then
+Licensee hereby agrees to include in any such work a brief summary of
+the changes made to matplotlib .
+
+4. MDT is making matplotlib available to Licensee on an "AS
+IS" basis.  MDT MAKES NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR
+IMPLIED.  BY WAY OF EXAMPLE, BUT NOT LIMITATION, MDT MAKES NO AND
+DISCLAIMS ANY REPRESENTATION OR WARRANTY OF MERCHANTABILITY OR FITNESS
+FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF MATPLOTLIB
+WILL NOT INFRINGE ANY THIRD PARTY RIGHTS.
+
+5. MDT SHALL NOT BE LIABLE TO LICENSEE OR ANY OTHER USERS OF MATPLOTLIB
+ FOR ANY INCIDENTAL, SPECIAL, OR CONSEQUENTIAL DAMAGES OR
+LOSS AS A RESULT OF MODIFYING, DISTRIBUTING, OR OTHERWISE USING
+MATPLOTLIB , OR ANY DERIVATIVE THEREOF, EVEN IF ADVISED OF
+THE POSSIBILITY THEREOF.
+
+6. This License Agreement will automatically terminate upon a material
+breach of its terms and conditions.
+
+7. Nothing in this License Agreement shall be deemed to create any
+relationship of agency, partnership, or joint venture between MDT and
+Licensee.  This License Agreement does not grant permission to use MDT
+trademarks or trade name in a trademark sense to endorse or promote
+products or services of Licensee, or any third party.
+
+8. By copying, installing or otherwise using matplotlib ,
+Licensee agrees to be bound by the terms and conditions of this License
+Agreement.
+
+License agreement for matplotlib versions prior to 1.3.0
+========================================================
+
+1. This LICENSE AGREEMENT is between John D. Hunter ("JDH"), and the
+Individual or Organization ("Licensee") accessing and otherwise using
+matplotlib software in source or binary form and its associated
+documentation.
+
+2. Subject to the terms and conditions of this License Agreement, JDH
+hereby grants Licensee a nonexclusive, royalty-free, world-wide license
+to reproduce, analyze, test, perform and/or display publicly, prepare
+derivative works, distribute, and otherwise use matplotlib
+alone or in any derivative version, provided, however, that JDH's
+License Agreement and JDH's notice of copyright, i.e., "Copyright (c)
+2002-2011 John D. Hunter; All Rights Reserved" are retained in
+matplotlib  alone or in any derivative version prepared by
+Licensee.
+
+3. In the event Licensee prepares a derivative work that is based on or
+incorporates matplotlib  or any part thereof, and wants to
+make the derivative work available to others as provided herein, then
+Licensee hereby agrees to include in any such work a brief summary of
+the changes made to matplotlib.
+
+4. JDH is making matplotlib  available to Licensee on an "AS
+IS" basis.  JDH MAKES NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR
+IMPLIED.  BY WAY OF EXAMPLE, BUT NOT LIMITATION, JDH MAKES NO AND
+DISCLAIMS ANY REPRESENTATION OR WARRANTY OF MERCHANTABILITY OR FITNESS
+FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF MATPLOTLIB
+WILL NOT INFRINGE ANY THIRD PARTY RIGHTS.
+
+5. JDH SHALL NOT BE LIABLE TO LICENSEE OR ANY OTHER USERS OF MATPLOTLIB
+ FOR ANY INCIDENTAL, SPECIAL, OR CONSEQUENTIAL DAMAGES OR
+LOSS AS A RESULT OF MODIFYING, DISTRIBUTING, OR OTHERWISE USING
+MATPLOTLIB , OR ANY DERIVATIVE THEREOF, EVEN IF ADVISED OF
+THE POSSIBILITY THEREOF.
+
+6. This License Agreement will automatically terminate upon a material
+breach of its terms and conditions.
+
+7. Nothing in this License Agreement shall be deemed to create any
+relationship of agency, partnership, or joint venture between JDH and
+Licensee.  This License Agreement does not grant permission to use JDH
+trademarks or trade name in a trademark sense to endorse or promote
+products or services of Licensee, or any third party.
+
+8. By copying, installing or otherwise using matplotlib,
+Licensee agrees to be bound by the terms and conditions of this License
+Agreement.
 ```
