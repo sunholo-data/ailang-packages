@@ -1,0 +1,671 @@
+module sunholo/crew_core/cohorts_net_test
+import std/result (Result, Ok, Err)
+import std/option (Option, Some, None)
+import std/list (map, length, filter, any, foldl, range, zip, nth)
+import pkg/sunholo/social_dynamics/influence (Net, Settled, SettleStatus, Converged, CapReached, coupled, settle)
+import ./cohorts (
+  Cohort, Population, Signal, CohortNet, NetError,
+  ShapeMismatch, DuplicateCohort, MissingCohort, UnknownCohort,
+  BadRowLength, NotStochastic, SelfBelowFloor,
+  settleCap, selfFloorPpm, contactSelfPpm, contactTwinPpm,
+  bandCentrePpm, trustBandOfPpm, trustOpinionPpm,
+  noInfluence, contactNet, trustTargets, driftWith,
+  years, drift, yearsTo
+)
+
+pure func sum(xs: [int]) -> int = foldl(\a x. a + x, 0, xs)
+
+pure func co(id: string, trust: [int], mood: [int], shock: int, voice: string) -> Cohort = {
+  id: id,
+  department: id,
+  mix: [40, 60, 50, 50, 40],
+  mood: mood,
+  trust: trust,
+  ages: years([0, 0, sum(trust), 0, 0, 0, 0, 0, 0, 0]),
+  voice: voice,
+  shock: shock,
+  carry: 0
+}
+
+pure func popOf(cs: [Cohort], mode: string, policy: string) -> Population = {
+  cohorts: cs,
+  mode: mode,
+  seed: 186,
+  birthPolicy: policy,
+  rates: [70, 48, 20],
+  mortality: [200, 20, 60, 100, 200, 400, 1000, 2500, 6000, 15000],
+  needs: ["water"],
+  split: 25,
+  year: 0,
+  day: 0,
+  carry: 0,
+  heard: [],
+  persons: [],
+  births: 0,
+  deaths: 0
+}
+
+pure func sdPop() -> Population = popOf([
+  co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+  co("b", [0, 0, 100, 0], [100, 0, 0, 0], 0, ""),
+  co("c", [0, 100, 0, 0], [100, 0, 0, 0], 0, "")
+], "expected", "hold")
+
+pure func sdSig() -> [Signal] = [
+  {cohort: "a", stress: 10, trust: 80},
+  {cohort: "b", stress: 10, trust: 30}
+]
+
+pure func id3() -> [[int]] = [[1000000, 0, 0], [0, 1000000, 0], [0, 0, 1000000]]
+pure func id4() -> [[int]] = [
+  [1000000, 0, 0, 0],
+  [0, 1000000, 0, 0],
+  [0, 0, 1000000, 0],
+  [0, 0, 0, 1000000]
+]
+
+test "DW-1 constants and bands" {
+  let c1 = co("x", [30, 50, 15, 5], [100, 0, 0, 0], 0, "");
+  let ce = co("e", [0, 0, 0, 0], [0, 0, 0, 0], 0, "");
+  settleCap() == 64 &&
+  selfFloorPpm() == 200000 &&
+  contactSelfPpm() == 600000 &&
+  contactTwinPpm() == 200000 &&
+  bandCentrePpm(0) == 875000 &&
+  bandCentrePpm(1) == 625000 &&
+  bandCentrePpm(2) == 375000 &&
+  bandCentrePpm(3) == 125000 &&
+  bandCentrePpm(0 - 1) == 875000 &&
+  bandCentrePpm(4) == 125000 &&
+  trustBandOfPpm(1000000) == 0 &&
+  trustBandOfPpm(750000) == 0 &&
+  trustBandOfPpm(749999) == 1 &&
+  trustBandOfPpm(500000) == 1 &&
+  trustBandOfPpm(499999) == 2 &&
+  trustBandOfPpm(250000) == 2 &&
+  trustBandOfPpm(249999) == 3 &&
+  trustBandOfPpm(0) == 3 &&
+  trustOpinionPpm(c1, 625000) == 637500 &&
+  trustOpinionPpm(ce, 375000) == 375000
+}
+
+test "DW-8(1) shape" {
+  let net = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0]]};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(ShapeMismatch(3, 2))
+}
+
+test "DW-8(2) net duplicate" {
+  let net = {ids: ["a", "b", "a"], w: id3()};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(DuplicateCohort("a"))
+}
+
+test "DW-8(3) missing" {
+  let net = {ids: ["a", "b"], w: [[1000000, 0], [0, 1000000]]};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(MissingCohort("c"))
+}
+
+test "DW-8(4) unknown" {
+  let net = {ids: ["a", "b", "c", "d"], w: id4()};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(UnknownCohort("d"))
+}
+
+test "DW-8(5) row length" {
+  let net = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000], [0, 0, 1000000]]};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(BadRowLength("b", 2))
+}
+
+test "DW-8(6) stochastic" {
+  let n1 = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 999999, 0], [0, 0, 1000000]]};
+  let n2 = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0], [0 - 1, 1, 1000000]]};
+  let n3 = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0], [0, 4611686018427387904, 4611686018427387904]]};
+  let n4 = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0], [6148914691236850539, 6148914691236850539, 6148914691236850538]]};
+  let wrapSum = 6148914691236850539 + 6148914691236850539 + 6148914691236850538;
+  wrapSum == 1000000 &&
+  trustTargets(sdPop(), sdSig(), [], n1) == Err(NotStochastic("b")) &&
+  trustTargets(sdPop(), sdSig(), [], n2) == Err(NotStochastic("c")) &&
+  trustTargets(sdPop(), sdSig(), [], n3) == Err(NotStochastic("c")) &&
+  trustTargets(sdPop(), sdSig(), [], n4) == Err(NotStochastic("c"))
+}
+
+test "DW-8(7) self floor" {
+  let bad = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0], [400000, 400001, 199999]]};
+  let ok = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0], [400000, 400000, 200000]]};
+  trustTargets(sdPop(), sdSig(), [], bad) == Err(SelfBelowFloor("c", 199999)) &&
+  trustTargets(sdPop(), sdSig(), [], ok) == Ok([0, 2, 1])
+}
+
+test "DW-8(8) precedence" {
+  let net = {ids: ["a", "a"], w: id3()};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(ShapeMismatch(2, 3))
+}
+
+test "DW-8(9) empty net" {
+  let net = {ids: [], w: []};
+  trustTargets(sdPop(), sdSig(), [], net) == Err(MissingCohort("a"))
+}
+
+test "DW-8(10) drift error" {
+  let net = {ids: ["a", "b"], w: [[1000000, 0], [0, 1000000]]};
+  driftWith(sdPop(), 7, sdSig(), [], net) == Err(MissingCohort("c"))
+}
+
+test "DW-8(11) population duplicates" {
+  let dupAA = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("a", [0, 0, 100, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let dupABBA = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let swapped = {ids: ["a", "a"], w: [[0, 1000000], [1000000, 0]]};
+  let badShape = {ids: ["a"], w: [[1000000, 0], [0, 1000000]]};
+  let moved = drift(dupAA, 7, [], []);
+  trustTargets(dupAA, [], [], noInfluence(dupAA)) == Err(DuplicateCohort("a")) &&
+  driftWith(dupAA, 7, [], [], noInfluence(dupAA)) == Err(DuplicateCohort("a")) &&
+  trustTargets(dupAA, [], [], swapped) == Err(DuplicateCohort("a")) &&
+  driftWith(dupAA, 7, [], [], swapped) == Err(DuplicateCohort("a")) &&
+  trustTargets(dupAA, [], [], badShape) == Err(ShapeMismatch(1, 2)) &&
+  driftWith(dupAA, 7, [], [], badShape) == Err(ShapeMismatch(1, 2)) &&
+  trustTargets(dupABBA, [], [], noInfluence(dupABBA)) == Err(DuplicateCohort("b")) &&
+  driftWith(dupABBA, 7, [], [], noInfluence(dupABBA)) == Err(DuplicateCohort("b")) &&
+  map(\c. c.trust, moved.cohorts) == [[93, 7, 0, 0], [0, 7, 93, 0]]
+}
+
+test "DW-8(12) empty population" {
+  let emptyPop = popOf([], "expected", "hold");
+  let emptyNet = {ids: [], w: []};
+  let extraNet = {ids: ["a"], w: [[1000000]]};
+  let d14 = drift(emptyPop, 14, [], []);
+  d14.day == 14 &&
+  driftWith(emptyPop, 14, [], [], emptyNet) == Ok(d14) &&
+  trustTargets(emptyPop, [], [], emptyNet) == Ok([]) &&
+  contactNet(emptyPop) == emptyNet &&
+  trustTargets(emptyPop, [], [], extraNet) == Err(UnknownCohort("a")) &&
+  driftWith(emptyPop, 14, [], [], extraNet) == Err(UnknownCohort("a"))
+}
+
+-- ------------------------------------------------------------ M1.3 fixtures & tests
+
+pure func atInt(xs: [int], i: int) -> int = match nth(xs, i) { Some(v) => v, None => 0 }
+
+pure func sdW() -> [[int]] = [
+  [600000, 200000, 200000],
+  [300000, 400000, 300000],
+  [100000, 100000, 800000]
+]
+pure func sdNet() -> CohortNet = {ids: ["a", "b", "c"], w: sdW()}
+
+pure func split3Pop() -> Population = popOf([
+  co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+  co("b", [0, 0, 0, 100], [100, 0, 0, 0], 0, ""),
+  co("c", [0, 0, 0, 100], [100, 0, 0, 0], 0, "")
+], "expected", "hold")
+
+pure func splitSig() -> [Signal] = [
+  {cohort: "a", stress: 10, trust: 90},
+  {cohort: "b", stress: 10, trust: 10},
+  {cohort: "c", stress: 10, trust: 10}
+]
+
+pure func coChild(trust: [int]) -> Cohort = {
+  id: "children",
+  department: "children",
+  mix: [40, 60, 50, 50, 40],
+  mood: [sum(trust), 0, 0, 0],
+  trust: trust,
+  ages: years([sum(trust), 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  voice: "",
+  shock: 0,
+  carry: 0
+}
+
+pure func bigPop(mode: string, policy: string) -> Population = popOf([
+  co("eng", [30, 50, 15, 5], [100, 0, 0, 0], 300, "engineer"),
+  co("eng-shipborn", [10, 20, 30, 40], [100, 0, 0, 0], 0, ""),
+  co("gardens", [5, 10, 25, 60], [100, 0, 0, 0], 600, ""),
+  co("medical", [70, 20, 10, 0], [100, 0, 0, 0], 0, ""),
+  co("science", [0, 0, 0, 50], [50, 0, 0, 0], 0, ""),
+  coChild([0, 40, 0, 0])
+], mode, policy)
+
+pure func sigSet1() -> [Signal] = [
+  {cohort: "eng", stress: 80, trust: 60},
+  {cohort: "gardens", stress: 10, trust: 20},
+  {cohort: "medical", stress: 70, trust: 0 - 1},
+  {cohort: "science", stress: 69, trust: 90}
+]
+
+pure func sigSet2() -> [Signal] = [
+  {cohort: "eng", stress: 0 - 1, trust: 0 - 1},
+  {cohort: "gardens", stress: 100, trust: 49},
+  {cohort: "medical", stress: 0, trust: 75},
+  {cohort: "science", stress: 50, trust: 24}
+]
+
+pure func dw4aPop() -> Population = popOf([
+  co("engineering", [120, 0, 0, 0], [120, 0, 0, 0], 0, ""),
+  co("engineering-shipborn", [40, 0, 0, 0], [40, 0, 0, 0], 0, ""),
+  co("gardens", [80, 0, 0, 0], [80, 0, 0, 0], 0, ""),
+  co("medical", [60, 0, 0, 0], [60, 0, 0, 0], 0, ""),
+  coChild([30, 0, 0, 0])
+], "expected", "hold")
+
+pure func dw4bPop() -> Population = popOf([
+  co("engineering", [120, 0, 0, 0], [120, 0, 0, 0], 0, ""),
+  co("engineering-shipborn", [0, 0, 0, 0], [0, 0, 0, 0], 0, ""),
+  co("gardens", [80, 0, 0, 0], [80, 0, 0, 0], 0, ""),
+  coChild([0, 0, 0, 0])
+], "expected", "hold")
+
+pure func dw4cPop() -> Population = popOf([
+  co("engineering", [120, 0, 0, 0], [120, 0, 0, 0], 0, ""),
+  co("engineering-shipborn", [40, 0, 0, 0], [40, 0, 0, 0], 0, ""),
+  coChild([10, 0, 0, 0])
+], "expected", "hold")
+
+pure func dw4dPop() -> Population = popOf([
+  co("engineering", [120, 0, 0, 0], [120, 0, 0, 0], 0, ""),
+  coChild([10, 0, 0, 0])
+], "expected", "hold")
+
+pure func trustOf(cs: [Cohort], id: string) -> [int] = match filter(\c. c.id == id, cs) {
+  c :: _ => c.trust,
+  [] => []
+}
+
+pure func contactContractOk(p: Population, net: CohortNet) -> bool = {
+  let n = length(p.cohorts);
+  length(net.ids) == n && length(net.w) == n &&
+  not any(\pr. match pr { (i, row) => length(row) != n || any(\v. v < 0 || v > 1000000, row) || sum(row) != 1000000 || atInt(row, i) < 600000 }, zip(range(0, n), net.w))
+}
+
+pure func withinOneBand(p: Population, sigs: [Signal], short: [string]) -> bool =
+  match (trustTargets(p, sigs, short, contactNet(p)), trustTargets(p, sigs, short, noInfluence(p))) {
+    (Ok(a), Ok(b)) =>
+      length(a) == length(b) &&
+      not any(\pr. match pr { (x, y) => x - y > 1 || y - x > 1 }, zip(a, b)),
+    _ => false
+  }
+
+test "DW-2 SD-13b" {
+  let u = [875000, 375000, 625000];
+  let settled = settle(coupled(sdW()), u, u, settleCap());
+  let tWith = trustTargets(sdPop(), sdSig(), [], sdNet());
+  let tId = trustTargets(sdPop(), sdSig(), [], noInfluence(sdPop()));
+  let dPlain = drift(sdPop(), 7, sdSig(), []);
+  let bWith = match driftWith(sdPop(), 7, sdSig(), [], sdNet()) {
+    Ok(q) => trustOf(q.cohorts, "b"),
+    Err(_) => []
+  };
+  settled == {x: [813534, 538649, 627432], rounds: 12, status: Converged} &&
+  tWith == Ok([0, 1, 1]) &&
+  tId == Ok([0, 2, 1]) &&
+  bWith == [0, 7, 93, 0] &&
+  trustOf(dPlain.cohorts, "b") == [0, 0, 100, 0]
+}
+
+pure func checkIdPop(p: Population, sigSets: [[Signal]], days: [int]) -> {ok: bool, moved: int} = {
+  let net = noInfluence(p);
+  let shorts = [[], ["water"]];
+  foldl(\st sigs.
+    foldl(\st2 sh.
+      foldl(\st3 d. {
+        let plain = drift(p, d, sigs, sh);
+        let withNet = driftWith(p, d, sigs, sh, net);
+        let eq = withNet == Ok(plain);
+        let mv = if plain != p then 1 else 0;
+        {ok: st3.ok && eq, moved: st3.moved + mv}
+      }, st2, days),
+    st, shorts),
+  {ok: true, moved: 0}, sigSets)
+}
+
+test "DW-3 identity" {
+  let baseSigs = [[], sigSet1(), sigSet2()];
+  let days = [0, 6, 7, 13, 60, 365];
+  let seededDays = [0, 6, 7, 13, 60];
+  let bigMid = {bigPop("seeded", "encourage") | day: 3};
+  let r1 = checkIdPop(bigPop("expected", "hold"), baseSigs, days);
+  let r2 = checkIdPop(bigPop("seeded", "hold"), baseSigs, seededDays);
+  let r3 = checkIdPop(bigPop("seeded", "restrict"), baseSigs, seededDays);
+  let r4 = checkIdPop(bigPop("expected", "restrict"), baseSigs, days);
+  let r5 = checkIdPop(bigMid, baseSigs, seededDays);
+  let r6 = checkIdPop(sdPop(), [[], sigSet1(), sigSet2(), sdSig()], days);
+  let r7 = checkIdPop(split3Pop(), [[], sigSet1(), sigSet2(), splitSig()], days);
+  let rSkip1 = checkIdPop(bigPop("seeded", "restrict"), [sigSet1()], [1095]);
+  let rSkip2 = checkIdPop(bigPop("expected", "hold"), [sigSet1()], [1095]);
+  let allOk = r1.ok && r2.ok && r3.ok && r4.ok && r5.ok && r6.ok && r7.ok && rSkip1.ok && rSkip2.ok;
+  let totalMoved = r1.moved + r2.moved + r3.moved + r4.moved + r5.moved + r6.moved + r7.moved + rSkip1.moved + rSkip2.moved;
+  let contactDiffers = driftWith(split3Pop(), 7, splitSig(), [], contactNet(split3Pop())) != Ok(drift(split3Pop(), 7, splitSig(), []));
+  allOk && totalMoved >= 200 && contactDiffers
+}
+
+test "DW-4 contact weights" {
+  let na = contactNet(dw4aPop());
+  let nb = contactNet(dw4bPop());
+  let nc = contactNet(dw4cPop());
+  let nd = contactNet(dw4dPop());
+  let wa = [
+    [600000, 200000, 114286, 85714, 0],
+    [200000, 600000, 114286, 85714, 0],
+    [218182, 72727, 600000, 109091, 0],
+    [200000, 66667, 133333, 600000, 0],
+    [160000, 53333, 106667, 80000, 600000]
+  ];
+  let wb = [
+    [600000, 0, 400000, 0],
+    [200000, 600000, 200000, 0],
+    [400000, 0, 600000, 0],
+    [240000, 0, 160000, 600000]
+  ];
+  let wc = [
+    [600000, 400000, 0],
+    [400000, 600000, 0],
+    [300000, 100000, 600000]
+  ];
+  let wd = [
+    [1000000, 0],
+    [400000, 600000]
+  ];
+  na.w == wa && nb.w == wb && nc.w == wc && nd.w == wd &&
+  contactContractOk(dw4aPop(), na) && contactContractOk(dw4bPop(), nb) &&
+  contactContractOk(dw4cPop(), nc) && contactContractOk(dw4dPop(), nd)
+}
+
+test "DW-5 pulled down" {
+  let p = split3Pop();
+  let net = contactNet(p);
+  let expW = [[600000, 200000, 200000], [200000, 600000, 200000], [200000, 200000, 600000]];
+  let u = [875000, 125000, 125000];
+  let settled = settle(coupled(net.w), u, u, settleCap());
+  let dPlain = drift(p, 7, splitSig(), []);
+  let aWith = match driftWith(p, 7, splitSig(), [], net) {
+    Ok(q) => trustOf(q.cohorts, "a"),
+    Err(_) => []
+  };
+  net.w == expW &&
+  settled == {x: [732142, 196428, 196428], rounds: 8, status: Converged} &&
+  trustTargets(p, splitSig(), [], net) == Ok([1, 3, 3]) &&
+  trustTargets(p, splitSig(), [], noInfluence(p)) == Ok([0, 3, 3]) &&
+  aWith == [93, 7, 0, 0] &&
+  trustOf(dPlain.cohorts, "a") == [100, 0, 0, 0]
+}
+
+test "DW-5c low-neighbour control" {
+  let p = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [0, 0, 100, 0], [100, 0, 0, 0], 0, ""),
+    co("c", [0, 0, 100, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let sigs = [
+    {cohort: "a", stress: 10, trust: 90},
+    {cohort: "b", stress: 10, trust: 30},
+    {cohort: "c", stress: 10, trust: 30}
+  ];
+  let net = contactNet(p);
+  let u = [875000, 375000, 375000];
+  let settled = settle(coupled(net.w), u, u, settleCap());
+  settled == {x: [779761, 422618, 422618], rounds: 7, status: Converged} &&
+  trustTargets(p, sigs, [], net) == Ok([0, 2, 2]) &&
+  trustTargets(p, sigs, [], noInfluence(p)) == Ok([0, 2, 2])
+}
+
+test "DW-6 one anchor band" {
+  let p = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [0, 0, 0, 100], [100, 0, 0, 0], 0, ""),
+    co("c", [0, 0, 100, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let net = contactNet(p);
+  let u = [625000, 625000, 625000];
+  let x0 = map(\pr. match pr { (c, anc) => trustOpinionPpm(c, anc) }, zip(p.cohorts, u));
+  let settled = settle(coupled(net.w), u, x0, settleCap());
+  x0 == [875000, 125000, 375000] &&
+  settled == {x: [624999, 624999, 624999], rounds: 14, status: Converged} &&
+  trustTargets(p, [], [], net) == Ok([1, 1, 1]) &&
+  trustTargets(p, [], [], noInfluence(p)) == Ok([1, 1, 1])
+}
+
+test "DW-7 weekly invariance" {
+  let p = bigPop("seeded", "hold");
+  let s = sigSet1();
+  let sh = ["water"];
+  let net = contactNet(p);
+  let direct = driftWith(p, 60, s, sh, net);
+  let daily = foldl(\acc d. match acc { Err(e) => Err(e), Ok(cur) => driftWith(cur, d, s, sh, net) }, Ok(p), range(1, 61));
+  let split25 = match driftWith(p, 25, s, sh, net) {
+    Err(e) => Err(e),
+    Ok(mid) => driftWith(mid, 60, s, sh, net)
+  };
+  let pEdge = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [38, 0, 6, 36], [80, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let sEdge = [{cohort: "a", stress: 10, trust: 90}, {cohort: "b", stress: 10, trust: 30}];
+  let nEdge = {ids: ["a", "b"], w: [[1000000, 0], [434259, 565741]]};
+  let edgeDirect = driftWith(pEdge, 14, sEdge, [], nEdge);
+  let edgeSplit = match driftWith(pEdge, 7, sEdge, [], nEdge) {
+    Err(e) => Err(e),
+    Ok(mid) => driftWith(mid, 14, sEdge, [], nEdge)
+  };
+  direct == daily && split25 == daily && direct != Ok(p) && edgeDirect == edgeSplit
+}
+
+test "DW-9 order" {
+  let permNet = {
+    ids: ["c", "a", "b"],
+    w: [
+      [800000, 100000, 100000],
+      [200000, 600000, 200000],
+      [300000, 300000, 400000]
+    ]
+  };
+  trustTargets(sdPop(), sdSig(), [], permNet) == Ok([0, 1, 1])
+}
+
+test "DW-10 children" {
+  let p = bigPop("expected", "hold");
+  let net = contactNet(p);
+  let expW = [
+    [600000, 200000, 80000, 80000, 40000, 0],
+    [200000, 600000, 80000, 80000, 40000, 0],
+    [114286, 114286, 600000, 114285, 57143, 0],
+    [114286, 114286, 114285, 600000, 57143, 0],
+    [100000, 100000, 100000, 100000, 600000, 0],
+    [88889, 88889, 88889, 88889, 44444, 600000]
+  ];
+  let sigHi = sigSet1() ++ [{cohort: "children", stress: 10, trust: 90}];
+  let sigLo = sigSet1() ++ [{cohort: "children", stress: 10, trust: 10}];
+  let uHi = [625000, 625000, 125000, 625000, 875000, 875000];
+  let uLo = [625000, 625000, 125000, 625000, 875000, 125000];
+  let xBig = map(\pr. match pr { (c, anc) => trustOpinionPpm(c, anc) }, zip(p.cohorts, uHi));
+  let sHi = settle(coupled(net.w), uHi, xBig, settleCap());
+  let sLo = settle(coupled(net.w), uLo, xBig, settleCap());
+  net.w == expW &&
+  sHi == {x: [609668, 609668, 232435, 604776, 799028, 805692], rounds: 14, status: Converged} &&
+  sLo == {x: [609668, 609668, 232435, 604776, 799028, 213587], rounds: 15, status: Converged} &&
+  trustTargets(p, sigHi, [], net) == Ok([1, 1, 3, 1, 0, 0]) &&
+  trustTargets(p, sigLo, [], net) == Ok([1, 1, 3, 1, 0, 3])
+}
+
+test "DW-11 empty cohorts" {
+  let p = dw4bPop();
+  let net = contactNet(p);
+  let noWeightForEmpty = match net.w {
+    [r0, _, r2, _] => atInt(r0, 1) == 0 && atInt(r0, 3) == 0 && atInt(r2, 1) == 0 && atInt(r2, 3) == 0,
+    _ => false
+  };
+  match driftWith(p, 70, [], [], net) {
+    Err(_) => false,
+    Ok(q) =>
+      trustOf(q.cohorts, "engineering-shipborn") == [0, 0, 0, 0] &&
+      trustOf(q.cohorts, "children") == [0, 0, 0, 0] &&
+      noWeightForEmpty
+  }
+}
+
+test "DW-12 split" {
+  let p0 = {bigPop("expected", "encourage") | split: 1, needs: []};
+  let p20 = yearsTo(p0, 20, []);
+  let ids20 = map(\c. c.id, p20.cohorts);
+  let stale = driftWith(p20, 7, [], [], contactNet(p0));
+  let fresh = match driftWith(p20, 7, [], [], contactNet(p20)) { Ok(_) => true, Err(_) => false };
+  ids20 == ["eng", "eng-shipborn", "gardens", "gardens-shipborn", "medical", "medical-shipborn", "science", "science-shipborn", "children"] &&
+  stale == Err(MissingCohort("gardens-shipborn")) &&
+  fresh
+}
+
+test "DW-14 one-band bound" {
+  let pBig = bigPop("expected", "hold");
+  let sigHi = sigSet1() ++ [{cohort: "children", stress: 10, trust: 90}];
+  let sigLo = sigSet1() ++ [{cohort: "children", stress: 10, trust: 10}];
+  let p0 = {bigPop("expected", "encourage") | split: 1, needs: []};
+  let p20 = yearsTo(p0, 20, []);
+  withinOneBand(sdPop(), sdSig(), []) &&
+  withinOneBand(dw4aPop(), [{cohort: "engineering", stress: 10, trust: 90}, {cohort: "gardens", stress: 10, trust: 10}, {cohort: "medical", stress: 10, trust: 10}], []) &&
+  withinOneBand(dw4bPop(), [{cohort: "engineering", stress: 10, trust: 90}, {cohort: "gardens", stress: 10, trust: 10}], []) &&
+  withinOneBand(dw4cPop(), [{cohort: "engineering", stress: 10, trust: 90}, {cohort: "engineering-shipborn", stress: 10, trust: 10}], []) &&
+  withinOneBand(dw4dPop(), [{cohort: "engineering", stress: 10, trust: 90}, {cohort: "children", stress: 10, trust: 10}], []) &&
+  withinOneBand(split3Pop(), splitSig(), []) &&
+  withinOneBand(pBig, sigHi, []) &&
+  withinOneBand(pBig, sigLo, []) &&
+  withinOneBand(p20, [], [])
+}
+
+test "DW-15 settle cost" {
+  let adults = map(\i. co("g${i}", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""), range(0, 15));
+  let p16 = popOf(adults ++ [coChild([60, 0, 0, 0])], "expected", "hold");
+  let net16 = coupled((contactNet(p16)).w);
+  let u16 = map(\i. bandCentrePpm(i % 4), range(0, 16));
+  let stats = foldl(\st k. {
+    let x0 = map(\i. ((i + k) * 61803) % 1000001, range(0, 16));
+    let r = (settle(net16, u16, x0, settleCap())).rounds;
+    {tot: st.tot + r, mx: if r > st.mx then r else st.mx}
+  }, {tot: 0, mx: 0}, range(0, 520));
+  stats.tot == 6994 && stats.mx == 15
+}
+
+test "DW-17 duplicate contacts" {
+  let dupAA = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("a", [0, 0, 100, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let dupABBA = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let netAA = contactNet(dupAA);
+  let netABBA = contactNet(dupABBA);
+  let expAA = {ids: ["a", "a"], w: [[600000, 400000], [400000, 600000]]};
+  let expABBA = {
+    ids: ["a", "b", "b", "a"],
+    w: [
+      [600000, 133334, 133333, 133333],
+      [133334, 600000, 133333, 133333],
+      [133334, 133333, 600000, 133333],
+      [133334, 133333, 133333, 600000]
+    ]
+  };
+  netAA == expAA &&
+  netABBA == expABBA &&
+  contactContractOk(dupAA, netAA) &&
+  contactContractOk(dupABBA, netABBA) &&
+  driftWith(dupAA, 7, [], [], netAA) == Err(DuplicateCohort("a")) &&
+  trustTargets(dupAA, [], [], netAA) == Err(DuplicateCohort("a")) &&
+  driftWith(dupABBA, 7, [], [], netABBA) == Err(DuplicateCohort("b")) &&
+  trustTargets(dupABBA, [], [], netABBA) == Err(DuplicateCohort("b"))
+}
+
+test "DW-13 backend parity" {
+  let u = [875000, 375000, 625000];
+  let settled = settle(coupled(sdW()), u, u, settleCap());
+  let dupAA = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("a", [0, 0, 100, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let emptyPop = popOf([], "expected", "hold");
+  let wrapNet = {
+    ids: ["a", "b", "c"],
+    w: [
+      [1000000, 0, 0],
+      [0, 1000000, 0],
+      [6148914691236850539, 6148914691236850539, 6148914691236850538]
+    ]
+  };
+  let permNet = {
+    ids: ["c", "a", "b"],
+    w: [
+      [800000, 100000, 100000],
+      [200000, 600000, 200000],
+      [300000, 300000, 400000]
+    ]
+  };
+  let pBig = bigPop("expected", "hold");
+  let sigHi = sigSet1() ++ [{cohort: "children", stress: 10, trust: 90}];
+  let sigLo = sigSet1() ++ [{cohort: "children", stress: 10, trust: 10}];
+  settled == {x: [813534, 538649, 627432], rounds: 12, status: Converged} &&
+  trustTargets(sdPop(), sdSig(), [], sdNet()) == Ok([0, 1, 1]) &&
+  trustTargets(sdPop(), sdSig(), [], permNet) == Ok([0, 1, 1]) &&
+  trustTargets(split3Pop(), splitSig(), [], contactNet(split3Pop())) == Ok([1, 3, 3]) &&
+  trustTargets(sdPop(), sdSig(), [], wrapNet) == Err(NotStochastic("c")) &&
+  trustTargets(dupAA, [], [], contactNet(dupAA)) == Err(DuplicateCohort("a")) &&
+  contactNet(dupAA) == {ids: ["a", "a"], w: [[600000, 400000], [400000, 600000]]} &&
+  trustTargets(emptyPop, [], [], {ids: [], w: []}) == Ok([]) &&
+  trustTargets(pBig, sigHi, [], contactNet(pBig)) == Ok([1, 1, 3, 1, 0, 0]) &&
+  trustTargets(pBig, sigLo, [], contactNet(pBig)) == Ok([1, 1, 3, 1, 0, 3])
+}
+
+-- Iteration 186 judge fix-forward rows (round-1 surviving mutants). Expected
+-- values come from the doc's own rules (§2 check order, §4 unit row, §3
+-- weekly targets), not from running the package.
+
+-- DW-7b: the network acts at every weekly step, not only the first one of a
+-- call. One 14-day call equals two 7-day calls with the same network, and the
+-- network changes the result (cohort a's target is fair with it, high without).
+test "DW-7b network every week" {
+  let p = split3Pop();
+  let net = contactNet(p);
+  let direct = driftWith(p, 14, splitSig(), [], net);
+  let twoCalls = match driftWith(p, 7, splitSig(), [], net) {
+    Err(e) => Err(e),
+    Ok(mid) => driftWith(mid, 14, splitSig(), [], net)
+  };
+  let plain = drift(p, 14, splitSig(), []);
+  direct == twoCalls && direct != Ok(plain) &&
+  match direct { Ok(q) => trustOf(q.cohorts, "a") != trustOf(plain.cohorts, "a"), Err(_) => false }
+}
+
+-- DW-8(13): a repeated population id is refused even when the net's own ids
+-- are unique (§2 step 2: population ids first).
+test "DW-8(13) population duplicate, unique net" {
+  let dupABB = popOf([
+    co("a", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [100, 0, 0, 0], [100, 0, 0, 0], 0, ""),
+    co("b", [0, 0, 100, 0], [100, 0, 0, 0], 0, "")
+  ], "expected", "hold");
+  let net = {ids: ["a", "b"], w: [[1000000, 0], [0, 1000000]]};
+  trustTargets(dupABB, [], [], net) == Err(DuplicateCohort("b")) &&
+  driftWith(dupABB, 7, [], [], net) == Err(DuplicateCohort("b"))
+}
+
+-- DW-8(14): check order between faults present together (§2): MissingCohort
+-- before UnknownCohort; NotStochastic before SelfBelowFloor.
+test "DW-8(14) fault precedence" {
+  let missUnk = {ids: ["a", "b", "d"], w: id3()};
+  let stochFloor = {ids: ["a", "b", "c"], w: [[1000000, 0, 0], [0, 1000000, 0], [500001, 500000, 0 - 1]]};
+  trustTargets(sdPop(), sdSig(), [], missUnk) == Err(MissingCohort("c")) &&
+  trustTargets(sdPop(), sdSig(), [], stochFloor) == Err(NotStochastic("c"))
+}
+
+-- DW-10b: with no adult that has people, the children row is the unit row
+-- (§4 "No contact at all: the row is the unit row"), as is the empty adult's.
+test "DW-10b children with no adult contacts" {
+  let p = popOf([co("a", [0, 0, 0, 0], [0, 0, 0, 0], 0, ""), coChild([50, 50, 0, 0])], "expected", "hold");
+  let net = contactNet(p);
+  net.ids == ["a", "children"] && net.w == [[1000000, 0], [0, 1000000]]
+}

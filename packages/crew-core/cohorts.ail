@@ -5,6 +5,7 @@ import std/list (map, length, filter, any, contains, head, flatMap, foldl, take,
 import std/string (substring, charCode, startsWith, length as stringLength)
 import std/json (Json, decode, keys, asObject, asArray, asNumber, asString, getString, getInt, get, jo, kv, jint, js, ja)
 import std/crypto (sha256Hex)
+import pkg/sunholo/social_dynamics/influence (Net, Settled, coupled, settle)
 
 -- Cohorts (crew_core 0.4.0): the people aboard who are not featured crew,
 -- held as groups. A cohort keeps counts, never individuals: people per mood
@@ -301,15 +302,22 @@ pure func grievance(p: Population, c: Cohort, short: bool) -> {trust: int, mood:
  {trust: (if g >= 100 then 2 else if g >= 40 then 1 else 0), mood: (if g >= 80 then 1 else 0)}
 }
 
-pure func driftOne(p: Population, c: Cohort, sig: Option[Signal], short: bool, days: int) -> Cohort = {
+pure func trustTarget(p: Population, c: Cohort, sig: Option[Signal], short: bool) -> int = {
+ let gr = if c.id == "children" then {trust: 0, mood: 0} else grievance(p, c, short);
+ clamp(0, 3, gr.trust + (match sig { Some(s) => if s.trust < 0 then 1 else band(s.trust), None => 1 }))
+}
+
+pure func driftOneTo(p: Population, c: Cohort, sig: Option[Signal], short: bool, days: int, trustT: int) -> Cohort = {
  let moved = 1000 - decay(20, days);
  let stress = match sig { Some(s) => s.stress, None => 0 - 1 };
  let gr = if c.id == "children" then {trust: 0, mood: 0} else grievance(p, c, short);
- let trustT = clamp(0, 3, gr.trust + (match sig { Some(s) => if s.trust < 0 then 1 else band(s.trust), None => 1 }));
  let m = toward(clamp(0, 3, moodTarget(c, stress, short) + gr.mood), moved);
  let t = toward(trustT, moved / 2);
  {c | mood: shift(c.mood, m.down, m.up, p.mode, p.seed, "drift:${p.day}:${c.id}"), trust: shift(c.trust, t.down, t.up, p.mode, p.seed, "trust:${p.day}:${c.id}"), shock: c.shock * decay(20, days) / 1000}
 }
+
+pure func driftOne(p: Population, c: Cohort, sig: Option[Signal], short: bool, days: int) -> Cohort =
+ driftOneTo(p, c, sig, short, days, trustTarget(p, c, sig, short))
 
 -- Advance the cohorts' moods to tick `day`. Drift happens on calendar
 -- weeks: one week's step at every tick that is a multiple of 7, whatever
@@ -527,3 +535,213 @@ ensures { match result { Ok(r) => total(r.population) == total(p) - 1 && length(
 
 -- The person now filling a role, if anyone has been promoted into it.
 export pure func personOf(p: Population, role: string) -> string ensures { true } = foldl(\acc x. if x.role == role then x.person else acc, "", p.persons)
+
+-- ------------------------------------------------------------ cohort networks (0.8.0)
+
+export type CohortNet = {ids: [string], w: [[int]]} deriving (Eq)
+
+export type NetError =
+    ShapeMismatch(int, int)
+  | DuplicateCohort(string)
+  | MissingCohort(string)
+  | UnknownCohort(string)
+  | BadRowLength(string, int)
+  | NotStochastic(string)
+  | SelfBelowFloor(string, int)
+  deriving (Eq)
+
+export pure func settleCap() -> int = 64
+export pure func selfFloorPpm() -> int = 200000
+export pure func contactSelfPpm() -> int = 600000
+export pure func contactTwinPpm() -> int = 200000
+
+export pure func bandCentrePpm(b: int) -> int = 875000 - 250000 * clamp(0, 3, b)
+export pure func trustBandOfPpm(v: int) -> int =
+  if v >= 750000 then 0 else if v >= 500000 then 1 else if v >= 250000 then 2 else 3
+
+export pure func trustOpinionPpm(c: Cohort, anchor: int) -> int = {
+  let h = sum(c.trust);
+  if h <= 0 then anchor
+  else (875000 * at(c.trust, 0) + 625000 * at(c.trust, 1) + 375000 * at(c.trust, 2) + 125000 * at(c.trust, 3)) / h
+}
+
+pure func unitRow(n: int, k: int) -> [int] = map(\j. if j == k then 1000000 else 0, range(0, n))
+
+export pure func noInfluence(p: Population) -> CohortNet = {
+  let n = length(p.cohorts);
+  {ids: map(\c. c.id, p.cohorts), w: map(\i. unitRow(n, i), range(0, n))}
+}
+
+pure func validContactRow(row: [int], n: int, idx: int) -> bool =
+  length(row) == n && all(\v. v >= 0 && v <= 1000000, row) && sum(row) == 1000000 && at(row, idx) >= contactSelfPpm()
+
+pure func validContactRows(rows: [[int]], n: int, idx: int) -> bool = match rows {
+  [] => true,
+  r :: rt => validContactRow(r, n, idx) && validContactRows(rt, n, idx + 1)
+}
+
+pure func twinId(id: string) -> string =
+  if endsWith9(id) then substring(id, 0, stringLength(id) - 9) else "${id}-shipborn"
+
+pure func findTwinIdx(ids: [string], heads: [int], target: string, selfIdx: int, idx: int) -> Option[int] = match (ids, heads) {
+  ([], []) => None,
+  (id :: it, h :: ht) =>
+    if idx != selfIdx && id == target && h > 0 then Some(idx)
+    else findTwinIdx(it, ht, target, selfIdx, idx + 1),
+  _ => None
+}
+
+pure func contactRow(ids: [string], heads: [int], i: int, cid: string) -> [int] = {
+  let n = length(ids);
+  let selfW = contactSelfPpm();
+  let budget = 1000000 - selfW;
+  if cid == "children" then {
+    let ws = map(\pr. match pr { (j, (id, h)) => if j != i && id != "children" && h > 0 then h else 0 }, zip(range(0, n), zip(ids, heads)));
+    if sum(ws) <= 0 then unitRow(n, i)
+    else setAt(apportion(budget, ws), i, selfW)
+  } else {
+    let twinIdx = findTwinIdx(ids, heads, twinId(cid), i, 0);
+    let ws = map(\pr. match pr { (j, (id, h)) => {
+      let isTwin = match twinIdx { Some(t) => j == t, None => false };
+      if j != i && not isTwin && id != "children" && h > 0 then h else 0
+    } }, zip(range(0, n), zip(ids, heads)));
+    let othersSum = sum(ws);
+    match twinIdx {
+      None =>
+        if othersSum <= 0 then unitRow(n, i)
+        else setAt(apportion(budget, ws), i, selfW),
+      Some(t) =>
+        if othersSum <= 0 then setAt(setAt(zeros(n), i, selfW), t, budget)
+        else {
+          let twinW = min2(contactTwinPpm(), budget);
+          setAt(setAt(apportion(budget - twinW, ws), i, selfW), t, twinW)
+        }
+    }
+  }
+}
+
+export pure func contactNet(p: Population) -> CohortNet
+ensures { length(result.ids) == length(p.cohorts) && length(result.w) == length(p.cohorts) && validContactRows(result.w, length(p.cohorts), 0) } = {
+  let ids = map(\c. c.id, p.cohorts);
+  let heads = map(headcount, p.cohorts);
+  let rows = map(\pr. match pr { (i, id) => contactRow(ids, heads, i, id) }, zip(range(0, length(ids)), ids));
+  {ids: ids, w: rows}
+}
+
+pure func firstDupAcc(xs: [string], seen: [string]) -> Option[string] = match xs {
+  [] => None,
+  x :: rest => if contains(seen, x) then Some(x) else firstDupAcc(rest, x :: seen)
+}
+
+pure func firstNotIn(xs: [string], ys: [string]) -> Option[string] = match xs {
+  [] => None,
+  x :: rest => if contains(ys, x) then firstNotIn(rest, ys) else Some(x)
+}
+
+pure func checkRowLengths(ids: [string], rows: [[int]], n: int) -> Result[bool, NetError] = match (ids, rows) {
+  ([], []) => Ok(true),
+  (id :: it, r :: rt) => if length(r) != n then Err(BadRowLength(id, length(r))) else checkRowLengths(it, rt, n),
+  _ => Ok(true)
+}
+
+pure func checkStochastic(ids: [string], rows: [[int]]) -> Result[bool, NetError] = match (ids, rows) {
+  ([], []) => Ok(true),
+  (id :: it, r :: rt) =>
+    if any(\v. v < 0 || v > 1000000, r) then Err(NotStochastic(id))
+    else if sum(r) != 1000000 then Err(NotStochastic(id))
+    else checkStochastic(it, rt),
+  _ => Ok(true)
+}
+
+pure func checkSelfFloor(ids: [string], rows: [[int]], idx: int) -> Result[bool, NetError] = match (ids, rows) {
+  ([], []) => Ok(true),
+  (id :: it, r :: rt) => {
+    let diag = at(r, idx);
+    if diag < selfFloorPpm() then Err(SelfBelowFloor(id, diag))
+    else checkSelfFloor(it, rt, idx + 1)
+  },
+  _ => Ok(true)
+}
+
+pure func indexOfId(xs: [string], target: string, idx: int) -> int = match xs {
+  [] => 0,
+  h :: t => if h == target then idx else indexOfId(t, target, idx + 1)
+}
+
+pure func rowAt(rows: [[int]], i: int) -> [int] = match nth(rows, i) { Some(r) => r, None => [] }
+
+pure func checkRowsAndPermute(popIds: [string], net: CohortNet, sameOrder: bool) -> Result[[[int]], NetError] = {
+  let n = length(net.ids);
+  match checkRowLengths(net.ids, net.w, n) {
+    Err(e) => Err(e),
+    Ok(_) => match checkStochastic(net.ids, net.w) {
+      Err(e) => Err(e),
+      Ok(_) => match checkSelfFloor(net.ids, net.w, 0) {
+        Err(e) => Err(e),
+        Ok(_) =>
+          if sameOrder then Ok(net.w)
+          else {
+            let perm = map(\pid. indexOfId(net.ids, pid, 0), popIds);
+            Ok(map(\r. { let src = rowAt(net.w, r); map(\c. at(src, c), perm) }, perm))
+          }
+      }
+    }
+  }
+}
+
+pure func resolveNet(p: Population, net: CohortNet) -> Result[[[int]], NetError] =
+  if length(net.ids) != length(net.w) then Err(ShapeMismatch(length(net.ids), length(net.w)))
+  else {
+    let popIds = map(\c. c.id, p.cohorts);
+    match firstDupAcc(popIds, []) {
+      Some(d) => Err(DuplicateCohort(d)),
+      None => match firstDupAcc(net.ids, []) {
+        Some(d) => Err(DuplicateCohort(d)),
+        None =>
+          if net.ids == popIds then checkRowsAndPermute(popIds, net, true)
+          else match firstNotIn(popIds, net.ids) {
+            Some(m) => Err(MissingCohort(m)),
+            None => match firstNotIn(net.ids, popIds) {
+              Some(u) => Err(UnknownCohort(u)),
+              None => checkRowsAndPermute(popIds, net, false)
+            }
+          }
+      }
+    }
+  }
+
+pure func settleTargetsNet(p: Population, signals: [Signal], isShort: bool, fnet: Net) -> [int] = {
+  let u = map(\c. bandCentrePpm(trustTarget(p, c, head(filter(\s. s.cohort == c.id, signals)), isShort)), p.cohorts);
+  let x = map(\pr. match pr { (c, anc) => trustOpinionPpm(c, anc) }, zip(p.cohorts, u));
+  let res = settle(fnet, u, x, settleCap());
+  map(trustBandOfPpm, res.x)
+}
+
+@allow_empty_ok("an empty population legitimately has zero trust targets")
+export pure func trustTargets(p: Population, signals: [Signal], short: [string], net: CohortNet) -> Result[[int], NetError] =
+  match resolveNet(p, net) {
+    Err(e) => Err(e),
+    Ok(w) =>
+      if length(p.cohorts) == 0 then Ok([])
+      else Ok(settleTargetsNet(p, signals, any(\n. contains(short, n), p.needs), coupled(w)))
+  }
+
+pure func driftStepWith(p: Population, day: int, signals: [Signal], short: [string], fnet: Net) -> Population = {
+  let next = (p.day / 7 + 1) * 7;
+  if next > day then {p | day: if day > p.day then day else p.day} else {
+    let isShort = any(\n. contains(short, n), p.needs);
+    let atNext = {p | day: next};
+    let targets = settleTargetsNet(atNext, signals, isShort, fnet);
+    let cs = map(\pr. match pr { (c, t) => driftOneTo(atNext, c, head(filter(\s. s.cohort == c.id, signals)), isShort, 7, t) }, zip(p.cohorts, targets));
+    driftStepWith({p | day: next, cohorts: cs}, day, signals, short, fnet)
+  }
+}
+
+export pure func driftWith(p: Population, day: int, signals: [Signal], short: [string], net: CohortNet) -> Result[Population, NetError]
+ensures { match result { Ok(q) => total(q) == total(p) && q.day >= p.day, Err(_) => true } } =
+  match resolveNet(p, net) {
+    Err(e) => Err(e),
+    Ok(w) =>
+      if length(p.cohorts) == 0 then Ok(drift(p, day, signals, short))
+      else Ok(driftStepWith(p, day, signals, short, coupled(w)))
+  }
