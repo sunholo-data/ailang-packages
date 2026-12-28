@@ -1,0 +1,239 @@
+-- sunholo/observe/ladder — how long a transmitter's beam stays on a receiver,
+-- how often it comes back, and how far a coded transmission is heard.
+--
+-- The formulas are stapledons-design physics/observation.md §2.12 (second
+-- addendum, R3-UNIVERSE-LAB UL1b); rows OB-119..OB-150 are the tests. The
+-- link budget (link.ail, §2.6) says how far a transmitter is heard while its
+-- beam is on the receiver. This module says whether, and for how long, it is:
+--
+--   beam fraction      f_b = 1/G = P/W (a beam in a random direction crosses
+--                      a given receiver with that chance)
+--   dwell              t_dwell = theta_b / omega
+--                        untracked beam on a rotating planet: omega = Omega_rot cos(dec)
+--                        beam tracking a target:              omega = v_perp / Delta
+--   longest track      T_track = 2 H / Omega_rot,  cos H = (cos z_max - sin^2 lat) / cos^2 lat
+--   on-signal time     t_on = eta_tx min(t_dwell, T_track)
+--   coded signal       d(SNR) = sqrt( EIRP / (4 pi SNR SEFD) sqrt(t_on tau_b) )
+--   how often          p = f_tx f_b / f_sky of all time (inside a band of
+--                      pointings); f_tx f_b for a receiver in a random
+--                      direction; crossings of length t_on come at p / t_on
+--   scanning beacon    t_d / t_r = theta^2 / (16 F)   (Benford et al. 2010, Eq. 6)
+--
+-- Units: SI. ...Rad radians, ...S seconds, ...M metres, ...W watts, ...Ms
+-- metres per second, ...RadS radians per second. The receiver's integration
+-- time in link.integratedSnr can never exceed t_on.
+--
+-- The registry's reference radar is the Arecibo planetary radar of 1997-2020
+-- (Nolan, Carter & Rivera-Valentin 2026, Table I; Naidu et al. 2016): its
+-- values are below as `arecibo...`. One radar stands for all radars only as a
+-- check case (registry §5 item 16).
+
+module sunholo/observe/ladder
+
+import std/math (sqrt, sin, cos, acos, pow)
+import ./constants (pi, lightSpeedMs, auM, arcsecRad)
+
+-- ---------- gains and beams ----------
+
+-- A gain in decibels as a ratio: 10^(dB / 10).
+export pure func gainFromDb(db: float) -> float
+  ensures { result > 0.0 }
+{
+  pow(10.0, db / 10.0)
+}
+
+-- The gain of a filled aperture: 4 pi x efficiency x area / lambda^2.
+export pure func apertureGain(efficiency: float, areaM2: float, lambdaM: float) -> float
+  requires { efficiency > 0.0, efficiency <= 1.0, areaM2 > 0.0, lambdaM > 0.0 }
+  ensures { result > 0.0 }
+{
+  4.0 * pi() * efficiency * areaM2 / (lambdaM * lambdaM)
+}
+
+-- The wavelength of a frequency, metres.
+export pure func wavelengthM(frequencyHz: float) -> float
+  requires { frequencyHz > 0.0 }
+  ensures { result > 0.0 }
+{
+  lightSpeedMs() / frequencyHz
+}
+
+-- EIRP of a transmitter of power P at gain G, W.
+export pure func eirpOfW(powerW: float, gain: float) -> float
+  requires { powerW >= 0.0, gain > 0.0 }
+  ensures { result >= 0.0 }
+{
+  powerW * gain
+}
+
+-- The share of the sky a beam covers: f_b = 1/G = P / EIRP.
+export pure func beamFraction(powerW: float, eirpW: float) -> float
+  requires { powerW > 0.0, eirpW >= powerW }
+  ensures { result > 0.0, result <= 1.0 }
+{
+  powerW / eirpW
+}
+
+-- ---------- dwell and track ----------
+
+-- One sidereal day (registry §3: a standard value, Adopted).
+export pure func siderealDayS() -> float = 86164.0905
+
+-- A planet's rotation rate, rad/s, from its sidereal day.
+export pure func rotationRadS(dayS: float) -> float
+  requires { dayS > 0.0 }
+  ensures { result > 0.0 }
+{
+  2.0 * pi() / dayS
+}
+
+-- How long a fixed beam stays on a receiver while the planet turns: the beam
+-- width over Omega_rot cos(declination).
+export pure func dwellUntrackedS(beamRad: float, omegaRadS: float, declinationRad: float) -> float
+  requires { beamRad > 0.0, omegaRadS > 0.0, cos(declinationRad) > 0.0 }
+  ensures { result > 0.0 }
+{
+  beamRad / (omegaRadS * cos(declinationRad))
+}
+
+-- How long a beam that tracks a target stays on a receiver far behind it: the
+-- beam width over the target's angular rate v_perp / Delta.
+export pure func dwellTrackedS(beamRad: float, speedAcrossMs: float, targetDistanceM: float) -> float
+  requires { beamRad > 0.0, speedAcrossMs > 0.0, targetDistanceM > 0.0 }
+  ensures { result > 0.0 }
+{
+  beamRad * targetDistanceM / speedAcrossMs
+}
+
+-- The longest track of a telescope at latitude lat that points no further than
+-- zMax from the zenith, for a source through the zenith: 2 H / Omega_rot with
+-- cos H = (cos zMax - sin^2 lat) / cos^2 lat.
+export pure func longestTrackS(latitudeRad: float, zMaxRad: float, omegaRadS: float) -> float
+  requires { cos(latitudeRad) > 0.0, zMaxRad >= 0.0, omegaRadS > 0.0 }
+  ensures { result >= 0.0 }
+{
+  let s = sin(latitudeRad);
+  let c = cos(latitudeRad);
+  let x = (cos(zMaxRad) - s * s) / (c * c);
+  let h = if x >= 1.0 then 0.0 else if x <= 0.0 - 1.0 then pi() else acos(x);
+  2.0 * h / omegaRadS
+}
+
+-- The time the beam is on and transmitting while on the receiver: a share
+-- etaTx of the shorter of the dwell and the track. A monostatic radar
+-- transmits for one round-trip light time and listens for as long: etaTx <= 1/2.
+export pure func onSignalS(etaTx: float, dwellS: float, trackS: float) -> float
+  requires { etaTx >= 0.0, etaTx <= 1.0, dwellS >= 0.0, trackS >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  etaTx * (if dwellS < trackS then dwellS else trackS)
+}
+
+-- ---------- a coded signal ----------
+
+-- The distance at which a transmission coded every baudS seconds (its power
+-- spread over about 1/baudS) gives a target SNR after onS seconds, for a
+-- receiver of SEFD sefd (W m^-2 Hz^-1): the radiometer equation with the
+-- channel as wide as the signal.
+export pure func codedReachM(eirpW: float, targetSnr: float, sefd: float, onS: float, baudS: float) -> float
+  requires { eirpW >= 0.0, targetSnr > 0.0, sefd > 0.0, onS > 0.0, baudS > 0.0, onS >= baudS }
+  ensures { result >= 0.0 }
+{
+  sqrt(eirpW / (4.0 * pi() * targetSnr * sefd) * sqrt(onS * baudS))
+}
+
+-- ---------- how often ----------
+
+-- The share of the sky within +-b of a great circle: sin b.
+export pure func bandSkyShare(halfWidthRad: float) -> float
+  requires { halfWidthRad > 0.0, halfWidthRad <= pi() / 2.0 }
+  ensures { result > 0.0, result <= 1.0 }
+{
+  sin(halfWidthRad)
+}
+
+-- The share of all time a receiver inside the band of pointings is in a lit
+-- beam: f_tx f_b / f_sky. For a receiver in a random direction pass fSky = 1.
+export pure func litShare(fTx: float, fBeam: float, fSky: float) -> float
+  requires { fTx >= 0.0, fTx <= 1.0, fBeam > 0.0, fBeam <= 1.0, fSky > 0.0, fSky <= 1.0 }
+  ensures { result >= 0.0 }
+{
+  fTx * fBeam / fSky
+}
+
+-- The expected number of crossings of length onS in a look of lookS seconds,
+-- for a receiver lit a share p of all time: p T / t_on.
+export pure func expectedCrossings(p: float, onS: float, lookS: float) -> float
+  requires { p >= 0.0, onS > 0.0, lookS >= 0.0 }
+  ensures { result >= 0.0 }
+{
+  p * lookS / onS
+}
+
+-- The mean wait between crossings: t_on / p (seconds; very large for p near 0).
+export pure func meanWaitS(p: float, onS: float) -> float
+  requires { p > 0.0, onS > 0.0 }
+  ensures { result > 0.0 }
+{
+  onS / p
+}
+
+-- ---------- a scanning beacon ----------
+
+-- Dwell over revisit time for a beacon of beam width theta sweeping a share F
+-- of its sky: theta^2 / (16 F) (Benford, Benford & Benford 2010, Eq. 6).
+export pure func beaconDwellOverRevisit(beamRad: float, sweptShare: float) -> float
+  requires { beamRad > 0.0, sweptShare > 0.0, sweptShare <= 1.0 }
+  ensures { result > 0.0 }
+{
+  beamRad * beamRad / (16.0 * sweptShare)
+}
+
+-- The revisit time of that beacon for a given dwell, seconds.
+export pure func beaconRevisitS(dwellS: float, beamRad: float, sweptShare: float) -> float
+  requires { dwellS > 0.0, beamRad > 0.0, sweptShare > 0.0, sweptShare <= 1.0 }
+  ensures { result > 0.0 }
+{
+  dwellS / beaconDwellOverRevisit(beamRad, sweptShare)
+}
+
+-- ---------- the registry's reference radar (Arecibo, 1997-2020) ----------
+-- Nolan, Carter & Rivera-Valentin 2026, Table I; Naidu et al. 2016, §2 and
+-- Table 1; Siemion et al. 2013, §4.1 (registry §3, all Verified there).
+
+-- 1 MW continuous transmitter power.
+export pure func areciboPowerW() -> float = 1000000.0
+-- Transmitting gain 73.4 dB.
+export pure func areciboGainDb() -> float = 73.4
+-- The EIRP the registry adopts, 2e13 W (the sources print 20 TW).
+export pure func areciboEirpW() -> float = 20000000000000.0
+-- 2380 MHz.
+export pure func areciboFrequencyHz() -> float = 2380000000.0
+-- Half-power beam width, 2 arcminutes.
+export pure func areciboBeamRad() -> float = 120.0 * arcsecRad()
+-- Latitude 18.344219 degrees; elevation at least 70.31 degrees, so a zenith
+-- angle of at most 19.69 degrees.
+export pure func areciboLatitudeRad() -> float = 18.344219 * pi() / 180.0
+export pure func areciboZMaxRad() -> float = 19.69 * pi() / 180.0
+-- A monostatic radar transmits at most half the time (Naidu et al. 2016, §2).
+export pure func monostaticEtaTx() -> float = 0.5
+-- 100 hours a year of transmission within +-5 degrees of the ecliptic
+-- (Siemion et al. 2013, §4.1).
+export pure func areciboHoursPerYear() -> float = 100.0
+export pure func eclipticHalfWidthRad() -> float = 5.0 * pi() / 180.0
+-- A Julian year (365.25 days), seconds.
+export pure func julianYearS() -> float = 365.25 * 86400.0
+-- The share of all time the radar transmits: 100 hours a year (OB-137).
+export pure func areciboTxShare() -> float = areciboHoursPerYear() * 3600.0 / julianYearS()
+-- The design case of the registry's dwell rows: a near-Earth asteroid 0.05 AU
+-- away moving 10 km/s across the line of sight (registry §3: Design).
+export pure func asteroidTrackDistanceM() -> float = 0.05 * auM()
+export pure func asteroidTrackSpeedMs() -> float = 10000.0
+-- The on-signal time of one crossing in that case: half the tracked dwell (OB-127, 217.6 s).
+export pure func typicalRadarOnS() -> float =
+  onSignalS(monostaticEtaTx(), dwellTrackedS(areciboBeamRad(), asteroidTrackSpeedMs(), asteroidTrackDistanceM()),
+    longestTrackS(areciboLatitudeRad(), areciboZMaxRad(), rotationRadS(siderealDayS())))
+-- The share of all time a receiver in a random direction is in the lit beam:
+-- f_tx f_b (the average over the sky of the band's f_tx f_b / f_sky).
+export pure func areciboRandomLitShare() -> float =
+  litShare(areciboTxShare(), beamFraction(areciboPowerW(), areciboEirpW()), 1.0)
