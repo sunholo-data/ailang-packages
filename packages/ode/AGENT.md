@@ -22,7 +22,7 @@ let cfg = { defaultOdeConfig() | rtol: 1e-9, atol: 1e-11, maxSteps: 20000 }
 - **Quadrature (`quad`)**:
   - `trapezoid(f, a, b, n) -> Result[float, QuadError]` — composite trapezoidal rule (`n >= 1`).
   - `simpson(f, a, b, n) -> Result[float, QuadError]` — composite Simpson's rule (even `n >= 2`).
-  - `adaptiveSimpson(f, a, b, tol, maxDepth) -> Result[float, QuadError]` — recursive adaptive Simpson with Richardson `/15` error control.
+  - `adaptiveSimpson(f, a, b, tol, maxDepth) -> Result[float, QuadError]` — adaptive Simpson with Richardson extrapolation, absolute tolerance. It can miss what its first five samples do not see (a narrow peak, or an oscillation in step with them), so split such intervals; a tolerance below the rounding error of the result cannot be relied on. Between two neighbouring floats it returns `MaxDepthReached`.
   - `gaussLegendre5(f, a, b) -> Result[float, QuadError]` — 5-point Gauss-Legendre rule (exact for polynomials up to degree 9).
 - **ODE IVP (`ivp`)**:
   - `eulerStep(f, t, y, h) -> Array[float]` — forward Euler step.
@@ -54,12 +54,10 @@ This package builds on the work of others, and we are grateful to them. It is no
 Publications and standards:
 
 - Dormand, J. R. and Prince, P. J. (1980). A family of embedded Runge-Kutta formulae. Journal of Computational and Applied Mathematics 6(1), 19-26. <https://doi.org/10.1016/0771-050X(80)90013-3> — 5(4) solver.
-- Lyness, J. N. (1969). Notes on the adaptive Simpson quadrature routine. Journal of the ACM 16(3), 483-495. <https://doi.org/10.1145/321526.321537> — Adaptive Simpson.
-- Kuncir, G. F. (1962). Algorithm 103: Simpson's rule integrator. Communications of the ACM 5(6), 347. <https://doi.org/10.1145/367766.368179> — Adaptive Simpson.
+- Lyness, J. N. (1969). Notes on the adaptive Simpson quadrature routine. Journal of the ACM 16(3), 483-495. <https://doi.org/10.1145/321526.321537> — Adaptive Simpson, as background: the code was written from the formulas, and the paper was not opened.
+- Kuncir, G. F. (1962). Algorithm 103: Simpson's rule integrator. Communications of the ACM 5(6), 347. <https://doi.org/10.1145/367766.368179> — Adaptive Simpson, as background: the code was written from the formulas, and the paper was not opened.
 
-The review of sources for the adaptive Simpson function is not finished, so this list may be incomplete.
-
-Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs, and known exact solutions.
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs; known exact solutions; and SciPy 1.18.1 for `adaptive_test.ail`.
 
 AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 
