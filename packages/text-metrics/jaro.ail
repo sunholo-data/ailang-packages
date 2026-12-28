@@ -1,0 +1,90 @@
+-- Jaro similarity.
+--
+-- Ported from RapidFuzz 4.0.1, file Jaro_py.py (functions _jaro_calculate_similarity,
+-- _jaro_bounds and _similarity).
+-- Author: Max Bachmann, Copyright (C) 2022. Licence: MIT (SPDX-License-Identifier: MIT).
+-- The licence texts are in AGENT.md.
+--
+-- Changed in the port:
+--   * score_cutoff, processor, None handling and the pandas set-up are left out. With
+--     score_cutoff = 0 the two filters reduce to the tests "one string is empty" and
+--     "no common characters", which is how they are written here.
+--   * The loops are folds and tail calls. s2_flags is a set of the flagged indices while
+--     matching and becomes an array of bool for the transposition count.
+--   * The character comparison comes before the s2_flags test (same result, fewer lookups).
+--   * s1_flags covers the part of s1 kept by jaro_bounds; the source's extra flags are
+--     always False.
+module sunholo/text_metrics/jaro
+import std/array as A
+import std/list (enumerate, foldl, length, map, mapAccumL, take)
+import std/math (intToFloat, maxInt, minInt)
+import std/set as S
+import std/set (Set)
+import std/string (chars)
+
+pure func jaro_calculate_similarity(pattern_len: int, text_len: int, common_chars: int, trans_count: int) -> float ! {} {
+  let transpositions = trans_count / 2
+  let common = intToFloat(common_chars)
+  let sim = common / intToFloat(pattern_len) + common / intToFloat(text_len) + intToFloat(common_chars - transpositions) / common
+  sim / 3.0
+}
+
+-- Find bounds and skip out of bound parts of the sequences.
+pure func jaro_bounds(s1: [string], s2: [string], pattern_len: int, text_len: int) -> ([string], [string], int) ! {} {
+  if text_len > pattern_len then {
+    let bound = text_len / 2 - 1;
+    (s1, if text_len > pattern_len + bound then take(pattern_len + bound, s2) else s2, bound)
+  } else {
+    let bound = pattern_len / 2 - 1;
+    (if pattern_len > text_len + bound then take(text_len + bound, s1) else s1, s2, bound)
+  }
+}
+
+-- First j in j..hi with s2[j] == s1_ch that is not flagged, or -1.
+pure func find_match(s2: Array[string], s2_flags: Set[int], s1_ch: string, j: int, hi: int) -> int ! {} {
+  if j > hi then -1 else if A.get(s2, j) == s1_ch && not S.member(s2_flags, j) then j else find_match(s2, s2_flags, s1_ch, j + 1, hi)
+}
+
+-- First flagged j at or after j. Both strings have the same number of flags, so there is one.
+pure func next_flagged(s2_flags: Array[bool], j: int) -> int ! {} {
+  if A.get(s2_flags, j) then j else next_flagged(s2_flags, j + 1)
+}
+
+pure func similarity(chars1: [string], chars2: [string], pattern_len: int, text_len: int) -> float ! {} {
+  let (kept1, kept2, bound) = jaro_bounds(chars1, chars2, pattern_len, text_len)
+  let s2 = A.fromList(kept2)
+  -- looking only within search range, count & flag matched pairs
+  let (s1_flags, flagged) = mapAccumL(func(flags: Set[int], entry: (int, string)) -> (bool, Set[int]) {
+    let (i, s1_ch) = entry
+    let low = maxInt(0, i - bound)
+    let hi = minInt(i + bound, text_len - 1)
+    let j = find_match(s2, flags, s1_ch, low, hi)
+    if j < 0 then (false, flags) else (true, S.insert(flags, j))
+  }, S.empty(), enumerate(kept1))
+  let common_chars = S.size(flagged)
+  if common_chars == 0 then 0.0 else {
+    -- count transpositions
+    let s1 = A.fromList(kept1)
+    let s2_flags = A.updateMany(A.make(text_len, false), map(\j. (j, true), S.toList(flagged)))
+    let (_, trans_count) = foldl(func(state: (int, int), entry: (int, bool)) -> (int, int) {
+      let (k, count) = state
+      let (i, s1_f) = entry
+      if s1_f then {
+        let j = next_flagged(s2_flags, k);
+        (j + 1, if A.get(s1, i) != A.get(s2, j) then count + 1 else count)
+      } else state
+    }, (0, 0), enumerate(s1_flags))
+    jaro_calculate_similarity(pattern_len, text_len, common_chars, trans_count)
+  }
+}
+
+-- Jaro similarity of a and b, compared by Unicode code point: 1.0 for equal strings (two
+-- empty ones included), 0.0 when nothing matches or exactly one string is empty.
+export pure func jaro(a: string, b: string) -> float ! {}
+ensures { result >= 0.0, result <= 1.0 } {
+  let s1 = chars(a)
+  let s2 = chars(b)
+  let pattern_len = length(s1)
+  let text_len = length(s2)
+  if pattern_len == 0 && text_len == 0 then 1.0 else if pattern_len == 0 || text_len == 0 then 0.0 else if pattern_len == 1 && text_len == 1 then if a == b then 1.0 else 0.0 else similarity(s1, s2, pattern_len, text_len)
+}

@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
 - The statement "clean-room, zero copied code" is replaced by what the records show.
+- Uses `sunholo/plot_spec` 0.1.1, `sunholo/color` 0.2.1, `sunholo/scales` 0.2.0, `sunholo/format_num` 0.1.1.
+- No behaviour change.
 
 ## 0.1.0
 

@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
 - The statement "clean-room, zero copied code" is replaced by what the records show.
 - Where notes below say "oracle", the expected values come from: formulas the writing agent coded itself in plain Python, not the credited programs. The PCA example uses the ten points believed to come from Lindsay Smith's tutorial.
+- Uses `sunholo/stats_desc` 0.1.1.
+- No behaviour change.
 
 ## 0.1.0
 
