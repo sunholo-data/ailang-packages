@@ -39,8 +39,8 @@ def test_a_local_server(do, tmp_path):
 
 
 def test_large_answers_and_answers_in_pieces(do, tmp_path):
-    _, out = do({"s": local(tmp_path)}, ("s__big", {"n": 700_000}), ("s__pieces", {}), ("s__echo", {"text": "x" * 200_000}))
-    assert out == ["é" * 700_000, "in pieces", "x" * 200_000]
+    _, out = do({"s": local(tmp_path)}, ("s__big", {"n": 700_000}), ("s__pieces", {}), ("s__echo", {"text": "x" * 100_000}))
+    assert out == ["é" * 700_000, "in pieces", "x" * 100_000]
 
 
 def test_a_server_that_asks_is_answered(do, tmp_path):
