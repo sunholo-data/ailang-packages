@@ -29,3 +29,9 @@ ailang check --strict-bytecode render.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Template syntax and auto-escaping conventions inspired by `Mustache`, `Jinja2`, and R `glue`/`whisker`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

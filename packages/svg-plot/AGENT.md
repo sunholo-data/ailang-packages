@@ -37,3 +37,9 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 ```
 
 > Note: `HOME=/tmp ailang pkg quality --no-run --strict .` is used during local dev while local path dependencies are unpublished (see swarm policy #77). `_smoke.ail` is verified directly via `ailang run --entry main _smoke.ail`.
+
+## Credits & Inspiration
+
+Standalone SVG rendering conventions inspired by R `ggplot2`, Python `matplotlib`'s SVG backend, and R `svglite`, targeting deterministic W3C SVG 1.1 XML output.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

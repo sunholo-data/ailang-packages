@@ -32,3 +32,9 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ailang disasm --relax-modules fit.ail
 ```
+
+## Credits & Inspiration
+
+Model APIs and tidy `GlmSummary` outputs inspired by Python `statsmodels`, `scikit-learn` (`linear_model`), R `stats::glm`/`stats::lm`, and R `broom` (OLS, WLS, Ridge, Lasso coordinate descent, and Logistic/Poisson IRLS).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

@@ -44,3 +44,9 @@ ailang check --strict-bytecode ini.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+`.env` parsing and serialization are inspired by **python-dotenv**, and INI section-map parsing is inspired by **Python `configparser`** conventions.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

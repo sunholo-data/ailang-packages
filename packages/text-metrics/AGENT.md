@@ -37,3 +37,9 @@ ailang check --strict-bytecode metrics.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Fuzzy ranking and string-metric APIs are inspired by **RapidFuzz**, **Python `difflib.SequenceMatcher`**, and **R stringdist**. Metrics implement **Levenshtein (1966)** edit distance, **Optimal String Alignment** (restricted Damerau-Levenshtein distance), **Jaro (1989) / Winkler (1990)** similarity, **Jaccard (1901)** n-gram similarity, and the **Sørensen-Dice** coefficient.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

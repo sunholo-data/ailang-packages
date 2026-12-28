@@ -24,3 +24,9 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ailang disasm pca.ail
 ```
+
+## Credits & Inspiration
+
+Feature scalers, imputers, one-hot encoding, L2 normalization, and PCA conventions inspired by `scikit-learn` (`sklearn.preprocessing`) and R `recipes`, using power iteration with Hotelling (1933) deflation for PCA.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

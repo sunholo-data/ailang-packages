@@ -42,3 +42,9 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ailang disasm multivar.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by `scipy.optimize` and R `stats::optim`/`stats::uniroot`, implementing classical methods including Brent's root-finding and minimization (1973), Newton-Raphson, golden-section search, Nelder-Mead simplex (1965), gradient descent, and BFGS quasi-Newton optimization.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

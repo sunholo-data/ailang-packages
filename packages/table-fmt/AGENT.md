@@ -81,3 +81,9 @@ ailang check --strict-bytecode render.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Multi-format table rendering conventions (Markdown, ASCII grid, Unicode box-drawing, Simple, HTML, and LaTeX) inspired by Python `tabulate`, R `knitr::kable`, and R `gt`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

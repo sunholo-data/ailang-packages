@@ -54,3 +54,9 @@ ailang pkg quality --strict .
 ailang disasm scale.ail
 ailang disasm ticks.ail
 ```
+
+## Credits & Inspiration
+
+Linear, logarithmic, band, and threshold scale mappings are inspired by **R scales** and **D3 `d3-scale`**, with axis tick spacing and nice domains following **Paul Heckbert's *Nice Numbers for Graph Labels* (1990)**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

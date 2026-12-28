@@ -80,3 +80,9 @@ ailang check --strict-bytecode types.ail convert.ail palette.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Color-space conversions and palettes are inspired by **Python `colorsys`**, **R viridis** / **Matplotlib** perceptually uniform colormaps (*viridis*, *plasma*, *cividis*), **R RColorBrewer** (Cynthia Brewer), and the **Okabe-Ito** Color Universal Design palette. Transfer functions, perceptual metrics, and contrast checks follow **IEC 61966-2-1 (sRGB)**, **CIE 1976 L\*a\*b\* (D65) / CIE76**, and **W3C WCAG 2.1**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

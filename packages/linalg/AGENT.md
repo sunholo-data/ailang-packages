@@ -41,3 +41,9 @@ HOME=/tmp ailang pkg tree
 ailang disasm --relax-modules decomp.ail
 ailang disasm --relax-modules spectral.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by `numpy.linalg` and `scipy.linalg`, implementing Golub & Van Loan (*Matrix Computations*) algorithms for LU with partial pivoting, Cholesky factorization, Householder (1958) QR, symmetric Jacobi (1846) eigendecomposition, and one-sided Jacobi thin SVD.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

@@ -27,3 +27,9 @@ ailang test --package .
 ailang pkg quality --strict .
 ailang disasm regression.ail
 ```
+
+## Credits & Inspiration
+
+Classification, ranking, and regression metric definitions inspired by `scikit-learn` (`sklearn.metrics`) and R `yardstick` (including tie-aware trapezoidal ROC AUC, PR AUC, clipped log loss, Brier score, MCC, R², and Huber loss).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

@@ -70,3 +70,9 @@ ailang check --strict-bytecode
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Typed environment-variable loading, multi-error validation, and pure `.env` parsing are inspired by **pydantic-settings**, **python-dotenv**, **R config**, and **The Twelve-Factor App** configuration conventions.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

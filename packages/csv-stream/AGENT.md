@@ -32,3 +32,9 @@ ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 HOME=/tmp ailang pkg tree
 ```
+
+## Credits & Inspiration
+
+Streaming file processing patterns inspired by Python `csv` and R `readr`, combining `sunholo/csv` (RFC 4180) with strict RFC 8259 NDJSON line-by-line decoding.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

@@ -75,3 +75,9 @@ ailang check --strict-bytecode parser.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+CSV/TSV parsing, minimal-quoting serialization, header-to-record mapping, and column type inference are inspired by **Python `csv`**, **R readr**, and **RFC 4180**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

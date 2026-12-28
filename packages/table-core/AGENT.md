@@ -69,3 +69,9 @@ ailang check --strict-bytecode table.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Typed columnar table architecture with explicit nullable columns (`Array[Option[T]]`) inspired by `pandas` DataFrame, `polars`, and R `tibble`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

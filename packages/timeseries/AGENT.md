@@ -57,3 +57,9 @@ HOME=/tmp ailang pkg quality --strict .
 ailang disasm series.ail
 ailang disasm timed.ail
 ```
+
+## Credits & Inspiration
+
+API and semantics inspired by `pandas` (rolling windows, EWMA with `adjust=False`, fixed-bucket resampling, forward-fill `merge_asof`) and R `zoo`/`xts` time-series idioms, using compensated two-pass rolling standard deviation (`ddof=1`).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

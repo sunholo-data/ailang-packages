@@ -36,3 +36,9 @@ ailang test --package .
 ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Framing ergonomics inspired by Python `jsonrpcclient`, implementing the JSON-RPC 2.0 specification over newline-delimited JSON (NDJSON) streams.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

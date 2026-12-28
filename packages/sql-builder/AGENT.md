@@ -43,3 +43,9 @@ ailang check --strict-bytecode sql.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Parameterized SQL AST construction and multi-dialect rendering are inspired by **SQLAlchemy Core (`sqlalchemy.sql`)**, **PyPika**, and **R `DBI::sqlInterpolate`**, targeting **DuckDB**, **SQLite**, and **PostgreSQL** placeholder and quoting conventions.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

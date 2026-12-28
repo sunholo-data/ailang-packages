@@ -34,3 +34,9 @@ ailang check --strict-bytecode duration.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Parsing and formatting ergonomics inspired by Python `isodate`, `humanize`, and R `lubridate`, following ISO 8601 duration syntax (`PnDTnHnMn.nS`) and HMS timecode formats.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

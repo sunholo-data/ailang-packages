@@ -30,3 +30,9 @@ ailang check --strict-bytecode cron.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Scheduling API inspired by Python `croniter` and R `cronR`, following 5-field POSIX / Paul Vixie cron expression syntax and standard macros.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

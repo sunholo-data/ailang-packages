@@ -49,3 +49,9 @@ ailang check --strict-bytecode
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Pure assertion, tolerance, line-diff, and golden-fixture helpers are inspired by **pytest**, **R testthat**, and **Python `math.isclose` (PEP 485)** tolerance semantics (including `NaN` rejection and matching-infinity handling).
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

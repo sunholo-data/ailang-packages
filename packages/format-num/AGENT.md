@@ -74,3 +74,9 @@ ailang check --strict-bytecode format.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Human-readable number, currency, ordinal, duration, and compact unit formatting are inspired by **Python humanize** and **R scales**, using **IEEE 754** round-half-to-even semantics and **SI / IEC 80000-13** byte prefix conventions.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

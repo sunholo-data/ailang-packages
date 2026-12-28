@@ -89,3 +89,9 @@ ailang check --strict-bytecode sample.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+API scope is inspired by **Python `random`** and **`numpy.random`**. Implemented algorithms follow **Steele, Lea & Flood (2014)** (*SplitMix64*, using Stafford variant 13 mixing), **Box & Muller (1958)** (normal variates), **Marsaglia & Tsang (2000)** with **Ahrens & Dieter (1974)** boost (Gamma), **Lanczos (1964)** (log-gamma approximation), **Knuth (1969)** and **Hörmann (1993)** (*PTRS* Poisson and *BTRS* Binomial transformed rejection), **Devroye (1986)** (waiting-time Binomial), and the **Fisher-Yates** shuffle.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

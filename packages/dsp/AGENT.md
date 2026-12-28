@@ -53,3 +53,9 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ailang disasm biquad.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by `scipy.signal` and R `signal`, implementing Robert Bristow-Johnson's Audio EQ Cookbook biquad filter coefficient formulas (`lowpassBiquad`, `highpassBiquad`, `bandpassBiquad`, `notchBiquad`) and Direct Form II Transposed filtering.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

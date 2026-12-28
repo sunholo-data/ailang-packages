@@ -40,3 +40,9 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ```
+
+## Credits & Inspiration
+
+Reshaping and missing-data verbs (`pivotLonger`, `pivotWider`, `separate`, `unite`, `fillDown`, `fillUp`, `dropNa`, `replaceNa`) inspired by R `tidyr` and `pandas`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

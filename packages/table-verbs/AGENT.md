@@ -43,3 +43,9 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ```
+
+## Credits & Inspiration
+
+Relational verb vocabulary (`selectCols`, `filterRows`, `mutate`, `arrange`, `distinct`, `groupBy`/`summarize`, and SQL-NULL-semantics joins) inspired by R `dplyr`, `pandas`, and `polars`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

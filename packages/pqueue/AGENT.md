@@ -39,3 +39,9 @@ ailang check --strict-bytecode heap.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Priority queue operations are inspired by **Python `heapq`** and **`queue.PriorityQueue`**, implemented as a purely functional pairing min-heap following **Fredman, Sedgewick, Sleator & Tarjan (1986)**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

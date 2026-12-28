@@ -52,3 +52,9 @@ ailang test --package .
 ailang run --entry main _smoke.ail
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Authenticated encryption envelope inspired by Python `cryptography` (Fernet/AEAD), `PyNaCl` `SecretBox`, and R `sodium`, implementing NIST SP 800-38D (AES-256-GCM), RFC 5869 (HKDF-SHA256), RFC 7914 §11 / PKCS#5 PBKDF2-HMAC-SHA256, and RFC 4648 §5 unpadded base64url.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

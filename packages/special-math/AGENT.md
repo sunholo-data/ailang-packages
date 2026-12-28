@@ -61,3 +61,9 @@ ailang disasm gamma.ail
 ailang disasm bessel.ail
 ailang disasm normal.ail
 ```
+
+## Credits & Inspiration
+
+Design and numerical methods inspired by `scipy.special`, R `stats`, *Numerical Recipes* (`incBeta` argument order `(a, b, x)`), W. Lentz's modified continued fraction algorithm (`incGammaP`, `incGammaQ`, `incBeta`), J. C. P. Miller's backward recurrence and Hankel asymptotic expansions (`besselJ0`, `besselJ1`), and Peter Acklam's normal quantile approximation with Halley polish (`normalInvCdf`).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

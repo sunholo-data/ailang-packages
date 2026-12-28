@@ -82,3 +82,9 @@ match queryAll(db, sql) {
 ## Validation
 
 Pure unit tests (`sql_test.ail`, `decode_test.ail`, `query_test.ail`, `schema_test.ail`) and offline `_smoke.ail` run without requiring a live `duckdb` CLI. `integration_test.ail` tests live CLI execution when `duckdb` is available.
+
+## Credits & Inspiration
+
+Typed query execution, SQL literal/identifier escaping, CSV/Parquet builders, and structured row decoding are inspired by the **DuckDB** CLI/SQL interface, **R DBI**, and **RFC 4180** CSV conventions.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
