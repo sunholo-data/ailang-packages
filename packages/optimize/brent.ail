@@ -1,0 +1,167 @@
+-- Ported from SciPy 1.18.1, BSD-3-Clause:
+--   scipy/optimize/Zeros/brentq.c      -> brentRoot  ("Written by Charles Harris charles.harris@sdl.usu.edu")
+--   scipy/optimize/_optimize.py        -> brentMin   (_minimize_scalar_bounded)
+-- Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers. All rights reserved.
+-- The full licence text is in AGENT.md, "Third-party notices", and must be distributed with this file.
+--
+-- Header of _optimize.py:
+--   ******NOTICE***************
+--   optimize.py module by Travis E. Oliphant
+--
+--   You may copy and use this module as you see fit with no
+--   guarantee implied provided you keep this notice in all copies.
+--   *****END NOTICE************
+--
+-- Changed from the SciPy sources:
+--   both:      loops are tail-recursive functions; assignments are new bindings of the same name;
+--              errors are returned in OptResult; a NaN or infinite function value stops the search;
+--              printing, extra arguments and evaluation counts are left out.
+--   brentRoot: an end of the bracket with |f| <= tol is returned at once (SciPy: only f == 0);
+--              at the iteration limit the evaluated point with the smallest |f| is returned
+--              (SciPy: the last point), and an exact zero there counts as converged;
+--              signs are compared with hasOppositeSigns instead of signbit.
+--   brentMin:  a == b is an invalid bracket; maxIter limits passes of the loop, not function
+--              evaluations, so it equals SciPy's maxiter = maxIter + 1.
+module sunholo/optimize/brent
+import std/math (absFloat, isFinite, sqrt)
+import ./config (ConvergedTol, InvalidBracket, InvalidConfig, MaxIterations, NonFiniteValue, OptConfig, OptResult, StopReason, hasOppositeSigns, isValidBracket, isValidConfig, maxFloat)
+
+pure func stopped(x: float, fx: float, iterations: int, reason: StopReason) -> OptResult[float] =
+  { converged: false, x: x, fx: fx, iterations: iterations, reason: reason }
+
+pure func success(x: float, fx: float, iterations: int) -> OptResult[float] =
+  { converged: true, x: x, fx: fx, iterations: iterations, reason: ConvergedTol }
+
+-- brentq.c: MIN(a, b)
+pure func minFloat(a: float, b: float) -> float
+ensures { result <= a && result <= b } {
+  if a < b then a else b
+}
+
+-- brentq.c, comment above brentq():
+--   At the top of the loop the situation is the following:
+--     1. the root is bracketed between xa and xb
+--     2. xa is the most recent estimate
+--     3. xp is the previous estimate
+--     4. |fp| < |fb|
+--   The order of xa and xp doesn't matter, but assume xp < xb. Then xa lies to
+--   the right of xp and the assumption is that xa is increasing towards the root.
+--   In this situation we will attempt quadratic extrapolation as long as the
+--   condition  |fa| < |fp| < |fb|  is satisfied. That is, the function value is
+--   decreasing as we go along. Note the 4 above implies that the right
+--   inequality already holds.
+--   The first check is that xa is still to the left of the root. If not, xb is
+--   replaced by xp and the interval reverses, with xb < xa. In this situation
+--   we will try linear interpolation. That this has happened is signaled by the
+--   equality xb == xp;
+--   The second check is that |fa| < |fb|. If this is not the case, we swap
+--   xa and xb and resort to bisection.
+-- One call is one pass of the C loop. xbest, fbest: the evaluated point with the smallest |f|.
+pure func brentqLoop(f: float -> float, xpre: float, xcur: float, xblk: float, fpre: float, fcur: float, fblk: float, spre: float, scur: float, xbest: float, fbest: float, xtol: float, rtol: float, i: int, iter: int) -> OptResult[float] =
+  if i >= iter then {
+    if fcur == 0.0 then success(xcur, fcur, i) else stopped(xbest, fbest, i, MaxIterations)
+  } else {
+    let iterations = i + 1
+    let (xblk, fblk, spre, scur) = if hasOppositeSigns(fpre, fcur) then (xpre, fpre, xcur - xpre, xcur - xpre) else (xblk, fblk, spre, scur)
+    let (xpre, xcur, xblk, fpre, fcur, fblk) = if absFloat(fblk) < absFloat(fcur) then (xcur, xblk, xcur, fcur, fblk, fcur) else (xpre, xcur, xblk, fpre, fcur, fblk)
+    -- the tolerance is 2*delta
+    let delta = (xtol + rtol * absFloat(xcur)) / 2.0
+    let sbis = (xblk - xcur) / 2.0
+    if fcur == 0.0 || absFloat(sbis) < delta then success(xcur, fcur, iterations) else {
+      let (spre, scur) = if absFloat(spre) > delta && absFloat(fcur) < absFloat(fpre) then {
+        -- interpolate, else extrapolate
+        let stry = if xpre == xblk then (0.0 - fcur) * (xcur - xpre) / (fcur - fpre) else {
+          let dpre = (fpre - fcur) / (xpre - xcur)
+          let dblk = (fblk - fcur) / (xblk - xcur);
+          (0.0 - fcur) * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
+        }
+        -- good short step, else bisect
+        if 2.0 * absFloat(stry) < minFloat(absFloat(spre), 3.0 * absFloat(sbis) - delta) then (scur, stry) else (sbis, sbis)
+      } else (sbis, sbis)
+      let xpre = xcur
+      let fpre = fcur
+      let xcur = if absFloat(scur) > delta then xcur + scur else xcur + (if sbis > 0.0 then delta else 0.0 - delta)
+      let fcur = f(xcur)
+      if not isFinite(fcur) then stopped(xcur, fcur, iterations, NonFiniteValue) else {
+        let (xbest, fbest) = if absFloat(fcur) < absFloat(fbest) then (xcur, fcur) else (xbest, fbest)
+        brentqLoop(f, xpre, xcur, xblk, fpre, fcur, fblk, spre, scur, xbest, fbest, xtol, rtol, iterations, iter)
+      }
+    }
+  }
+
+-- Root of f in [a, b], where f(a) and f(b) have opposite signs (SciPy brentq).
+export pure func brentRoot(f: float -> float, a: float, b: float, cfg: OptConfig) -> OptResult[float]
+ensures { if cfg.maxIter > 0 then result.iterations <= cfg.maxIter else !result.converged && result.iterations == 0 } {
+  if not isValidConfig(cfg) then stopped(a, 0.0, 0, InvalidConfig) else if not isValidBracket(a, b) then stopped(a, 0.0, 0, InvalidBracket) else {
+    let xpre = a
+    let xcur = b
+    let fpre = f(xpre)
+    let fcur = f(xcur)
+    if not isFinite(fpre) then stopped(xpre, fpre, 0, NonFiniteValue) else if not isFinite(fcur) then stopped(xcur, fcur, 0, NonFiniteValue) else if absFloat(fpre) <= cfg.tol then success(xpre, fpre, 0) else if absFloat(fcur) <= cfg.tol then success(xcur, fcur, 0) else if not hasOppositeSigns(fpre, fcur) then stopped(xpre, fpre, 0, InvalidBracket) else {
+      let (xbest, fbest) = if absFloat(fcur) < absFloat(fpre) then (xcur, fcur) else (xpre, fpre)
+      let rtol = 4.0 * 2.220446049250313e-16
+      brentqLoop(f, xpre, xcur, 0.0, fpre, fcur, 0.0, 0.0, 0.0, xbest, fbest, cfg.tol, rtol, 0, cfg.maxIter)
+    }
+  }
+}
+
+-- np.sign(v) + (v == 0)
+pure func signOrOne(v: float) -> float
+ensures { result == 1.0 || result == -1.0 } {
+  if v >= 0.0 then 1.0 else -1.0
+}
+
+-- One call is one pass of the while loop of _minimize_scalar_bounded (num - 1 = passes so far).
+pure func boundedLoop(func_: float -> float, a: float, b: float, fulc: float, ffulc: float, nfc: float, fnfc: float, xf: float, fx: float, rat: float, e: float, xatol: float, sqrt_eps: float, golden_mean: float, num: int, maxiter: int) -> OptResult[float] {
+  let xm = 0.5 * (a + b)
+  let tol1 = sqrt_eps * absFloat(xf) + xatol / 3.0
+  let tol2 = 2.0 * tol1
+  -- SciPy tests its limit (num >= maxfun) at the end of a pass, so before the while condition
+  if num - 1 >= maxiter then stopped(xf, fx, num - 1, MaxIterations) else if not (absFloat(xf - xm) > tol2 - 0.5 * (b - a)) then success(xf, fx, num - 1) else {
+    -- Check for parabolic fit
+    let (golden, rat, e) = if absFloat(e) > tol1 then {
+      let r = (xf - nfc) * (fx - ffulc)
+      let q = (xf - fulc) * (fx - fnfc)
+      let p = (xf - fulc) * q - (xf - nfc) * r
+      let q = 2.0 * (q - r)
+      let p = if q > 0.0 then 0.0 - p else p
+      let q = absFloat(q)
+      let r = e
+      let e = rat
+      -- Check for acceptability of parabola
+      if absFloat(p) < absFloat(0.5 * q * r) && p > q * (a - xf) && p < q * (b - xf) then {
+        let rat = (p + 0.0) / q
+        let x = xf + rat
+        if x - a < tol2 || b - x < tol2 then (false, tol1 * signOrOne(xm - xf), e) else (false, rat, e)
+      } else (true, rat, e)
+    } else (true, rat, e)
+    -- do a golden-section step
+    let e = if golden then if xf >= xm then a - xf else b - xf else e
+    let rat = if golden then golden_mean * e else rat
+    let si = signOrOne(rat)
+    let x = xf + si * maxFloat(absFloat(rat), tol1)
+    let fu = func_(x)
+    let num = num + 1
+    if not isFinite(fu) then stopped(x, fu, num - 1, NonFiniteValue) else if fu <= fx then {
+      let (a, b) = if x >= xf then (xf, b) else (a, xf)
+      boundedLoop(func_, a, b, nfc, fnfc, xf, fx, x, fu, rat, e, xatol, sqrt_eps, golden_mean, num, maxiter)
+    } else {
+      let (a, b) = if x < xf then (x, b) else (a, x)
+      let (fulc, ffulc, nfc, fnfc) = if fu <= fnfc || nfc == xf then (nfc, fnfc, x, fu) else if fu <= ffulc || fulc == xf || fulc == nfc then (x, fu, nfc, fnfc) else (fulc, ffulc, nfc, fnfc)
+      boundedLoop(func_, a, b, fulc, ffulc, nfc, fnfc, xf, fx, rat, e, xatol, sqrt_eps, golden_mean, num, maxiter)
+    }
+  }
+}
+
+-- Local minimum of f in [a, b] (SciPy minimize_scalar, method "bounded").
+-- SciPy: "Optimization bounds must be finite scalars."; here that is InvalidBracket.
+export pure func brentMin(f: float -> float, a: float, b: float, cfg: OptConfig) -> OptResult[float]
+ensures { if cfg.maxIter > 0 then result.iterations <= cfg.maxIter else !result.converged && result.iterations == 0 } {
+  if not isValidConfig(cfg) then stopped(a, 0.0, 0, InvalidConfig) else if not (isFinite(a) && isFinite(b) && isValidBracket(a, b)) then stopped(a, 0.0, 0, InvalidBracket) else {
+    let sqrt_eps = sqrt(2.2e-16)
+    let golden_mean = 0.5 * (3.0 - sqrt(5.0))
+    let fulc = a + golden_mean * (b - a)
+    let fx = f(fulc)
+    if not isFinite(fx) then stopped(fulc, fx, 0, NonFiniteValue) else boundedLoop(f, a, b, fulc, fx, fulc, fx, fulc, fx, 0.0, 0.0, cfg.tol, sqrt_eps, golden_mean, 1, cfg.maxIter)
+  }
+}
