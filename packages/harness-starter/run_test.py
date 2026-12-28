@@ -125,7 +125,7 @@ def play(api, tmp_path, script, *words, stdin="", context="100000", env=None, se
             (home / shared).symlink_to(pathlib.Path.home() / shared)
     env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port), **more}
     setup(home)
-    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net", "--stream-allow-http", "--stream-allow-localhost",
+    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net", "--stream-allow-http", "--stream-allow-localhost", "--net-allow-http", "--net-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--"]
     itself.write_text(f"#!/bin/sh\nexec {shlex.join(map(str, args))} \"$@\"\n")  # for helpers; installed, it is harness-starter
     itself.chmod(0o755)
@@ -395,3 +395,30 @@ def test_a_tool_of_an_mcp_server(run, tmp_path):
     (tmp_path / "home/.harness/mcp.json").write_text(json.dumps({"mcpServers": {"s": {"command": sys.executable, "args": [str(server), "stdio"]}}}))
     seen, _ = run([{"tools": [("mcp__s__echo", {"text": "hi there"})]}, {"say": "ok"}], "go")
     assert "mcp__s__echo" in seen[0][1] and held(seen[1], "result") == ["hi there"]
+
+
+def test_the_web_is_read_and_searched_and_its_key_kept_from_commands(run):
+    class Web(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            page = b"<nav>menu</nav><h1>Hi</h1>" if self.command == "GET" else b'{"results": [{"title": "T", "url": "https://a.b", "content": "words"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        do_POST = do_GET
+
+    web = ThreadingHTTPServer(("127.0.0.1", 0), Web)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{web.server_port}"
+    calls = [("web_fetch", {"url": url}), ("web_search", {"query": "x"}), ("bash", {"command": "echo key:$EXA_API_KEY."})]
+    seen, _ = run([{"tools": calls}, {"say": "ok"}], "go", env={"EXA_API_KEY": "fake", "WEB_SEARCH_URL": url})
+    page, found, key = held(seen[1], "result")
+    assert page.endswith("\n\n# Hi") and found.endswith("[1] T\nhttps://a.b\nwords") and "key:." in key
+    seen, _ = run([{"say": "ok"}], "go", env={"EXA_API_KEY": "fake", "WEB_SEARCH": "off"})
+    assert "web_fetch" in seen[0][1] and "web_search" not in seen[0][1]
