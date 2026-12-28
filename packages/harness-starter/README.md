@@ -17,4 +17,4 @@ harness-starter "fix the failing test"  # one job
 harness-starter --resume                # go on with the last one in this folder
 ```
 
-To make your own, copy `main.ail` and `ailang.toml`. [AGENT.md](AGENT.md) says what to change where.
+To make your own, let [`new_harness`](../new-harness) make a copy with the parts you want, or copy `main.ail` and `ailang.toml`. [AGENT.md](AGENT.md) says what to change where.

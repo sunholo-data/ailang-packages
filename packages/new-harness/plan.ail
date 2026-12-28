@@ -1,0 +1,157 @@
+module sunholo/new_harness/plan
+
+-- What a new harness is made of, and the files that make it. Pure.
+import std/list (any, all, filter, foldl, length as listLength, map)
+import std/option (Option, Some, None)
+import std/string (contains, join, length, replace, split, startsWith, substring, toUpper, trim)
+import ./template (starter, versions)
+
+-- `ask` is the question for the person. `packages` are left out with the part.
+export type Part = { id: string, ask: string, packages: [string] }
+
+-- `about` is what the model is told it is, or "" for a coding agent. `parts` are ids.
+export type Plan = { name: string, about: string, parts: [string] }
+
+export type File = { path: string, content: string }
+
+export pure func parts() -> [Part] ! {}
+ensures { listLength(result) > 0 }
+= [
+  { id: "web", ask: "Read web pages, and search the web?", packages: ["sunholo/web_pages"] },
+  { id: "mcp", ask: "Use tools from MCP servers?", packages: ["sunholo/mcp_servers"] },
+  { id: "helpers", ask: "Let the model hand parts of a job to helpers?", packages: ["sunholo/subagents"] },
+  { id: "skills", ask: "Use skills, folders with instructions for a kind of work?", packages: ["sunholo/skills"] },
+  { id: "todo", ask: "Let the model keep a to-do list?", packages: ["sunholo/todo"] },
+  { id: "questions", ask: "Let the model ask you to choose?", packages: ["sunholo/questions"] },
+  { id: "undo", ask: "Have /undo, /redo and /rewind?", packages: ["sunholo/undo"] }
+]
+
+export pure func partIds() -> [string] ! {}
+ensures { listLength(result) > 0 }
+= map(\p. p.id, parts())
+
+pure func letters() -> string = "abcdefghijklmnopqrstuvwxyz"
+
+pure func only(s: string, allowed: string) -> bool = all(\c. contains(allowed, c), filter(\c. c != "", split(s, "")))
+
+-- Why a name can't be used, or "". It becomes a command, a folder in the home folder and part of a module's name.
+export pure func badName(name: string) -> string ! {}
+ensures { name != "" || result != "" }
+tests [("tidy", ""), ("my-agent2", ""), ("", "give it a name"), ("2x", "start the name with a small letter"), ("a b", "use only small letters, digits and - in the name"), ("Ab", "start the name with a small letter"), ("a/b", "use only small letters, digits and - in the name"), ("ailang", "that name is taken by another program"), ("ssh", "that name is taken by another program")] {
+  if name == "" then "give it a name"
+  else if not contains(letters(), substring(name, 0, 1)) then "start the name with a small letter"
+  else if not only(name, "${letters()}0123456789-") then "use only small letters, digits and - in the name"
+  else if length(name) > 30 then "that name is too long"
+  -- Its folder is ~/.NAME, and other programs keep keys and settings in theirs.
+  else if any(\t. t == name, ["ailang", "oma", "claude", "codex", "ssh", "config", "cache", "local", "aws", "gnupg", "docker", "npm", "cargo", "git", "vim", "agents", "harness"]) then "that name is taken by another program"
+  else ""
+}
+
+-- ---- The template: ⟦web:text⟧ is there with the part web, ⟦!web:text⟧ without it, and ⟦web|mcp:text⟧ with either ----
+
+pure func holds(on: [string], condition: string) -> bool = any(\c. if startsWith(c, "!") then not any(\p. "!${p}" == c, on) else any(\p. p == c, on), split(condition, "|"))
+
+type State = { out: [string], keep: [bool] }
+
+pure func put(s: State, text: string) -> State = if all(\k. k, s.keep) then { s | out: s.out ++ [text] } else s
+
+pure func closing(s: State, text: string) -> State = match split(text, "⟧") {
+  first :: rest => foldl(\acc t. put({ acc | keep: match acc.keep { _ :: more => more, [] => [] } }, t), put(s, first), rest),
+  [] => s
+}
+
+pure func opening(on: [string], s: State, chunk: string) -> State = match split(chunk, ":") {
+  condition :: rest => closing({ s | keep: holds(on, condition) :: s.keep }, join(":", rest)),
+  [] => s
+}
+
+export pure func render(template: string, on: [string]) -> string ! {}
+ensures { template != "" || result == "" }
+tests [(("a⟦web:b⟧c", ["web"]), "abc"), (("a⟦web:b⟧c", []), "ac"), (("⟦!web:x: y⟧z", []), "x: yz"), (("⟦web|mcp:1⟦web:2⟧3⟧4", ["mcp"]), "134"), (("⟦web:1⟦!mcp:2⟧3⟧4", []), "4")] {
+  match split(template, "⟦") {
+    first :: rest => join("", foldl(\s c. opening(on, s, c), { out: [first], keep: [] }, rest).out),
+    [] => ""
+  }
+}
+
+-- ---- The files ----
+
+-- Text inside quotes in AILANG.
+pure func quoted(s: string) -> string tests [("say \"hi\"", "say \\\"hi\\\""), ("a\nb", "a\\nb"), ("\${x}", "\\\${x}")] {
+  replace(replace(replace(replace(replace(s, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n"), "\r", ""), "\${", "\\\${")
+}
+
+pure func under(name: string) -> string = replace(name, "-", "_")
+
+pure func usualAbout() -> string = "You are a coding agent in a terminal."
+
+-- The person's words go in last, so that nothing in them is changed.
+pure func code(p: Plan) -> string {
+  let s = render(starter(), p.parts)
+  let named = replace(replace(replace(replace(s, "sunholo/harness_starter/", "local/${under(p.name)}/"), "harness-starter", p.name), "HARNESS_", "${toUpper(under(p.name))}_"), ".harness", ".${p.name}")
+  if trim(p.about) == "" then named else replace(named, usualAbout(), quoted(trim(p.about)))
+}
+
+pure func has(p: Plan, id: string) -> bool = any(\x. x == id, p.parts)
+
+pure func net(p: Plan) -> bool = has(p, "web") || has(p, "mcp")
+
+pure func needed(p: Plan) -> [(string, string)] {
+  let without = foldl(\acc x. if has(p, x.id) then acc else acc ++ x.packages, [], parts())
+  filter(\v. match v { (name, _) => not any(\w. w == name, without) }, versions())
+}
+
+pure func manifest(p: Plan) -> string = "[package]
+name = \"local/${under(p.name)}\"
+version = \"0.1.0\"
+edition = \"1\"
+ailang = \">=1.7.0\"
+description = \"A harness made with sunholo/new_harness\"
+
+[dependencies]
+${join("\n", map(\v. match v { (n, version) => "\"${n}\" = \"${version}\"" }, needed(p)))}
+
+[effects]
+max = [\"IO\", \"FS\", \"Env\", \"Process\", \"Stream\", \"SharedMem\", \"Clock\"${if net(p) then ", \"Net\"" else ""}]
+"
+
+pure func launcher(p: Plan) -> string = "#!/bin/sh
+# Starts ${p.name} in the current folder.
+self=$0
+while [ -L \"$self\" ]; do
+  to=$(readlink \"$self\")
+  case $to in /*) self=$to ;; *) self=$(dirname \"$self\")/$to ;; esac
+done
+home=$(cd \"$(dirname \"$self\")\" && pwd) || exit 1
+PWD=$(pwd) ${toUpper(under(p.name))}_COMMAND=$home/${p.name}
+export PWD ${toUpper(under(p.name))}_COMMAND
+exec ailang run --package-dir \"$home\" --caps IO,FS,Env,Process,Stream,SharedMem,Clock${if net(p) then ",Net --net-allow-http --net-allow-localhost" else ""} \\
+  --stream-allow-domains api.openai.com,api.anthropic.com --stream-idle-timeout 10m --stream-max-duration 30m --stream-max-message 16MB \\
+  --process-timeout 10m --no-print --entry main \"$home/main.ail\" -- \"$@\"
+"
+
+pure func readme(p: Plan) -> string = "# ${p.name}
+
+${if trim(p.about) == "" then "A coding agent for the terminal." else "What the model is told it is: ${trim(p.about)}"}
+
+> It runs the model's commands and writes files without asking first.
+
+```sh
+export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY
+./${p.name}                             # chat
+./${p.name} \"fix the failing test\"      # one job
+./${p.name} --resume                    # go on with the last conversation in this folder
+ln -s \"$PWD/${p.name}\" ~/.local/bin/     # to start it from any folder
+```
+
+It is yours to change. Everything is in `main.ail`: the tools, what the model is told, the loop and the screen. After a change,
+`ailang check main.ail` says whether it holds together. It is built from [AILANG packages](https://github.com/sunholo-data/ailang-packages#harness-packages);
+each has a guide. Conversations are saved in `~/.${p.name}/sessions`, unencrypted. Your own names for models go in `~/.${p.name}/models`.
+
+${if listLength(p.parts) == listLength(parts()) then "" else "Left out: ${join(", ", filter(\i. not has(p, i), partIds()))}. To add one later, see how [harness_starter](https://github.com/sunholo-data/ailang-packages/tree/main/packages/harness-starter) does it.\n"}"
+
+-- Everything the new folder holds. The file with the harness's own name starts it.
+export pure func files(p: Plan) -> [File] ! {}
+requires { badName(p.name) == "" }
+ensures { listLength(result) == 4 }
+= [{ path: "ailang.toml", content: manifest(p) }, { path: "main.ail", content: code(p) }, { path: "README.md", content: readme(p) }, { path: p.name, content: launcher(p) }]
