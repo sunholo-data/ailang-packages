@@ -1,9 +1,10 @@
 # Changelog — sunholo/decode
 
-## Unreleased
+## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
 - The statement "clean-room, zero copied code" is replaced by what the records show.
+- No behaviour change.
 
 ## 0.1.0
 
