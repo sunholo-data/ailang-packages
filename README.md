@@ -79,6 +79,7 @@ Parts for building a coding agent or any other chat program. Start from `harness
 | [sunholo/subagents](packages/subagents/) | Hands parts of a job to helpers that work at once | FS, IO, Process, Stream | [Guide](packages/subagents/AGENT.md) |
 | [sunholo/todo](packages/todo/) | A to-do list an agent keeps while it works, read back from its conversation | none | [Guide](packages/todo/AGENT.md) |
 | [sunholo/undo](packages/undo/) | Takes back the file changes an agent made for the last message, and redoes them | FS | [Guide](packages/undo/AGENT.md) |
+| [sunholo/web_pages](packages/web-pages/) | Reads a web page as Markdown, and searches with the service you have a key for | Net, Env | [Guide](packages/web-pages/AGENT.md) |
 | [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
 | [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal | Pure | [Guide](packages/tern-surface/AGENT.md) |
 

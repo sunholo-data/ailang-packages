@@ -1,0 +1,219 @@
+module sunholo/web_pages/page
+
+-- Turns an HTML page into Markdown a model can read. sunholo/ailang_parse does the converting. This leaves out what is
+-- around the text, such as menus, and makes the links work from anywhere. Pure.
+import std/html (parse)
+import std/list (any, drop, filter, flatMap, foldl, length as listLength, map, reverse, take)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains, endsWith, find, join, length, repeat, replace, split, startsWith, substring, toLower, trim)
+import std/xml (XmlNode, Element, Text, Comment, findAll, getAttr, getText, serialize)
+import docparse/types/document (Block, TextBlock, SectionBlock)
+import docparse/services/html_parser (parseHtmlDoc)
+import docparse/services/markdown_writer (renderMarkdown)
+
+export type Page = { title: string, text: string } deriving (Eq)
+
+-- ---- Addresses ----
+
+pure func beforeAny(s: string, marks: [string]) -> string = foldl(\out m. { let at = find(out, m); if at < 0 then out else substring(out, 0, at) }, s, marks)
+
+pure func hasScheme(s: string) -> bool {
+  let at = find(s, ":")
+  at > 0 && not contains(substring(s, 0, at), "/") && not contains(substring(s, 0, at), "?") && not contains(substring(s, 0, at), "#")
+}
+
+pure func steps(parts: [string], done: [string]) -> [string] = match parts {
+  [] => reverse(done),
+  ".." :: rest => steps(if rest == [] then [""] else rest, drop(1, done)),
+  "." :: rest => steps(if rest == [] then [""] else rest, done),
+  p :: rest => steps(rest, p :: done)
+}
+
+-- The full address of a link found on the page at `base`.
+export pure func resolve(base: string, link: string) -> string ! {}
+ensures { not hasScheme(link) || result == link }
+tests [
+  (("https://a.b/c/d?q#f", "e"), "https://a.b/c/e"), (("https://a.b/c/d", "/e"), "https://a.b/e"), (("https://a.b/c/d/", "../e?x=1"), "https://a.b/c/e?x=1"), (("https://a.b", "e"), "https://a.b/e"),
+  (("https://a.b/c", "//x.y/z"), "https://x.y/z"), (("https://a.b/c", "http://x"), "http://x"), (("https://a.b/c?q=1", "?q=2"), "https://a.b/c?q=2"), (("https://a.b/c", "#d"), "https://a.b/c#d"),
+  (("https://a.b/c/d", "./e/./f/"), "https://a.b/c/e/f/"), (("https://a.b/c/d", "../../../e"), "https://a.b/e"), (("https://a.b/c/d", ".."), "https://a.b/")
+] {
+  if hasScheme(link) then link else {
+    let schemeEnd = find(base, "://") + 3
+    let rest = substring(base, schemeEnd, length(base))
+    let host = beforeAny(rest, ["/", "?", "#"])
+    let origin = "${substring(base, 0, schemeEnd)}${host}"
+    let path = beforeAny(substring(rest, length(host), length(rest)), ["?", "#"])
+    if startsWith(link, "//") then "${substring(base, 0, schemeEnd - 2)}${link}"
+    else if startsWith(link, "#") then "${beforeAny(base, ["#"])}${link}"
+    else if startsWith(link, "?") then "${origin}${path}${link}"
+    else {
+      let way = beforeAny(link, ["?", "#"])
+      let after = substring(link, length(way), length(link))
+      let from = if startsWith(way, "/") then split(substring(way, 1, length(way)), "/") else folder(path) ++ split(way, "/")
+      "${origin}/${join("/", steps(from, []))}${after}"
+    }
+  }
+}
+
+-- "/c/d" is in the folder "c".
+pure func folder(path: string) -> [string] = reverse(drop(1, reverse(drop(1, split(path, "/")))))
+
+-- ---- What to keep ----
+
+pure func has(n: XmlNode, name: string, value: string) -> bool = getAttr(n, name) == Some(value)
+
+pure func isJunk(n: XmlNode, tag: string) -> bool =
+  any(\t. t == tag, ["script", "style", "noscript", "svg", "nav", "iframe", "template", "button", "select", "dialog", "input", "textarea"])
+    || getAttr(n, "hidden") != None || has(n, "aria-hidden", "true") || has(n, "role", "navigation") || has(n, "role", "search")
+    || (tag == "a" && getAttr(n, "hreflang") != None)
+
+-- Only outside the main part: inside it a header often holds the title.
+pure func isFrame(n: XmlNode, tag: string) -> bool = tag == "header" || tag == "footer" || tag == "aside" || has(n, "role", "banner") || has(n, "role", "contentinfo") || has(n, "role", "complementary")
+
+-- The link beside a heading that points to the heading itself.
+pure func isMark(n: XmlNode, tag: string) -> bool = tag == "a" && startsWith(getOrElse(getAttr(n, "href"), ""), "#") && length(trim(getText(n))) < 2
+
+-- A link to somewhere on the same page. The model has the page, so the words are enough.
+pure func isHere(n: XmlNode) -> bool = startsWith(trim(getOrElse(getAttr(n, "href"), "")), "#")
+
+pure func isWeb(link: string) -> bool = not startsWith(toLower(trim(link)), "javascript:") && not startsWith(toLower(trim(link)), "data:")
+
+type Attr = { name: string, value: string }
+
+pure func attrs(given: [Attr], base: string) -> [Attr] = map(\a. if a.name == "href" || a.name == "src" then { a | value: resolve(base, trim(a.value)) } else a, filter(\a. (a.name != "href" && a.name != "src") || isWeb(a.value), given))
+
+-- Tables that hold other tables are there for the layout.
+pure func isLayout(n: XmlNode) -> bool = listLength(findAll(n, "table")) > 1
+
+pure func language(n: XmlNode) -> [Attr] {
+  let classes = map(\c. getOrElse(getAttr(c, "class"), ""), n :: findAll(n, "code"))
+  match filter(\w. startsWith(w, "language-"), split(join(" ", classes), " ")) { w :: _ => [{ name: "class", value: w }], [] => [] }
+}
+
+pure func isWords(n: XmlNode) -> bool = match n {
+  Text(_) => true,
+  Comment(_) => true,
+  Element(tag, _, inside) => any(\t. t == tag, ["a", "abbr", "b", "bdi", "cite", "code", "del", "em", "font", "i", "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var", "wbr"]) && not any(\c. not isWords(c), inside)
+}
+
+pure func paragraph(run: [XmlNode]) -> [XmlNode] {
+  let ns = reverse(run)
+  if any(\n. trim(getText(n)) != "", ns) then [Element("p", [], ns)] else []
+}
+
+-- Words and links that stand loose beside each other belong on one line.
+pure func lines(ns: [XmlNode], run: [XmlNode], done: [XmlNode]) -> [XmlNode] = match ns {
+  [] => reverse(paragraph(run) ++ done),
+  n :: rest => if isWords(n) then lines(rest, n :: run, done) else lines(rest, [], n :: paragraph(run) ++ done)
+}
+
+pure func isList(n: XmlNode) -> bool = match n { Element(tag, _, _) => tag == "ul" || tag == "ol", _ => false }
+
+-- A list inside an item goes after it, or its words would be given twice.
+pure func outOfItem(n: XmlNode) -> [XmlNode] = match n {
+  Element("li", given, inside) => Element("li", given, filter(\c. not isList(c), inside)) :: filter(isList, inside),
+  _ => [n]
+}
+
+-- Outside code, any number of spaces and new lines is one space.
+pure func squeezed(s: string) -> string tests [("  a \n b", " a b"), ("a", "a"), ("\n ", " "), ("", ""), ("a ", "a ")] {
+  let ws = filter(\w. w != "", split(replace(replace(replace(s, "\n", " "), "\t", " "), "\r", " "), " "))
+  let before = if startsWith(trim(s), substring(s, 0, if s == "" then 0 else 1)) then "" else " "
+  if ws == [] then (if s == "" then "" else " ") else "${before}${join(" ", ws)}${if endsWith(trim(s), substring(s, length(s) - 1, length(s))) then "" else " "}"
+}
+
+-- `layout`: inside a table that is only there for the layout.
+pure func keep(n: XmlNode, base: string, inMain: bool, layout: bool) -> [XmlNode] = match n {
+  Text(t) => [Text(squeezed(t))],
+  Comment(_) => [],
+  Element(tag, given, inside) =>
+    if isJunk(n, tag) || (not inMain && isFrame(n, tag)) || isMark(n, tag) || (tag == "img" && trim(getOrElse(getAttr(n, "alt"), "")) == "") then []
+    -- Colours split code into many pieces. As one text it keeps its spaces and lines.
+    else if tag == "pre" then [Element("pre", [], match language(n) { [] => [Text(getText(n))], l => [Element("code", l, [Text(getText(n))])] })]
+    else if tag == "a" && isHere(n) then [Element("span", [], keepAll(inside, base, inMain, layout))]
+    else {
+      let lay = if tag == "table" then isLayout(n) else layout
+      let name = if any(\t. t == tag, ["header", "footer", "aside", "section", "article", "main"]) || (lay && any(\t. t == tag, ["table", "tbody", "thead", "tr", "td", "th"])) then "div" else tag
+      let kept = keepAll(inside, base, inMain, lay)
+      let parts = if name == "ul" || name == "ol" then flatMap(outOfItem, kept) else if name == "div" then lines(kept, [], []) else kept
+      -- An empty tag is written as <span/>, which HTML reads as one that never closes.
+      if parts == [] && not any(\t. t == tag, ["br", "hr", "img", "td", "th"]) then [] else [Element(name, attrs(given, base), if parts == [] && (name == "td" || name == "th") then [Text(" ")] else parts)]
+    }
+}
+
+pure func keepAll(ns: [XmlNode], base: string, inMain: bool, layout: bool) -> [XmlNode] = foldr2(ns, base, inMain, layout, [])
+
+pure func foldr2(ns: [XmlNode], base: string, inMain: bool, layout: bool, done: [[XmlNode]]) -> [XmlNode] = match ns {
+  [] => foldl(\out part. part ++ out, [], done),
+  n :: rest => foldr2(rest, base, inMain, layout, keep(n, base, inMain, layout) :: done)
+}
+
+pure func withRole(n: XmlNode) -> [XmlNode] = match n {
+  Element(_, _, inside) => if has(n, "role", "main") then [n] else foldl(\out c. if listLength(out) > 0 then out else withRole(c), [], inside),
+  _ => []
+}
+
+pure func isEnough(n: XmlNode) -> bool = length(trim(getText(n))) > 200
+
+-- The part a page says is its main one, if it says so.
+pure func mainPart(root: XmlNode) -> Option[XmlNode] = match filter(isEnough, findAll(root, "main") ++ withRole(root)) {
+  m :: _ => Some(m),
+  [] => match filter(isEnough, findAll(root, "article")) { a :: [] => Some(a), _ => None }
+}
+
+pure func baseOf(root: XmlNode, url: string) -> string = match findAll(root, "base") { b :: _ => (match getAttr(b, "href") { Some(h) => resolve(url, h), None => url }), [] => url }
+
+pure func fewerGaps(s: string) -> string = if contains(s, "\n\n\n") then fewerGaps(replace(s, "\n\n\n", "\n\n")) else trim(s)
+
+pure func unticked(s: string) -> string = if length(s) > 1 && startsWith(s, "`") && endsWith(s, "`") then substring(s, 1, length(s) - 1) else s
+
+-- The HTML reader says "code-go" where the Markdown writer wants "code:go", and leaves the marks of inline code around it.
+pure func fenced(b: Block) -> Block = match b {
+  TextBlock(t) => if startsWith(t.style, "code-") then TextBlock({ t | text: unticked(t.text), style: "code:${substring(t.style, 5, length(t.style))}" }) else b,
+  SectionBlock(x) => SectionBlock({ x | blocks: map(fenced, x.blocks) }),
+  _ => b
+}
+
+-- An HTML page as Markdown. `url` is where it came from.
+export pure func readable(html: string, url: string) -> Page ! {}
+ensures { length(html) > 0 || result.text == "" }
+= match parse(html) {
+  Err(_) => { title: "", text: html },
+  Ok(root) => {
+    let base = baseOf(root, url)
+    let kept = match mainPart(root) {
+      Some(m) => keep(m, base, true, false),
+      None => match findAll(root, "body") { b :: _ => keep(b, base, false, false), [] => keep(root, base, false, false) }
+    }
+    let doc = parseHtmlDoc("<html><body>${join("", map(serialize, kept))}</body></html>")
+    let title = match findAll(root, "title") { t :: _ => trim(join(" ", filter(\w. w != "", split(replace(getText(t), "\n", " "), " ")))), [] => "" }
+    { title: title, text: fewerGaps(renderMarkdown({ format: "html", filename: "", metadata: doc.metadata, blocks: map(fenced, doc.blocks) })) }
+  }
+}
+
+-- Text with a few tags in it, such as a search result's.
+export pure func plain(html: string) -> string ! {}
+ensures { contains(html, "<") || contains(html, "&") || result == html }
+= if not contains(html, "<") && not contains(html, "&") then html else match parse(html) { Ok(n) => trim(getText(n)), Err(_) => html }
+
+-- ---- In parts ----
+
+pure func fill(ls: [string], room: int, done: [string]) -> [string] = match ls {
+  [] => reverse(done),
+  l :: rest => if length(l) > room && listLength(done) > 0 then reverse(done) else fill(rest, room - length(l) - 1, l :: done)
+}
+
+pure func cut(l: string, most: int, done: [string]) -> [string] = if length(l) <= most then reverse(l :: done) else cut(substring(l, most, length(l)), most, substring(l, 0, most) :: done)
+
+-- From line `from`, whole lines up to `most` characters, and the line to go on from: 0 at the end. A line that is
+-- longer than that is counted as several.
+export pure func part(text: string, from: int, most: int) -> { text: string, next: int } ! {}
+requires { from >= 1, most > 0 }
+ensures { (result.next == 0 || result.next > from) && length(result.text) <= most }
+{
+  let ls = flatMap(\l. if length(l) <= most then [l] else cut(l, most, []), split(text, "\n"))
+  let some = fill(drop(from - 1, ls), most, [])
+  let next = from + listLength(some)
+  { text: join("\n", some), next: if next > listLength(ls) || listLength(some) == 0 then 0 else next }
+}

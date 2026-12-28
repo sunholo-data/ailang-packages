@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.0
+
+- Web pages, with `sunholo/web_pages`: `web_fetch` reads one as Markdown. `web_search` is there if you have a key for Ollama, Brave, Exa or Tavily;
+  `WEB_SEARCH` chooses one, or `off`. Commands and MCP servers don't get to see those keys.
+
 ## 0.12.0
 
 - MCP servers, with `sunholo/mcp_servers`: list them in `~/.harness/mcp.json`, in the format other agents use. It needs the `Net` capability now.

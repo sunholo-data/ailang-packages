@@ -1,0 +1,85 @@
+module sunholo/web_pages/search
+
+-- What each search service is asked, and what its answer means. Pure.
+import std/json (Json, decode, encode, getArray, getObject, getString, jo, jb, jint, js, kv)
+import std/list (filter, filterMap, length as listLength, map, take)
+import std/net (urlEncode)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, length, replace, split, substring, trim)
+import ./page (plain)
+
+-- `key` is the environment variable that holds the key.
+export type Service = { name: string, url: string, key: string } deriving (Eq)
+
+export type Asked = { method: string, url: string, headers: [{ name: string, value: string }], body: string } deriving (Eq)
+
+export type Hit = { title: string, url: string, date: string, text: string } deriving (Eq)
+
+-- Without a choice, the first one with a key is used.
+export pure func services() -> [Service] ! {}
+ensures { listLength(result) > 0 }
+= [
+  { name: "ollama", url: "https://ollama.com/api/web_search", key: "OLLAMA_API_KEY" },
+  { name: "brave", url: "https://api.search.brave.com/res/v1/web/search", key: "BRAVE_API_KEY" },
+  { name: "exa", url: "https://api.exa.ai/search", key: "EXA_API_KEY" },
+  { name: "tavily", url: "https://api.tavily.com/search", key: "TAVILY_API_KEY" }
+]
+
+export pure func request(s: Service, key: string, query: string, most: int) -> Asked ! {}
+requires { most > 0 }
+ensures { result.method == "GET" || result.body != "" }
+{
+  let post = \auth body. { method: "POST", url: s.url, headers: [{ name: "Content-Type", value: "application/json" }, auth], body: encode(jo(body)) }
+  let bearer = { name: "Authorization", value: "Bearer ${key}" }
+  match s.name {
+    "brave" => { method: "GET", url: "${s.url}?q=${urlEncode(query)}&count=${show(most)}", headers: [{ name: "Accept", value: "application/json" }, { name: "X-Subscription-Token", value: key }], body: "" },
+    "exa" => post(bearer, [kv("query", js(query)), kv("numResults", jint(most)), kv("contents", jo([kv("highlights", jb(true))]))]),
+    _ => post(bearer, [kv("query", js(query)), kv("max_results", jint(most))])
+  }
+}
+
+pure func oneLine(s: string) -> string = join(" ", filter(\w. w != "", split(replace(replace(s, "\n", " "), "\t", " "), " ")))
+
+pure func short(s: string, most: int) -> string = if length(s) <= most then s else "${trim(substring(s, 0, most))}..."
+
+-- "2026-12-01T10:00:00" as "2026-12-01". Some services write a date in words.
+pure func day(s: string) -> string tests [("2026-12-01T10:00:00", "2026-12-01"), ("Tue, 01 Dec 2026", "Tue, 01 Dec 2026"), ("", "")] { match split(s, "T") { d :: _ :: _ => if length(d) == 10 then d else s, _ => s } }
+
+pure func word(j: Json, names: [string]) -> string = match filter(\s. trim(s) != "", filterMap(\n. getString(j, n), names)) { s :: _ => oneLine(plain(s)), [] => "" }
+
+pure func strings(j: Json, name: string) -> string = join(" ... ", filterMap(\x. match x { JString(s) => Some(s), _ => None }, getOrElse(getArray(j, name), [])))
+
+pure func hit(j: Json) -> Option[Hit] = match getString(j, "url") {
+  None => None,
+  Some(url) => {
+    let said = word(j, ["content", "description", "text"])
+    Some({ title: word(j, ["title"]), url: oneLine(url), date: day(word(j, ["publishedDate", "published_date", "page_age"])), text: if said == "" then oneLine(strings(j, "highlights")) else said })
+  }
+}
+
+-- The results in a service's answer.
+@allow_empty_ok("a search that finds nothing is not an error")
+export pure func hits(s: Service, body: string) -> Result[[Hit], string] ! {}
+ensures { match result { Ok(_) => true, Err(why) => why != "" } }
+= match decode(body) {
+  Err(_) => Err("${s.name} did not answer with JSON"),
+  Ok(j) => {
+    let from = if s.name == "brave" then getOrElse(getObject(j, "web"), jo([])) else j
+    match getArray(from, "results") {
+      Some(rs) => Ok(filterMap(hit, rs)),
+      -- Brave leaves "web" out when it finds nothing.
+      None => if s.name == "brave" && getString(j, "type") == Some("search") then Ok([]) else Err("${s.name} answered without results")
+    }
+  }
+}
+
+pure func numbered(hs: [Hit], n: int) -> [string] = match hs {
+  [] => [],
+  h :: rest => "[${show(n)}] ${if h.title == "" then h.url else short(h.title, 200)}${if h.date == "" then "" else " (${h.date})"}\n${h.url}${if h.text == "" then "" else "\n${short(h.text, 400)}"}" :: numbered(rest, n + 1)
+}
+
+-- The results as the model reads them.
+export pure func listed(hs: [Hit]) -> string ! {}
+ensures { result != "" }
+= if hs == [] then "Nothing was found. Try other words." else join("\n\n", numbered(hs, 1))
