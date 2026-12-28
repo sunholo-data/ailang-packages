@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- Much faster fits, from `sunholo/linalg` 0.1.1 and bulk array operations for `X^T X`, `X^T W X` and the linear predictor.
+- `fitLasso` keeps the predictions up to date as each coefficient changes, so a sweep costs O(n p) instead of O(n p^2). They are recomputed from `X` at the start of every sweep.
+- Same models, signatures and error cases. OLS, WLS and Lasso results can differ in the last digits.
+- Requires AILANG >= 1.7.0, now declared in the manifest.
+
 ## 0.1.0
 
 Initial release of `sunholo/glm`:

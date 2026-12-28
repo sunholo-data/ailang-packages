@@ -1,8 +1,9 @@
 -- Tests and residual/orthogonality properties for sunholo/linalg.
 module sunholo/linalg/linalg_test
 
-import std/array (get as arrGet, length as arrLen)
-import std/math (absFloat, intToFloat)
+import std/array (fromList, get as arrGet, length as arrLen)
+import std/list (map, range)
+import std/math (absFloat, intToFloat, isFinite)
 import std/result (Err, Ok)
 import pkg/sunholo/ndarray/matrix (Matrix, diag, eye, fromRows, matmul, matvec, sub, frobeniusNorm, transpose)
 import ./types (DimensionMismatch, NotPositiveDefinite, SingularMatrix, isSquareDims, isTallOrSquare, isValidTol, minDim)
@@ -195,3 +196,156 @@ property "QR preserves orthonormal Q^T Q == I and reconstructs A == Q R" {
     }
   }
 }
+
+-- ---------------------------------------------------------------------------
+-- Householder QR and leastSquares: shapes, rank, scaling and signs
+-- ---------------------------------------------------------------------------
+
+pure func hash(x: int, rounds: int) -> int =
+  if rounds == 0 then x
+  else hash((x * x % 2147483647 + x * 48271 + 12345) % 2147483647, rounds - 1)
+
+pure func rnd(seed: int) -> float =
+  intToFloat(hash(seed + 17, 5)) / 2147483647.0 * 2.0 - 1.0
+
+pure func randomMatrix(seed: int, m: int, n: int) -> Matrix =
+  { rows: m, cols: n, data: fromList(map(\k. rnd(seed * 10007 + k), range(0, m * n))) }
+
+pure func scaleCols(a: Matrix, s: Array[float]) -> Matrix =
+  { rows: a.rows, cols: a.cols, data: fromList(map(\k. arrGet(a.data, k) * arrGet(s, k % a.cols), range(0, a.rows * a.cols))) }
+
+pure func colMax(a: Matrix, c: int, r: int, best: float) -> float =
+  if r >= a.rows then best
+  else {
+    let v = absFloat(arrGet(a.data, r * a.cols + c))
+    colMax(a, c, r + 1, if v > best then v else best)
+  }
+
+-- Every entry of `rec` is within tol of `a`, relative to its own column's size.
+pure func colsClose(rec: Matrix, a: Matrix, k: int, tol: float) -> bool =
+  if k >= a.rows * a.cols then true
+  else if absFloat(arrGet(rec.data, k) - arrGet(a.data, k)) <= tol * colMax(a, k % a.cols, 0, 0.0) then colsClose(rec, a, k + 1, tol)
+  else false
+
+pure func isUpper(r: Matrix, k: int) -> bool =
+  if k >= r.rows * r.cols then true
+  else if k / r.cols > k % r.cols && arrGet(r.data, k) != 0.0 then false
+  else isUpper(r, k + 1)
+
+-- Q^T Q == I, Q R == A column by column, R upper triangular, and the right shapes.
+pure func qrHolds(a: Matrix) -> bool =
+  match (qr(a), eye(a.cols)) {
+    (Ok(f), Ok(id)) =>
+      f.q.rows == a.rows && f.q.cols == a.cols && f.r.rows == a.cols && f.r.cols == a.cols &&
+      isUpper(f.r, 0) &&
+      (match (matmul(transpose(f.q), f.q), matmul(f.q, f.r)) {
+        (Ok(qtq), Ok(rec)) => matDiffNorm(qtq, id) < 1e-13 && colsClose(rec, a, 0, 1e-13),
+        _ => false
+      }),
+    _ => false
+  }
+
+pure func rDiag(a: Matrix, i: int) -> float =
+  match qr(a) {
+    Ok(f) => arrGet(f.r.data, i * f.r.cols + i),
+    Err(_) => 0.0 / 0.0
+  }
+
+-- leastSquares recovers x from b = A x when A has full column rank.
+pure func recovers(a: Matrix, x: Array[float], tol: float) -> bool =
+  match matvec(a, x) {
+    Ok(b) => match leastSquares(a, b) { Ok(got) => arrLen(got) == a.cols && arrApprox(got, x, 0, a.cols, tol), Err(_) => false },
+    Err(_) => false
+  }
+
+pure func isSingular(a: Matrix) -> bool =
+  match leastSquares(a, fromList(map(\i. intToFloat(i + 1), range(0, a.rows)))) {
+    Err(SingularMatrix(_)) => true,
+    _ => false
+  }
+
+test "QR and leastSquares: square, very tall, one column, 1x1" {
+  let x5 = #[1.0, -2.0, 0.5, 3.0, -0.25]
+  qrHolds(randomMatrix(1, 5, 5)) && recovers(randomMatrix(1, 5, 5), x5, 1e-11) &&
+  qrHolds(randomMatrix(2, 6, 5)) && recovers(randomMatrix(2, 6, 5), x5, 1e-11) &&
+  qrHolds(randomMatrix(3, 400, 5)) && recovers(randomMatrix(3, 400, 5), x5, 1e-12) &&
+  qrHolds(randomMatrix(4, 50, 1)) && recovers(randomMatrix(4, 50, 1), #[2.5], 1e-13) &&
+  qrHolds(randomMatrix(5, 1, 1)) && recovers(randomMatrix(5, 1, 1), #[-4.0], 1e-14)
+}
+
+test "leastSquares residual is orthogonal to the columns of A" {
+  let a = randomMatrix(6, 60, 4)
+  let b = fromList(map(\i. rnd(900000 + i), range(0, 60)))
+  match leastSquares(a, b) {
+    Err(_) => false,
+    Ok(x) => match matvec(a, x) {
+      Err(_) => false,
+      Ok(ax) => {
+        let resid = fromList(map(\i. arrGet(b, i) - arrGet(ax, i), range(0, 60)))
+        match matvec(transpose(a), resid) { Ok(g) => arrApprox(g, #[0.0, 0.0, 0.0, 0.0], 0, 4, 1e-13), Err(_) => false }
+      }
+    }
+  }
+}
+
+test "rank-deficient, zero-column and nearly rank-deficient input" {
+  match (fromRows([[1.0, 2.0, 3.0], [2.0, 4.0, 1.0], [-1.0, -2.0, 0.5], [4.0, 8.0, 2.0]]),
+         fromRows([[1.0, 0.0, 3.0], [2.0, 0.0, 1.0], [-1.0, 0.0, 0.5], [4.0, 0.0, 2.0]]),
+         fromRows([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]),
+         fromRows([[1.0, 1.0], [1.0, 1.0 + 1e-6], [1.0, 1.0 - 1e-6]]),
+         fromRows([[1.0, 1.0], [1.0, 1.0 + 1e-15], [1.0, 1.0]])) {
+    (Ok(dup), Ok(zeroCol), Ok(zero), Ok(near), Ok(tooNear)) =>
+      qrHolds(dup) && isSingular(dup) &&
+      qrHolds(zeroCol) && isSingular(zeroCol) && rDiag(zeroCol, 1) == 0.0 &&
+      qrHolds(zero) && isSingular(zero) &&
+      qrHolds(near) && recovers(near, #[2.0, -3.0], 1e-8) &&
+      qrHolds(tooNear) && isSingular(tooNear),
+    _ => false
+  }
+}
+
+test "badly scaled columns, including squares that overflow or underflow" {
+  let a = randomMatrix(7, 12, 4)
+  let mild = scaleCols(a, #[1e-3, 1.0, 1e2, 1e-1])
+  qrHolds(mild) && recovers(mild, #[1.0, -2.0, 0.5, 3.0], 1e-9) &&
+  qrHolds(scaleCols(a, #[1e-12, 1e12, 1.0, 1e-20])) &&
+  qrHolds(scaleCols(a, #[1e200, 1.0, 1e-200, 1e150])) &&
+  recovers(scaleCols(a, #[1e200, 1e200, 1e200, 1e200]), #[1.0, -2.0, 0.5, 3.0], 1e-12) &&
+  recovers(scaleCols(a, #[1e-200, 1e-200, 1e-200, 1e-200]), #[1.0, -2.0, 0.5, 3.0], 1e-12)
+}
+
+test "non-finite and mis-shaped input is rejected" {
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  let withInf = { rows: 3, cols: 2, data: #[1.0, 2.0, 3.0, inf, 5.0, 6.0] }
+  let withNan = { rows: 3, cols: 2, data: #[1.0, 2.0, 3.0, 4.0, 5.0, nan] }
+  let ok = { rows: 3, cols: 2, data: #[1.0, 2.0, 3.0, 4.0, 5.0, 7.0] }
+  let wide = { rows: 1, cols: 2, data: #[1.0, 2.0] }
+  !isFinite(inf) && isSingular(withInf) && isSingular(withNan) &&
+  (match qr(withInf) { Err(SingularMatrix(_)) => true, _ => false }) &&
+  (match qr(withNan) { Err(SingularMatrix(_)) => true, _ => false }) &&
+  (match leastSquares(ok, #[1.0, 2.0]) { Err(DimensionMismatch(_)) => true, _ => false }) &&
+  (match leastSquares(wide, #[1.0]) { Err(DimensionMismatch(_)) => true, _ => false })
+}
+
+-- Each diagonal entry of R has the opposite sign to the entry it replaces; zero counts as positive.
+test "sign of R's diagonal" {
+  match (fromRows([[3.0, 1.0], [4.0, 2.0]]), fromRows([[-3.0, 1.0], [4.0, 2.0]]), fromRows([[0.0, 1.0], [2.0, 5.0]]), eye(3)) {
+    (Ok(pos), Ok(neg), Ok(zeroHead), Ok(id)) =>
+      approx(rDiag(pos, 0), -5.0, 1e-14) && approx(rDiag(pos, 1), -0.4, 1e-14) &&
+      approx(rDiag(neg, 0), 5.0, 1e-14) && approx(rDiag(neg, 1), -2.0, 1e-14) &&
+      approx(rDiag(zeroHead, 0), -2.0, 1e-14) && approx(rDiag(zeroHead, 1), 1.0, 1e-14) &&
+      approx(rDiag(id, 0), -1.0, 1e-14) && approx(rDiag(id, 1), -1.0, 1e-14) && approx(rDiag(id, 2), -1.0, 1e-14),
+    _ => false
+  }
+}
+
+property "QR holds on random matrices of every shape up to 12 x 6" {
+  forall(s: int, h: int, w: int) => {
+    let n = 1 + absInt(w) % 6
+    let m = n + absInt(h) % 7
+    qrHolds(randomMatrix(absInt(s) % 100000, m, n))
+  }
+}
+
+pure func absInt(i: int) -> int = if i < 0 then 0 - i else i

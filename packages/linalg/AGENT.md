@@ -2,7 +2,7 @@
 
 Layer 2 pure dense linear algebra package built on `sunholo/ndarray` (`[effects] max = []`).
 
-> Requires AILANG >= 1.7.0 (Core-1 `std/math.{isFinite, hypot}`). During local dev `ailang.toml` pins `ailang = ">=1.6.4"`, so `ailang pkg quality --no-run --strict .` emits `PUB027` solely for Core-1 `std/math` symbols. Also note `PUB015` when staging smoke checks with unpublished local path deps (run `_smoke.ail` directly via `ailang run --entry main _smoke.ail`).
+> Requires AILANG >= 1.7.0 (`std/array` bulk operations and Core-1 `std/math`), declared in `ailang.toml`. Note `PUB015` when staging smoke checks with unpublished local path deps (run `_smoke.ail` directly via `ailang run --entry main _smoke.ail`).
 
 ## Import Paths
 
@@ -19,8 +19,8 @@ import pkg/sunholo/linalg/spectral (eigenSymmetric, svd, rank, cond)
 - `solve(a, b)`: single LU factorization + forward/backward substitution.
 - `inv(a)`: single LU factorization + column-by-column solve against identity.
 - `cholesky(a)`: lower-triangular `L` with `L * L^T == A`; verifies symmetry within `1e-10` and positive diagonal entries.
-- `qr(a)`: thin Householder QR (`m >= n`) returning orthonormal `Q` (`m x n`) and upper-triangular `R` (`n x n`).
-- `leastSquares(a, b)`: solves `min ||Ax - b||_2` via Householder QR.
+- `qr(a)`: thin Householder QR (`m >= n`) returning orthonormal `Q` (`m x n`) and upper-triangular `R` (`n x n`). O(m n^2) time and O(m n) memory; no m x m matrix is formed. `R[k][k]` has the opposite sign to the entry it replaces.
+- `leastSquares(a, b)`: solves `min ||Ax - b||_2` via Householder QR, applying the reflections to `b` instead of forming `Q`; use it rather than `qr` when only the solution is needed.
 - `eigenSymmetric(a, maxSweeps, tol)`: cyclic Jacobi eigendecomposition returning eigenvalues sorted descending and orthonormal eigenvectors (`A * V == V * diag(values)`).
 - `svd(a)`: one-sided Jacobi thin SVD (avoids squaring condition number of `A^T A`), handles both `m >= n` and `m < n`, returns `U` (`m x k`), `s` (`k`, descending `>= 0`), `Vt` (`k x n`).
 - `rank(a, tol)`: counts singular values strictly above `tol` (or `max(m, n) * eps * s_max` when `tol <= 0.0`).
