@@ -1,0 +1,291 @@
+module sunholo/table_verbs/table_verbs_test
+
+import std/list as List
+import std/map as Map
+import std/option (Some, None)
+import std/result (Ok, Err, isErr)
+import pkg/sunholo/table_core/types (
+  TInt, TFloat, TStr,
+  VInt, VFloat, VStr, VBool, VNull,
+  Table,
+  colInt, colFloat, colStr, colStrDense, colIntDense, colFloatDense
+)
+import pkg/sunholo/table_core/table (
+  empty, fromColumns, rowCount, colCount, colNames, schema,
+  getCell, toRows, isValidTable
+)
+import ./verbs (
+  AggCount, AggSum, AggMean, AggMin, AggMax,
+  cellKey, rowKey, compareCells,
+  selectCols, drop, filterRows, filterRowsBy, filterRowsMap,
+  mutate, arrange, distinct, groupBy, summarize
+)
+import ./join (innerJoin, leftJoin, semiJoin, antiJoin)
+
+pure func salesTable() -> Table ! {} {
+  match fromColumns([
+    { name: "dept", col: colStr([Some("eng"), Some("sales"), Some("eng"), Some("sales"), None]) },
+    { name: "rep", col: colStrDense(["Alice", "Bob", "Carol", "Dave", "Eve"]) },
+    { name: "rev", col: colFloat([Some(100.0), Some(50.0), None, Some(150.0), Some(20.0)]) },
+    { name: "rank", col: colInt([Some(2), Some(1), Some(1), Some(3), None]) }
+  ]) {
+    Ok(t) => t,
+    Err(_) => empty()
+  }
+}
+
+-- Oracle / unit tests
+
+test "selectCols and drop reorder, filter, and report missing/duplicate columns" {
+  let t = salesTable();
+  let selOk = match selectCols(t, ["rep", "dept"]) {
+    Ok(s) => isValidTable(s) && colNames(s) == ["rep", "dept"] && rowCount(s) == 5,
+    Err(_) => false
+  };
+  let dropOk = match drop(t, ["rev", "rank"]) {
+    Ok(d) => isValidTable(d) && colNames(d) == ["dept", "rep"] && rowCount(d) == 5,
+    Err(_) => false
+  };
+  selOk &&
+  dropOk &&
+  isErr(selectCols(t, ["rep", "rep"])) &&
+  isErr(selectCols(t, ["missing"])) &&
+  isErr(drop(t, ["missing"]))
+}
+
+test "filterRows, filterRowsBy, and filterRowsMap" {
+  let t = salesTable();
+  let f1 = filterRows(t, \row. match row {
+    dept :: _ => dept == VStr("eng"),
+    _ => false
+  });
+  let f2 = filterRowsBy(t, "rank", \c. match c { VInt(r) => r >= 2, _ => false });
+  let f2Ok = match f2 {
+    Ok(r) => rowCount(r) == 2 && getCell(r, 0, "rep") == Ok(VStr("Alice")) && getCell(r, 1, "rep") == Ok(VStr("Dave")),
+    Err(_) => false
+  };
+  let f3 = filterRowsMap(t, \m. Map.getOrElse(m, "rep", VNull) == VStr("Eve"));
+  isValidTable(f1) && rowCount(f1) == 2 &&
+  f2Ok &&
+  isErr(filterRowsBy(t, "nope", \_. true)) &&
+  rowCount(f3) == 1 && getCell(f3, 0, "rev") == Ok(VFloat(20.0))
+}
+
+test "mutate adds new column, replaces existing, and rejects wrong types" {
+  let t = salesTable();
+  let added = mutate(t, "double_rev", TFloat, \row. match List.nth(row, 2) {
+    Some(VFloat(x)) => VFloat(x * 2.0),
+    _ => VNull
+  });
+  let addedOk = match added {
+    Ok(t2) =>
+      isValidTable(t2) &&
+      colCount(t2) == 5 &&
+      getCell(t2, 0, "double_rev") == Ok(VFloat(200.0)) &&
+      getCell(t2, 2, "double_rev") == Ok(VNull),
+    Err(_) => false
+  };
+  let replaced = mutate(t, "rank", TInt, \row. match List.nth(row, 3) {
+    Some(VInt(r)) => VInt(r * 10),
+    _ => VNull
+  });
+  let repOk = match replaced {
+    Ok(t2) => colCount(t2) == 4 && getCell(t2, 0, "rank") == Ok(VInt(20)) && getCell(t2, 4, "rank") == Ok(VNull),
+    Err(_) => false
+  };
+  let bad = mutate(t, "bad", TInt, \_. VStr("oops"));
+  addedOk && repOk && isErr(bad)
+}
+
+test "arrange multi-key stable sort always places VNull last" {
+  let t = salesTable();
+  let asc = arrange(t, [{ col: "rank", descending: false }, { col: "rep", descending: false }]);
+  let ascOk = match asc {
+    Ok(a) =>
+      isValidTable(a) &&
+      toRows(a) == [
+        [VStr("sales"), VStr("Bob"), VFloat(50.0), VInt(1)],
+        [VStr("eng"), VStr("Carol"), VNull, VInt(1)],
+        [VStr("eng"), VStr("Alice"), VFloat(100.0), VInt(2)],
+        [VStr("sales"), VStr("Dave"), VFloat(150.0), VInt(3)],
+        [VNull, VStr("Eve"), VFloat(20.0), VNull]
+      ],
+    Err(_) => false
+  };
+  let desc = arrange(t, [{ col: "rank", descending: true }]);
+  let descOk = match desc {
+    Ok(d) =>
+      getCell(d, 0, "rep") == Ok(VStr("Dave")) &&
+      getCell(d, 1, "rep") == Ok(VStr("Alice")) &&
+      getCell(d, 4, "rep") == Ok(VStr("Eve")),
+    Err(_) => false
+  };
+  ascOk && descOk && isErr(arrange(t, [{ col: "missing", descending: false }]))
+}
+
+test "distinct keeps first occurrence and distinguishes types via cellKey" {
+  let t = salesTable();
+  let d = distinct(t, ["dept"]);
+  let dOk = match d {
+    Ok(u) =>
+      isValidTable(u) &&
+      rowCount(u) == 3 &&
+      getCell(u, 0, "rep") == Ok(VStr("Alice")) &&
+      getCell(u, 1, "rep") == Ok(VStr("Bob")) &&
+      getCell(u, 2, "rep") == Ok(VStr("Eve")),
+    Err(_) => false
+  };
+  cellKey(VInt(1)) != cellKey(VStr("1")) &&
+  cellKey(VNull) != cellKey(VStr("NA")) &&
+  cellKey(VBool(true)) != cellKey(VInt(1)) &&
+  rowKey([VStr("a\x1fb"), VStr("c")]) != rowKey([VStr("a"), VStr("b\x1fc")]) &&
+  compareCells(VNull, VInt(1), false) == 1 &&
+  compareCells(VNull, VInt(1), true) == 1 &&
+  dOk
+}
+
+test "oracle groupBy and summarize match pandas/dplyr aggregations" {
+  let t = salesTable();
+  let ok = match groupBy(t, ["dept"]) {
+    Err(_) => false,
+    Ok(g) =>
+      match summarize(g, [
+        { outCol: "n_rows", op: AggCount, col: "*" },
+        { outCol: "n_rev", op: AggCount, col: "rev" },
+        { outCol: "sum_rev", op: AggSum, col: "rev" },
+        { outCol: "mean_rev", op: AggMean, col: "rev" },
+        { outCol: "min_rank", op: AggMin, col: "rank" },
+        { outCol: "max_rank", op: AggMax, col: "rank" }
+      ]) {
+        Err(_) => false,
+        Ok(s) =>
+          isValidTable(s) &&
+          schema(s) == [
+            ("dept", TStr), ("n_rows", TInt), ("n_rev", TInt),
+            ("sum_rev", TFloat), ("mean_rev", TFloat),
+            ("min_rank", TInt), ("max_rank", TInt)
+          ] &&
+          toRows(s) == [
+            [VStr("eng"), VInt(2), VInt(1), VFloat(100.0), VFloat(100.0), VInt(1), VInt(2)],
+            [VStr("sales"), VInt(2), VInt(2), VFloat(200.0), VFloat(100.0), VInt(1), VInt(3)],
+            [VNull, VInt(1), VInt(1), VFloat(20.0), VFloat(20.0), VNull, VNull]
+          ]
+      }
+  };
+  let badSum = match groupBy(t, ["dept"]) {
+    Ok(g) => isErr(summarize(g, [{ outCol: "bad", op: AggSum, col: "rep" }])),
+    Err(_) => false
+  };
+  ok && badSum
+}
+
+test "oracle joins enforce SQL NULL semantics and suffix colliding columns" {
+  let left = match fromColumns([
+    { name: "id", col: colInt([Some(1), Some(2), Some(3), None]) },
+    { name: "val", col: colStrDense(["l1", "l2", "l3", "l4"]) }
+  ]) {
+    Ok(t) => t,
+    Err(_) => empty()
+  };
+  let right = match fromColumns([
+    { name: "id", col: colInt([Some(1), Some(1), Some(4), None]) },
+    { name: "val", col: colStrDense(["r1a", "r1b", "r4", "rn"]) }
+  ]) {
+    Ok(t) => t,
+    Err(_) => empty()
+  };
+  let ijOk = match innerJoin(left, right, ["id"]) {
+    Ok(ij) =>
+      isValidTable(ij) &&
+      colNames(ij) == ["id", "val", "val_y"] &&
+      toRows(ij) == [
+        [VInt(1), VStr("l1"), VStr("r1a")],
+        [VInt(1), VStr("l1"), VStr("r1b")]
+      ],
+    Err(_) => false
+  };
+  let ljOk = match leftJoin(left, right, ["id"]) {
+    Ok(lj) =>
+      isValidTable(lj) &&
+      colNames(lj) == ["id", "val", "val_y"] &&
+      toRows(lj) == [
+        [VInt(1), VStr("l1"), VStr("r1a")],
+        [VInt(1), VStr("l1"), VStr("r1b")],
+        [VInt(2), VStr("l2"), VNull],
+        [VInt(3), VStr("l3"), VNull],
+        [VNull, VStr("l4"), VNull]
+      ],
+    Err(_) => false
+  };
+  let sjOk = match semiJoin(left, right, ["id"]) {
+    Ok(sj) => toRows(sj) == [[VInt(1), VStr("l1")]],
+    Err(_) => false
+  };
+  let ajOk = match antiJoin(left, right, ["id"]) {
+    Ok(aj) =>
+      toRows(aj) == [
+        [VInt(2), VStr("l2")],
+        [VInt(3), VStr("l3")],
+        [VNull, VStr("l4")]
+      ],
+    Err(_) => false
+  };
+  ijOk && ljOk && sjOk && ajOk && isErr(innerJoin(left, right, []))
+}
+
+-- Property tests
+
+property "semiJoin and antiJoin partition left rows exactly" {
+  forall(nRaw: int) =>
+    let n = if nRaw < 0 then 0 else nRaw % 15 in
+    let left = match fromColumns([
+      { name: "id", col: colIntDense(List.range(0, n)) }
+    ]) { Ok(t) => t, Err(_) => empty() } in
+    let right = match fromColumns([
+      { name: "id", col: colIntDense(List.filter(\i. i % 2 == 0, List.range(0, n))) }
+    ]) { Ok(t) => t, Err(_) => empty() } in
+    match (semiJoin(left, right, ["id"]), antiJoin(left, right, ["id"])) {
+      (Ok(s), Ok(a)) =>
+        isValidTable(s) && isValidTable(a) &&
+        rowCount(s) + rowCount(a) == rowCount(left),
+      _ => false
+    }
+}
+
+property "arrange preserves row count, schema, and is idempotent" {
+  forall(descFlag: int) =>
+    let desc = descFlag % 2 == 0 in
+    let t = salesTable() in
+    let keys = [{ col: "rank", descending: desc }, { col: "rep", descending: false }] in
+    match arrange(t, keys) {
+      Err(_) => false,
+      Ok(a1) =>
+        match arrange(a1, keys) {
+          Err(_) => false,
+          Ok(a2) =>
+            isValidTable(a1) &&
+            isValidTable(a2) &&
+            rowCount(a1) == rowCount(t) &&
+            schema(a1) == schema(t) &&
+            toRows(a1) == toRows(a2)
+        }
+    }
+}
+
+property "distinct is idempotent and never increases row count" {
+  forall(nRaw: int) =>
+    let n = if nRaw < 0 then 0 else nRaw % 20 in
+    let vals = List.map(\i. i % 4, List.range(0, n)) in
+    let t = match fromColumns([{ name: "k", col: colIntDense(vals) }]) { Ok(x) => x, Err(_) => empty() } in
+    match distinct(t, ["k"]) {
+      Err(_) => false,
+      Ok(d1) =>
+        match distinct(d1, ["k"]) {
+          Err(_) => false,
+          Ok(d2) =>
+            isValidTable(d1) &&
+            rowCount(d1) <= rowCount(t) &&
+            toRows(d1) == toRows(d2)
+        }
+    }
+}

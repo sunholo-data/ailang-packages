@@ -1,0 +1,528 @@
+-- Pure graph algorithms built on sunholo/graph_core, sunholo/pqueue, and sunholo/deque.
+--
+-- Zero effects (! {}). All traversals and tie-breakers are deterministic (Axiom A1).
+
+module sunholo/graph_algo/algo
+
+import std/list (foldl, length as listLen, reverse as listRev, sortBy)
+import std/map as M
+import std/math (intToFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/set (Set)
+import std/set as S
+import pkg/sunholo/deque/deque (Deque, empty as dqEmpty, pushBack as dqPushBack, pushFront as dqPushFront, popFront as dqPopFront)
+import pkg/sunholo/graph_core/graph (
+  Edge, Graph, NodeId,
+  edges, hasEdge, hasNode, inNeighbors, neighbors, nodeCount, nodes, outDegree
+)
+import pkg/sunholo/pqueue/heap (PQueue, empty as pqEmpty, pop as pqPop, push as pqPush)
+
+pure func cmpStr(a: string, b: string) -> int ! {} =
+  if a < b then -1 else if a > b then 1 else 0
+
+pure func sortStrings(xs: [string]) -> [string] ! {} =
+  sortBy(cmpStr, xs)
+
+pure func cmpScc(a: [NodeId], b: [NodeId]) -> int ! {} =
+  match (a, b) {
+    ([], []) => 0,
+    ([], _) => -1,
+    (_, []) => 1,
+    (ha :: _, hb :: _) => cmpStr(ha, hb)
+  }
+
+pure func cmpEdge(a: Edge, b: Edge) -> int ! {} =
+  if a.weight < b.weight then -1
+  else if a.weight > b.weight then 1
+  else {
+    let cf = cmpStr(a.from, b.from);
+    if cf != 0 then cf else cmpStr(a.to, b.to)
+  }
+
+-- Breadth-first traversal from start in deterministic neighbor order.
+pure func bfsLoop(g: Graph, q: Deque[NodeId], seen: Set[NodeId], accRev: [NodeId]) -> [NodeId] ! {} =
+  match dqPopFront(q) {
+    None => listRev(accRev),
+    Some((u, qRest)) => {
+      let (qNext, seenNext) = foldl(\st pair. {
+        let (dq, sv) = st;
+        let (v, _) = pair;
+        if S.member(sv, v) then (dq, sv)
+        else (dqPushBack(v, dq), S.insert(sv, v))
+      }, (qRest, seen), neighbors(g, u));
+      bfsLoop(g, qNext, seenNext, u :: accRev)
+    }
+  }
+
+export pure func bfs(g: Graph, start: NodeId) -> [NodeId] ! {}
+ensures { listLen(result) <= nodeCount(g) }
+{
+  if not hasNode(g, start) then []
+  else bfsLoop(g, dqPushBack(start, dqEmpty()), S.insert(S.empty(), start), [])
+}
+
+-- Depth-first pre-order traversal from start using deque as a stack.
+pure func dfsLoop(g: Graph, st: Deque[NodeId], seen: Set[NodeId], accRev: [NodeId]) -> [NodeId] ! {} =
+  match dqPopFront(st) {
+    None => listRev(accRev),
+    Some((u, stRest)) =>
+      if S.member(seen, u) then dfsLoop(g, stRest, seen, accRev)
+      else {
+        let seen1 = S.insert(seen, u);
+        let nbrsRev = listRev(neighbors(g, u));
+        let stNext = foldl(\dq pair. {
+          let (v, _) = pair;
+          if S.member(seen1, v) then dq else dqPushFront(v, dq)
+        }, stRest, nbrsRev);
+        dfsLoop(g, stNext, seen1, u :: accRev)
+      }
+  }
+
+export pure func dfs(g: Graph, start: NodeId) -> [NodeId] ! {}
+ensures { listLen(result) <= nodeCount(g) }
+{
+  if not hasNode(g, start) then []
+  else dfsLoop(g, dqPushFront(start, dqEmpty()), S.empty(), [])
+}
+
+-- Dijkstra single-source shortest paths (assumes non-negative edge weights).
+pure func dijkstraLoop(
+  g: Graph,
+  pq: PQueue[NodeId],
+  dist: Map[NodeId, float],
+  parent: Map[NodeId, NodeId]
+) -> (Map[NodeId, float], Map[NodeId, NodeId]) ! {} =
+  match pqPop(pq) {
+    None => (dist, parent),
+    Some(((d, u), pqRest)) => {
+      let stale = match M.lookup(dist, u) {
+        Some(best) => d > best,
+        None => true
+      };
+      if stale then dijkstraLoop(g, pqRest, dist, parent)
+      else {
+        let (pqNext, distNext, parentNext) = foldl(\acc pair. {
+          let (q0, dm, pm) = acc;
+          let (v, w) = pair;
+          let cand = d + w;
+          let improve = match M.lookup(dm, v) {
+            None => true,
+            Some(oldD) => cand < oldD
+          };
+          if improve then (pqPush(cand, v, q0), M.insert(dm, v, cand), M.insert(pm, v, u))
+          else (q0, dm, pm)
+        }, (pqRest, dist, parent), neighbors(g, u));
+        dijkstraLoop(g, pqNext, distNext, parentNext)
+      }
+    }
+  }
+
+export pure func dijkstra(g: Graph, start: NodeId) -> (Map[NodeId, float], Map[NodeId, NodeId]) ! {}
+ensures { match result { (dm, _) => M.size(dm) <= nodeCount(g) } }
+{
+  if not hasNode(g, start) then (M.empty(), M.empty())
+  else dijkstraLoop(g, pqPush(0.0, start, pqEmpty()), M.insert(M.empty(), start, 0.0), M.empty())
+}
+
+pure func reconstructPath(parent: Map[NodeId, NodeId], start: NodeId, cur: NodeId, acc: [NodeId], fuel: int) -> [NodeId] ! {} =
+  if cur == start then cur :: acc
+  else if fuel <= 0 then cur :: acc
+  else
+    match M.lookup(parent, cur) {
+      None => cur :: acc,
+      Some(p) => reconstructPath(parent, start, p, cur :: acc, fuel - 1)
+    }
+
+-- Shortest path from start to goal via Dijkstra (assumes non-negative edge weights).
+export pure func shortestPath(g: Graph, start: NodeId, goal: NodeId) -> Option[(float, [NodeId])] ! {}
+ensures { match result { Some((_, path)) => listLen(path) >= 1 && listLen(path) <= nodeCount(g), None => true } }
+{
+  if not hasNode(g, start) || not hasNode(g, goal) then None
+  else {
+    let (dist, parent) = dijkstra(g, start);
+    match M.lookup(dist, goal) {
+      None => None,
+      Some(total) => Some((total, reconstructPath(parent, start, goal, [], nodeCount(g) + 1)))
+    }
+  }
+}
+
+pure func directedEdgesForRelax(g: Graph) -> [Edge] ! {} = {
+  let base = edges(g);
+  if g.directed then base
+  else
+    listRev(foldl(\acc e. {
+      let withFwd = e :: acc;
+      if e.from == e.to then withFwd
+      else { from: e.to, to: e.from, weight: e.weight } :: withFwd
+    }, [], base))
+}
+
+pure func relaxPass(
+  es: [Edge],
+  dist: Map[NodeId, float],
+  parent: Map[NodeId, NodeId],
+  changed: bool
+) -> (Map[NodeId, float], Map[NodeId, NodeId], bool) ! {} =
+  match es {
+    [] => (dist, parent, changed),
+    e :: rest =>
+      match M.lookup(dist, e.from) {
+        None => relaxPass(rest, dist, parent, changed),
+        Some(du) => {
+          let cand = du + e.weight;
+          let improve = match M.lookup(dist, e.to) {
+            None => true,
+            Some(dv) => cand < dv
+          };
+          if improve then
+            relaxPass(rest, M.insert(dist, e.to, cand), M.insert(parent, e.to, e.from), true)
+          else relaxPass(rest, dist, parent, changed)
+        }
+      }
+  }
+
+pure func bfLoop(
+  remaining: int,
+  es: [Edge],
+  dist: Map[NodeId, float],
+  parent: Map[NodeId, NodeId]
+) -> (Map[NodeId, float], Map[NodeId, NodeId]) ! {} =
+  if remaining <= 0 then (dist, parent)
+  else {
+    let (d1, p1, changed) = relaxPass(es, dist, parent, false);
+    if not changed then (d1, p1)
+    else bfLoop(remaining - 1, es, d1, p1)
+  }
+
+pure func hasNegCycleEdge(es: [Edge], dist: Map[NodeId, float]) -> bool ! {} =
+  match es {
+    [] => false,
+    e :: rest =>
+      match (M.lookup(dist, e.from), M.lookup(dist, e.to)) {
+        (Some(du), Some(dv)) => if du + e.weight < dv then true else hasNegCycleEdge(rest, dist),
+        _ => hasNegCycleEdge(rest, dist)
+      }
+  }
+
+-- Bellman-Ford single-source shortest paths.
+-- Returns Err if a negative-weight cycle is reachable from start.
+export pure func bellmanFord(g: Graph, start: NodeId) -> Result[(Map[NodeId, float], Map[NodeId, NodeId]), string] ! {}
+ensures { match result { Ok((dm, _)) => M.size(dm) <= nodeCount(g), Err(msg) => msg != "" } }
+{
+  if not hasNode(g, start) then Ok((M.empty(), M.empty()))
+  else {
+    let n = nodeCount(g);
+    let es = directedEdgesForRelax(g);
+    let initDist = M.insert(M.empty(), start, 0.0);
+    let (finalDist, finalParent) = bfLoop(if n > 1 then n - 1 else 0, es, initDist, M.empty());
+    if hasNegCycleEdge(es, finalDist) then
+      Err("negative cycle reachable from start")
+    else
+      Ok((finalDist, finalParent))
+  }
+}
+
+-- Topological sort via Kahn's algorithm (directed graphs only).
+pure func kahnLoop(g: Graph, q: Deque[NodeId], indeg: Map[NodeId, int], accRev: [NodeId]) -> [NodeId] ! {} =
+  match dqPopFront(q) {
+    None => listRev(accRev),
+    Some((u, qRest)) => {
+      let (qNext, degNext) = foldl(\st pair. {
+        let (dq, dm) = st;
+        let (v, _) = pair;
+        let cur = M.getOrElse(dm, v, 0);
+        let nxt = cur - 1;
+        let dm1 = M.insert(dm, v, nxt);
+        if nxt == 0 then (dqPushBack(v, dq), dm1) else (dq, dm1)
+      }, (qRest, indeg), neighbors(g, u));
+      kahnLoop(g, qNext, degNext, u :: accRev)
+    }
+  }
+
+export pure func topoSort(g: Graph) -> Result[[NodeId], string] ! {}
+ensures { match result { Ok(order) => listLen(order) == nodeCount(g), Err(msg) => msg != "" } }
+{
+  if not g.directed then Err("topological sort requires a directed graph")
+  else {
+    let ns = nodes(g);
+    let initDeg = foldl(\dm u. M.insert(dm, u, listLen(inNeighbors(g, u))), M.empty(), ns);
+    let initQ = foldl(\dq u. if M.getOrElse(initDeg, u, 0) == 0 then dqPushBack(u, dq) else dq, dqEmpty(), ns);
+    let order = kahnLoop(g, initQ, initDeg, []);
+    if listLen(order) != nodeCount(g) then Err("graph contains a cycle")
+    else Ok(order)
+  }
+}
+
+pure func undirCycleDfs(g: Graph, u: NodeId, parent: Option[NodeId], seen: Set[NodeId]) -> (bool, Set[NodeId]) ! {} = {
+  let seen1 = S.insert(seen, u);
+  undirCycleNbrs(g, u, parent, neighbors(g, u), seen1)
+}
+
+pure func undirCycleNbrs(
+  g: Graph,
+  u: NodeId,
+  parent: Option[NodeId],
+  nbrs: [(NodeId, float)],
+  seen: Set[NodeId]
+) -> (bool, Set[NodeId]) ! {} =
+  match nbrs {
+    [] => (false, seen),
+    (v, _) :: rest =>
+      if v == u then (true, seen)
+      else if S.member(seen, v) then
+        match parent {
+          Some(p) => if v == p then undirCycleNbrs(g, u, parent, rest, seen) else (true, seen),
+          None => (true, seen)
+        }
+      else {
+        let (found, seen2) = undirCycleDfs(g, v, Some(u), seen);
+        if found then (true, seen2)
+        else undirCycleNbrs(g, u, parent, rest, seen2)
+      }
+  }
+
+pure func undirHasCycleNodes(g: Graph, ns: [NodeId], seen: Set[NodeId]) -> bool ! {} =
+  match ns {
+    [] => false,
+    u :: rest =>
+      if S.member(seen, u) then undirHasCycleNodes(g, rest, seen)
+      else {
+        let (found, seen1) = undirCycleDfs(g, u, None, seen);
+        if found then true else undirHasCycleNodes(g, rest, seen1)
+      }
+  }
+
+-- Return true iff the graph contains at least one cycle (including self-loops).
+export pure func hasCycle(g: Graph) -> bool ! {}
+ensures { nodeCount(g) > 0 || not result }
+{
+  if nodeCount(g) == 0 then false
+  else if g.directed then
+    match topoSort(g) {
+      Err(_) => true,
+      Ok(_) => false
+    }
+  else {
+    let ns = nodes(g);
+    let hasSelfLoop = foldl(\acc u. acc || hasEdge(g, u, u), false, ns);
+    if hasSelfLoop then true
+    else undirHasCycleNodes(g, ns, S.empty())
+  }
+}
+
+pure func undirNeighbors(g: Graph, u: NodeId) -> [NodeId] ! {} = {
+  let outS = foldl(\s pair. let (v, _) = pair in S.insert(s, v), S.empty(), neighbors(g, u));
+  if not g.directed then S.toList(outS)
+  else {
+    let allS = foldl(\s pair. let (v, _) = pair in S.insert(s, v), outS, inNeighbors(g, u));
+    S.toList(allS)
+  }
+}
+
+pure func ccBfs(g: Graph, q: Deque[NodeId], seen: Set[NodeId], compRev: [NodeId]) -> (Set[NodeId], [NodeId]) ! {} =
+  match dqPopFront(q) {
+    None => (seen, sortStrings(compRev)),
+    Some((u, qRest)) => {
+      let (qNext, seenNext) = foldl(\st v. {
+        let (dq, sv) = st;
+        if S.member(sv, v) then (dq, sv)
+        else (dqPushBack(v, dq), S.insert(sv, v))
+      }, (qRest, seen), undirNeighbors(g, u));
+      ccBfs(g, qNext, seenNext, u :: compRev)
+    }
+  }
+
+pure func ccLoop(g: Graph, ns: [NodeId], seen: Set[NodeId], accRev: [[NodeId]]) -> [[NodeId]] ! {} =
+  match ns {
+    [] => listRev(accRev),
+    u :: rest =>
+      if S.member(seen, u) then ccLoop(g, rest, seen, accRev)
+      else {
+        let (seen1, comp) = ccBfs(g, dqPushBack(u, dqEmpty()), S.insert(seen, u), []);
+        ccLoop(g, rest, seen1, comp :: accRev)
+      }
+  }
+
+-- Connected components (weakly connected components for directed graphs).
+-- Each component is sorted ascending; outer list is sorted by first node.
+export pure func connectedComponents(g: Graph) -> [[NodeId]] ! {}
+ensures { listLen(result) <= nodeCount(g) }
+{
+  ccLoop(g, nodes(g), S.empty(), [])
+}
+
+type TarjanState = {
+  nextIdx: int,
+  indices: Map[NodeId, int],
+  lowlink: Map[NodeId, int],
+  onStack: Set[NodeId],
+  stack: [NodeId],
+  sccs: [[NodeId]]
+}
+
+pure func popScc(stack: [NodeId], onStack: Set[NodeId], root: NodeId, comp: [NodeId]) -> ([NodeId], Set[NodeId], [NodeId]) ! {} =
+  match stack {
+    [] => ([], onStack, sortStrings(comp)),
+    w :: rest => {
+      let os1 = S.remove(onStack, w);
+      let comp1 = w :: comp;
+      if w == root then (rest, os1, sortStrings(comp1))
+      else popScc(rest, os1, root, comp1)
+    }
+  }
+
+pure func tarjanNbrs(g: Graph, v: NodeId, nbrs: [(NodeId, float)], st: TarjanState) -> TarjanState ! {} =
+  match nbrs {
+    [] => st,
+    (w, _) :: rest => {
+      let st1 = match M.lookup(st.indices, w) {
+        None => {
+          let afterW = tarjanStrongConnect(g, w, st);
+          let lowV = M.getOrElse(afterW.lowlink, v, 0);
+          let lowW = M.getOrElse(afterW.lowlink, w, 0);
+          let newLow = if lowW < lowV then lowW else lowV;
+          { nextIdx: afterW.nextIdx, indices: afterW.indices, lowlink: M.insert(afterW.lowlink, v, newLow), onStack: afterW.onStack, stack: afterW.stack, sccs: afterW.sccs }
+        },
+        Some(idxW) =>
+          if S.member(st.onStack, w) then {
+            let lowV = M.getOrElse(st.lowlink, v, 0);
+            let newLow = if idxW < lowV then idxW else lowV;
+            { nextIdx: st.nextIdx, indices: st.indices, lowlink: M.insert(st.lowlink, v, newLow), onStack: st.onStack, stack: st.stack, sccs: st.sccs }
+          } else st
+      };
+      tarjanNbrs(g, v, rest, st1)
+    }
+  }
+
+pure func tarjanStrongConnect(g: Graph, v: NodeId, st: TarjanState) -> TarjanState ! {} = {
+  let idx = st.nextIdx;
+  let st0 = {
+    nextIdx: idx + 1,
+    indices: M.insert(st.indices, v, idx),
+    lowlink: M.insert(st.lowlink, v, idx),
+    onStack: S.insert(st.onStack, v),
+    stack: v :: st.stack,
+    sccs: st.sccs
+  };
+  let st1 = tarjanNbrs(g, v, neighbors(g, v), st0);
+  if M.getOrElse(st1.lowlink, v, -1) == M.getOrElse(st1.indices, v, -2) then {
+    let (newStack, newOnStack, comp) = popScc(st1.stack, st1.onStack, v, []);
+    { nextIdx: st1.nextIdx, indices: st1.indices, lowlink: st1.lowlink, onStack: newOnStack, stack: newStack, sccs: comp :: st1.sccs }
+  } else st1
+}
+
+-- Tarjan's strongly connected components.
+-- Each component is sorted ascending; outer list is sorted by first node.
+export pure func tarjanScc(g: Graph) -> [[NodeId]] ! {}
+ensures { listLen(result) <= nodeCount(g) }
+{
+  let init = {
+    nextIdx: 0,
+    indices: M.empty(),
+    lowlink: M.empty(),
+    onStack: S.empty(),
+    stack: [],
+    sccs: []
+  };
+  let done = foldl(\st v.
+    if M.member(st.indices, v) then st
+    else tarjanStrongConnect(g, v, st), init, nodes(g));
+  sortBy(cmpScc, done.sccs)
+}
+
+type UnionFind = {
+  parent: Map[NodeId, NodeId],
+  rank: Map[NodeId, int]
+}
+
+pure func ufFind(uf: UnionFind, x: NodeId) -> (NodeId, UnionFind) ! {} = {
+  let p = M.getOrElse(uf.parent, x, x);
+  if p == x then (x, uf)
+  else {
+    let (root, uf1) = ufFind(uf, p);
+    (root, { parent: M.insert(uf1.parent, x, root), rank: uf1.rank })
+  }
+}
+
+pure func ufUnion(uf: UnionFind, a: NodeId, b: NodeId) -> (bool, UnionFind) ! {} = {
+  let (ra, uf1) = ufFind(uf, a);
+  let (rb, uf2) = ufFind(uf1, b);
+  if ra == rb then (false, uf2)
+  else {
+    let rankA = M.getOrElse(uf2.rank, ra, 0);
+    let rankB = M.getOrElse(uf2.rank, rb, 0);
+    if rankA < rankB then
+      (true, { parent: M.insert(uf2.parent, ra, rb), rank: uf2.rank })
+    else if rankA > rankB then
+      (true, { parent: M.insert(uf2.parent, rb, ra), rank: uf2.rank })
+    else
+      (true, { parent: M.insert(uf2.parent, rb, ra), rank: M.insert(uf2.rank, ra, rankA + 1) })
+  }
+}
+
+pure func kruskalLoop(es: [Edge], uf: UnionFind, accRev: [Edge], total: float) -> ([Edge], float) ! {} =
+  match es {
+    [] => (listRev(accRev), total),
+    e :: rest =>
+      if e.from == e.to then kruskalLoop(rest, uf, accRev, total)
+      else {
+        let (merged, uf1) = ufUnion(uf, e.from, e.to);
+        if merged then kruskalLoop(rest, uf1, e :: accRev, total + e.weight)
+        else kruskalLoop(rest, uf1, accRev, total)
+      }
+  }
+
+-- Kruskal's minimum spanning tree / forest.
+-- Edges are sorted deterministically by (weight, from, to); self-loops are ignored.
+export pure func kruskalMst(g: Graph) -> ([Edge], float) ! {}
+ensures { match result { (mst, _) => listLen(mst) <= (if nodeCount(g) > 0 then nodeCount(g) - 1 else 0) } }
+{
+  let ns = nodes(g);
+  let initParent = foldl(\m u. M.insert(m, u, u), M.empty(), ns);
+  let initRank = foldl(\m u. M.insert(m, u, 0), M.empty(), ns);
+  let sorted = sortBy(cmpEdge, edges(g));
+  kruskalLoop(sorted, { parent: initParent, rank: initRank }, [], 0.0)
+}
+
+pure func pageRankLoop(
+  g: Graph,
+  ns: [NodeId],
+  nF: float,
+  damping: float,
+  remaining: int,
+  ranks: Map[NodeId, float]
+) -> Map[NodeId, float] ! {} =
+  if remaining <= 0 then ranks
+  else {
+    let dangling = foldl(\acc u.
+      if outDegree(g, u) == 0 then acc + M.getOrElse(ranks, u, 0.0)
+      else acc, 0.0, ns);
+    let base = (1.0 - damping) / nF + damping * dangling / nF;
+    let nextRanks = foldl(\m v. {
+      let incoming = foldl(\acc pair. {
+        let (u, _) = pair;
+        let deg = outDegree(g, u);
+        if deg > 0 then acc + M.getOrElse(ranks, u, 0.0) / intToFloat(deg)
+        else acc
+      }, 0.0, inNeighbors(g, v));
+      M.insert(m, v, base + damping * incoming)
+    }, M.empty(), ns);
+    pageRankLoop(g, ns, nF, damping, remaining - 1, nextRanks)
+  }
+
+-- Iterative PageRank with uniform dangling-node mass redistribution.
+export pure func pageRank(g: Graph, damping: float, iterations: int) -> Map[NodeId, float] ! {}
+ensures { M.size(result) == nodeCount(g) }
+{
+  let ns = nodes(g);
+  let n = listLen(ns);
+  if n == 0 then M.empty()
+  else {
+    let nF = intToFloat(n);
+    let initVal = 1.0 / nF;
+    let initRanks = foldl(\m u. M.insert(m, u, initVal), M.empty(), ns);
+    pageRankLoop(g, ns, nF, damping, if iterations > 0 then iterations else 0, initRanks)
+  }
+}

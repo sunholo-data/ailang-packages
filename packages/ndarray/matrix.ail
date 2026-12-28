@@ -1,0 +1,635 @@
+-- Pure 1D/2D dense Matrix over row-major Array[float].
+--
+-- All functions are pure (! {}) and validate dimensions, bounds, and shapes via Result[_, ShapeError].
+-- Hot numeric loops are tail-recursive over Array[float] using std/array.get and length.
+module sunholo/ndarray/matrix
+
+import std/array (fromList, get as arrGet, length as arrLen, make as arrMake, set as arrSet)
+import std/list (length as listLen)
+import std/math (absFloat, intToFloat, sqrt)
+import std/result (Err, Ok, Result)
+
+export type ShapeError =
+  | InvalidDim(string)
+  | OutOfBounds(string)
+  | ShapeMismatch(string)
+  | RaggedRows(string)
+  | NotSquare(string)
+  | EmptyInput(string)
+  deriving (Eq)
+
+export type Matrix = {
+  rows: int,
+  cols: int,
+  data: Array[float]
+}
+
+-- Scalar shape predicate: both dimensions are non-negative.
+export pure func validDims(rows: int, cols: int) -> bool
+  ensures { result == (rows >= 0 && cols >= 0) }
+{
+  rows >= 0 && cols >= 0
+}
+
+-- Scalar bounds predicate: (r, c) lies in [0, rows) x [0, cols).
+export pure func inBounds(rows: int, cols: int, r: int, c: int) -> bool
+  ensures { result == (r >= 0 && r < rows && c >= 0 && c < cols) }
+{
+  r >= 0 && r < rows && c >= 0 && c < cols
+}
+
+-- Row-major flat offset for a valid (r, c) index.
+export pure func flatIndex(cols: int, r: int, c: int) -> int
+  requires { cols > 0, r >= 0, c >= 0, c < cols }
+  ensures { result >= r * cols, result < (r + 1) * cols }
+{
+  r * cols + c
+}
+
+-- Structural matrix invariant check.
+export pure func isValidMatrix(m: Matrix) -> bool
+  ensures { result == (m.rows >= 0 && m.cols >= 0 && arrLen(m.data) == m.rows * m.cols) }
+{
+  m.rows >= 0 && m.cols >= 0 && arrLen(m.data) == m.rows * m.cols
+}
+
+-- Create a rows x cols matrix filled with val.
+export pure func fill(rows: int, cols: int, val: float) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == rows && m.cols == cols && arrLen(m.data) == rows * cols,
+      Err(_) => rows < 0 || cols < 0
+    }
+  }
+{
+  if rows < 0 || cols < 0 then
+    Err(InvalidDim("matrix dimensions must be non-negative"))
+  else
+    Ok({ rows: rows, cols: cols, data: arrMake(rows * cols, val) })
+}
+
+-- Create a rows x cols matrix of zeros.
+export pure func zeros(rows: int, cols: int) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == rows && m.cols == cols && arrLen(m.data) == rows * cols,
+      Err(_) => rows < 0 || cols < 0
+    }
+  }
+{
+  fill(rows, cols, 0.0)
+}
+
+-- Create a rows x cols matrix of ones.
+export pure func ones(rows: int, cols: int) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == rows && m.cols == cols && arrLen(m.data) == rows * cols,
+      Err(_) => rows < 0 || cols < 0
+    }
+  }
+{
+  fill(rows, cols, 1.0)
+}
+
+pure func eyeLoop(n: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / n
+    let c = idx % n
+    let v = if r == c then 1.0 else 0.0
+    eyeLoop(n, idx - 1, v :: acc)
+  }
+
+-- Create an n x n identity matrix.
+export pure func eye(n: int) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == n && m.cols == n && arrLen(m.data) == n * n,
+      Err(_) => n < 0
+    }
+  }
+{
+  if n < 0 then Err(InvalidDim("identity matrix size must be non-negative"))
+  else if n == 0 then Ok({ rows: 0, cols: 0, data: arrMake(0, 0.0) })
+  else Ok({ rows: n, cols: n, data: fromList(eyeLoop(n, n * n - 1, [])) })
+}
+
+pure func diagLoop(v: Array[float], n: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / n
+    let c = idx % n
+    let x = if r == c then arrGet(v, r) else 0.0
+    diagLoop(v, n, idx - 1, x :: acc)
+  }
+
+-- Construct a square diagonal matrix from a 1D Array[float].
+export pure func diag(v: Array[float]) -> Matrix
+  ensures { result.rows == arrLen(v) && result.cols == arrLen(v) && arrLen(result.data) == arrLen(v) * arrLen(v) }
+{
+  let n = arrLen(v)
+  if n == 0 then { rows: 0, cols: 0, data: arrMake(0, 0.0) }
+  else { rows: n, cols: n, data: fromList(diagLoop(v, n, n * n - 1, [])) }
+}
+
+pure func flattenRows(rows: [[float]], expectedCols: int, accRev: [float]) -> Result[[float], ShapeError] =
+  match rows {
+    [] => Ok(accRev),
+    row :: rest =>
+      if listLen(row) != expectedCols then
+        Err(RaggedRows("all rows must have equal length"))
+      else
+        flattenRows(rest, expectedCols, pushRev(row, accRev))
+  }
+
+pure func pushRev(xs: [float], acc: [float]) -> [float] =
+  match xs {
+    [] => acc,
+    h :: t => pushRev(t, h :: acc)
+  }
+
+pure func revList(xs: [float], acc: [float]) -> [float] =
+  match xs {
+    [] => acc,
+    h :: t => revList(t, h :: acc)
+  }
+
+-- Construct a Matrix from a list of rows, rejecting ragged inputs.
+export pure func fromRows(rows: [[float]]) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == listLen(rows) && arrLen(m.data) == m.rows * m.cols,
+      Err(_) => listLen(rows) > 0
+    }
+  }
+{
+  match rows {
+    [] => Ok({ rows: 0, cols: 0, data: arrMake(0, 0.0) }),
+    first :: _ => {
+      let c = listLen(first)
+      let r = listLen(rows)
+      match flattenRows(rows, c, []) {
+        Err(e) => Err(e),
+        Ok(revData) => Ok({ rows: r, cols: c, data: fromList(revList(revData, [])) })
+      }
+    }
+  }
+}
+
+pure func sliceRowToList(data: Array[float], base: int, c: int, acc: [float]) -> [float] =
+  if c < 0 then acc
+  else sliceRowToList(data, base, c - 1, arrGet(data, base + c) :: acc)
+
+pure func toRowsLoop(data: Array[float], cols: int, r: int, acc: [[float]]) -> [[float]] =
+  if r < 0 then acc
+  else {
+    let rowList = sliceRowToList(data, r * cols, cols - 1, [])
+    toRowsLoop(data, cols, r - 1, rowList :: acc)
+  }
+
+-- Convert a Matrix into a list of row lists.
+export pure func toRows(m: Matrix) -> [[float]]
+  ensures { listLen(result) == m.rows }
+{
+  toRowsLoop(m.data, m.cols, m.rows - 1, [])
+}
+
+-- Wrap a flat row-major Array[float] as a rows x cols Matrix.
+export pure func fromFlat(rows: int, cols: int, data: Array[float]) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == rows && m.cols == cols && arrLen(m.data) == rows * cols,
+      Err(_) => rows < 0 || cols < 0 || rows * cols != arrLen(data)
+    }
+  }
+{
+  if rows < 0 || cols < 0 then
+    Err(InvalidDim("matrix dimensions must be non-negative"))
+  else if rows * cols != arrLen(data) then
+    Err(ShapeMismatch("flat array length does not match rows * cols"))
+  else
+    Ok({ rows: rows, cols: cols, data: data })
+}
+
+-- Safe element read at (r, c).
+export pure func get(m: Matrix, r: int, c: int) -> Result[float, ShapeError]
+  ensures {
+    match result {
+      Ok(_) => r >= 0 && r < m.rows && c >= 0 && c < m.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if !inBounds(m.rows, m.cols, r, c) then
+    Err(OutOfBounds("index out of bounds"))
+  else
+    Ok(arrGet(m.data, flatIndex(m.cols, r, c)))
+}
+
+-- Immutable element update at (r, c), returning a new Matrix.
+export pure func set(m: Matrix, r: int, c: int, val: float) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(res) => res.rows == m.rows && res.cols == m.cols && r >= 0 && r < m.rows && c >= 0 && c < m.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if !inBounds(m.rows, m.cols, r, c) then
+    Err(OutOfBounds("index out of bounds"))
+  else
+    Ok({ rows: m.rows, cols: m.cols, data: arrSet(m.data, flatIndex(m.cols, r, c), val) })
+}
+
+-- Extract row r as an Array[float].
+export pure func row(m: Matrix, r: int) -> Result[Array[float], ShapeError]
+  ensures {
+    match result {
+      Ok(v) => arrLen(v) == m.cols && r >= 0 && r < m.rows,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if r < 0 || r >= m.rows then
+    Err(OutOfBounds("row index out of bounds"))
+  else
+    Ok(fromList(sliceRowToList(m.data, r * m.cols, m.cols - 1, [])))
+}
+
+pure func colLoop(data: Array[float], cols: int, c: int, r: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else colLoop(data, cols, c, r - 1, arrGet(data, r * cols + c) :: acc)
+
+-- Extract column c as an Array[float].
+export pure func col(m: Matrix, c: int) -> Result[Array[float], ShapeError]
+  ensures {
+    match result {
+      Ok(v) => arrLen(v) == m.rows && c >= 0 && c < m.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if c < 0 || c >= m.cols then
+    Err(OutOfBounds("column index out of bounds"))
+  else
+    Ok(fromList(colLoop(m.data, m.cols, c, m.rows - 1, [])))
+}
+
+pure func sliceLoop(data: Array[float], cols: int, r0: int, c0: int, c1: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < r0 then acc
+  else if c < c0 then sliceLoop(data, cols, r0, c0, c1, r - 1, c1 - 1, acc)
+  else sliceLoop(data, cols, r0, c0, c1, r, c - 1, arrGet(data, r * cols + c) :: acc)
+
+-- Extract half-open submatrix [r0, r1) x [c0, c1).
+export pure func slice(m: Matrix, r0: int, r1: int, c0: int, c1: int) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(sub) => sub.rows == r1 - r0 && sub.cols == c1 - c0 && arrLen(sub.data) == (r1 - r0) * (c1 - c0),
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if r0 < 0 || r1 < r0 || r1 > m.rows || c0 < 0 || c1 < c0 || c1 > m.cols then
+    Err(OutOfBounds("slice bounds out of range"))
+  else {
+    let nr = r1 - r0
+    let nc = c1 - c0
+    if nr == 0 || nc == 0 then
+      Ok({ rows: nr, cols: nc, data: arrMake(0, 0.0) })
+    else
+      Ok({ rows: nr, cols: nc, data: fromList(sliceLoop(m.data, m.cols, r0, c0, c1, r1 - 1, c1 - 1, [])) })
+  }
+}
+
+-- Reshape a Matrix without copying data if newRows * newCols == rows * cols.
+export pure func reshape(m: Matrix, newRows: int, newCols: int) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(res) => res.rows == newRows && res.cols == newCols && arrLen(res.data) == arrLen(m.data),
+      Err(_) => newRows < 0 || newCols < 0 || newRows * newCols != arrLen(m.data)
+    }
+  }
+{
+  if newRows < 0 || newCols < 0 then
+    Err(InvalidDim("reshape dimensions must be non-negative"))
+  else if newRows * newCols != arrLen(m.data) then
+    Err(ShapeMismatch("reshape element count must match original matrix"))
+  else
+    Ok({ rows: newRows, cols: newCols, data: m.data })
+}
+
+pure func transposeLoop(data: Array[float], rows: int, cols: int, r: int, c: int, acc: [float]) -> [float] =
+  if c < 0 then acc
+  else if r < 0 then transposeLoop(data, rows, cols, rows - 1, c - 1, acc)
+  else transposeLoop(data, rows, cols, r - 1, c, arrGet(data, r * cols + c) :: acc)
+
+-- Matrix transpose: swaps rows and cols.
+export pure func transpose(m: Matrix) -> Matrix
+  ensures { result.rows == m.cols && result.cols == m.rows && arrLen(result.data) == arrLen(m.data) }
+{
+  if m.rows == 0 || m.cols == 0 then
+    { rows: m.cols, cols: m.rows, data: arrMake(0, 0.0) }
+  else
+    { rows: m.cols, cols: m.rows, data: fromList(transposeLoop(m.data, m.rows, m.cols, m.rows - 1, m.cols - 1, [])) }
+}
+
+pure func binOpAddLoop(a: Array[float], b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else binOpAddLoop(a, b, i - 1, (arrGet(a, i) + arrGet(b, i)) :: acc)
+
+pure func binOpSubLoop(a: Array[float], b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else binOpSubLoop(a, b, i - 1, (arrGet(a, i) - arrGet(b, i)) :: acc)
+
+pure func binOpMulLoop(a: Array[float], b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else binOpMulLoop(a, b, i - 1, (arrGet(a, i) * arrGet(b, i)) :: acc)
+
+-- Elementwise addition of two identically shaped matrices.
+export pure func add(a: Matrix, b: Matrix) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == a.rows && m.cols == a.cols && a.rows == b.rows && a.cols == b.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isValidMatrix(b) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if a.rows != b.rows || a.cols != b.cols then
+    Err(ShapeMismatch("matrix shapes must match for add"))
+  else
+    Ok({ rows: a.rows, cols: a.cols, data: fromList(binOpAddLoop(a.data, b.data, arrLen(a.data) - 1, [])) })
+}
+
+-- Elementwise subtraction a - b of two identically shaped matrices.
+export pure func sub(a: Matrix, b: Matrix) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == a.rows && m.cols == a.cols && a.rows == b.rows && a.cols == b.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isValidMatrix(b) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if a.rows != b.rows || a.cols != b.cols then
+    Err(ShapeMismatch("matrix shapes must match for sub"))
+  else
+    Ok({ rows: a.rows, cols: a.cols, data: fromList(binOpSubLoop(a.data, b.data, arrLen(a.data) - 1, [])) })
+}
+
+-- Hadamard (elementwise) product of two identically shaped matrices.
+export pure func mulElem(a: Matrix, b: Matrix) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == a.rows && m.cols == a.cols && a.rows == b.rows && a.cols == b.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isValidMatrix(b) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if a.rows != b.rows || a.cols != b.cols then
+    Err(ShapeMismatch("matrix shapes must match for mulElem"))
+  else
+    Ok({ rows: a.rows, cols: a.cols, data: fromList(binOpMulLoop(a.data, b.data, arrLen(a.data) - 1, [])) })
+}
+
+pure func scaleLoop(s: float, a: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else scaleLoop(s, a, i - 1, (s * arrGet(a, i)) :: acc)
+
+-- Multiply every element of m by scalar s.
+export pure func scale(s: float, m: Matrix) -> Matrix
+  ensures { result.rows == m.rows && result.cols == m.cols && arrLen(result.data) == arrLen(m.data) }
+{
+  { rows: m.rows, cols: m.cols, data: fromList(scaleLoop(s, m.data, arrLen(m.data) - 1, [])) }
+}
+
+pure func dotLoop(a: Array[float], b: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else dotLoop(a, b, i + 1, n, acc + arrGet(a, i) * arrGet(b, i))
+
+-- Inner (dot) product of two equal-length 1D Array[float] vectors.
+export pure func dot(a: Array[float], b: Array[float]) -> Result[float, ShapeError]
+  ensures {
+    match result {
+      Ok(_) => arrLen(a) == arrLen(b),
+      Err(_) => arrLen(a) != arrLen(b)
+    }
+  }
+{
+  let n = arrLen(a)
+  if n != arrLen(b) then
+    Err(ShapeMismatch("dot product vector lengths must match"))
+  else
+    Ok(dotLoop(a, b, 0, n, 0.0))
+}
+
+pure func rowDotLoop(data: Array[float], rowBase: int, v: Array[float], k: int, cols: int, acc: float) -> float =
+  if k >= cols then acc
+  else rowDotLoop(data, rowBase, v, k + 1, cols, acc + arrGet(data, rowBase + k) * arrGet(v, k))
+
+pure func matvecLoop(data: Array[float], cols: int, v: Array[float], r: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else {
+    let val = rowDotLoop(data, r * cols, v, 0, cols, 0.0)
+    matvecLoop(data, cols, v, r - 1, val :: acc)
+  }
+
+-- Matrix-vector product m * v.
+export pure func matvec(m: Matrix, v: Array[float]) -> Result[Array[float], ShapeError]
+  ensures {
+    match result {
+      Ok(res) => arrLen(res) == m.rows && m.cols == arrLen(v),
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if m.cols != arrLen(v) then
+    Err(ShapeMismatch("matrix columns must match vector length"))
+  else
+    Ok(fromList(matvecLoop(m.data, m.cols, v, m.rows - 1, [])))
+}
+
+pure func innerProdCell(a: Array[float], aBase: int, b: Array[float], bCols: int, c: int, k: int, innerDim: int, acc: float) -> float =
+  if k >= innerDim then acc
+  else innerProdCell(a, aBase, b, bCols, c, k + 1, innerDim, acc + arrGet(a, aBase + k) * arrGet(b, k * bCols + c))
+
+pure func matmulLoop(a: Array[float], b: Array[float], innerDim: int, bCols: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then matmulLoop(a, b, innerDim, bCols, r - 1, bCols - 1, acc)
+  else {
+    let cell = innerProdCell(a, r * innerDim, b, bCols, c, 0, innerDim, 0.0)
+    matmulLoop(a, b, innerDim, bCols, r, c - 1, cell :: acc)
+  }
+
+-- Dense matrix multiplication a * b.
+export pure func matmul(a: Matrix, b: Matrix) -> Result[Matrix, ShapeError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == a.rows && m.cols == b.cols && arrLen(m.data) == a.rows * b.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isValidMatrix(b) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if a.cols != b.rows then
+    Err(ShapeMismatch("inner dimensions must match for matmul"))
+  else if a.rows == 0 || b.cols == 0 then
+    Ok({ rows: a.rows, cols: b.cols, data: arrMake(0, 0.0) })
+  else
+    Ok({
+      rows: a.rows,
+      cols: b.cols,
+      data: fromList(matmulLoop(a.data, b.data, a.cols, b.cols, a.rows - 1, b.cols - 1, []))
+    })
+}
+
+pure func traceLoop(data: Array[float], n: int, i: int, acc: float) -> float =
+  if i >= n then acc
+  else traceLoop(data, n, i + 1, acc + arrGet(data, i * n + i))
+
+-- Sum of main diagonal elements of a square matrix.
+export pure func trace(m: Matrix) -> Result[float, ShapeError]
+  ensures {
+    match result {
+      Ok(_) => m.rows == m.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if m.rows != m.cols then
+    Err(NotSquare("trace requires a square matrix"))
+  else
+    Ok(traceLoop(m.data, m.rows, 0, 0.0))
+}
+
+pure func maxAbsLoop(data: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let a = absFloat(arrGet(data, i))
+    maxAbsLoop(data, i + 1, n, if a > best then a else best)
+  }
+
+pure func scaledSumSqLoop(data: Array[float], scaleInv: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let s = arrGet(data, i) * scaleInv
+    scaledSumSqLoop(data, scaleInv, i + 1, n, acc + s * s)
+  }
+
+-- Overflow- and underflow-safe Frobenius norm via two-pass max-abs scaling.
+export pure func frobeniusNorm(m: Matrix) -> float
+  ensures { result >= 0.0 }
+{
+  let n = arrLen(m.data)
+  if n == 0 then 0.0
+  else {
+    let mx = maxAbsLoop(m.data, 0, n, 0.0)
+    if mx == 0.0 then 0.0
+    else mx * sqrt(scaledSumSqLoop(m.data, 1.0 / mx, 0, n, 0.0))
+  }
+}
+
+pure func rowSumCell(data: Array[float], base: int, k: int, cols: int, acc: float) -> float =
+  if k >= cols then acc
+  else rowSumCell(data, base, k + 1, cols, acc + arrGet(data, base + k))
+
+pure func rowSumsLoop(data: Array[float], cols: int, r: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else rowSumsLoop(data, cols, r - 1, rowSumCell(data, r * cols, 0, cols, 0.0) :: acc)
+
+-- Sum of elements in each row.
+export pure func rowSums(m: Matrix) -> Array[float]
+  ensures { arrLen(result) == m.rows }
+{
+  fromList(rowSumsLoop(m.data, m.cols, m.rows - 1, []))
+}
+
+pure func colSumCell(data: Array[float], cols: int, c: int, r: int, rows: int, acc: float) -> float =
+  if r >= rows then acc
+  else colSumCell(data, cols, c, r + 1, rows, acc + arrGet(data, r * cols + c))
+
+pure func colSumsLoop(data: Array[float], rows: int, cols: int, c: int, acc: [float]) -> [float] =
+  if c < 0 then acc
+  else colSumsLoop(data, rows, cols, c - 1, colSumCell(data, cols, c, 0, rows, 0.0) :: acc)
+
+-- Sum of elements in each column.
+export pure func colSums(m: Matrix) -> Array[float]
+  ensures { arrLen(result) == m.cols }
+{
+  fromList(colSumsLoop(m.data, m.rows, m.cols, m.cols - 1, []))
+}
+
+pure func divArrayLoop(xs: Array[float], denom: float, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else divArrayLoop(xs, denom, i - 1, (arrGet(xs, i) / denom) :: acc)
+
+-- Mean of elements in each row; Err(EmptyInput) when cols == 0.
+export pure func rowMeans(m: Matrix) -> Result[Array[float], ShapeError]
+  ensures {
+    match result {
+      Ok(res) => arrLen(res) == m.rows && m.cols > 0,
+      Err(_) => m.cols <= 0 || !isValidMatrix(m)
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if m.cols == 0 then
+    Err(EmptyInput("cannot compute row means with zero columns"))
+  else
+    Ok(fromList(divArrayLoop(rowSums(m), intToFloat(m.cols), m.rows - 1, [])))
+}
+
+-- Mean of elements in each column; Err(EmptyInput) when rows == 0.
+export pure func colMeans(m: Matrix) -> Result[Array[float], ShapeError]
+  ensures {
+    match result {
+      Ok(res) => arrLen(res) == m.cols && m.rows > 0,
+      Err(_) => m.rows <= 0 || !isValidMatrix(m)
+    }
+  }
+{
+  if !isValidMatrix(m) then
+    Err(ShapeMismatch("matrix data length does not match rows * cols"))
+  else if m.rows == 0 then
+    Err(EmptyInput("cannot compute column means with zero rows"))
+  else
+    Ok(fromList(divArrayLoop(colSums(m), intToFloat(m.rows), m.cols - 1, [])))
+}
+
+pure func outerLoop(a: Array[float], b: Array[float], bLen: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then outerLoop(a, b, bLen, r - 1, bLen - 1, acc)
+  else outerLoop(a, b, bLen, r, c - 1, (arrGet(a, r) * arrGet(b, c)) :: acc)
+
+-- Outer product a * b^T producing a length(a) x length(b) Matrix.
+export pure func outer(a: Array[float], b: Array[float]) -> Matrix
+  ensures { result.rows == arrLen(a) && result.cols == arrLen(b) && arrLen(result.data) == arrLen(a) * arrLen(b) }
+{
+  let m = arrLen(a)
+  let n = arrLen(b)
+  if m == 0 || n == 0 then
+    { rows: m, cols: n, data: arrMake(0, 0.0) }
+  else
+    { rows: m, cols: n, data: fromList(outerLoop(a, b, n, m - 1, n - 1, [])) }
+}

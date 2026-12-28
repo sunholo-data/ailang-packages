@@ -1,0 +1,644 @@
+module sunholo/table_verbs/verbs
+
+import std/array as Array
+import std/list as List
+import std/map as Map
+import std/math (intToFloat, isNaN)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (compare as strCmp, floatToStr, intToStr, join, length as strLen)
+import pkg/sunholo/table_core/types (
+  ColType, TInt, TFloat, TStr, TBool,
+  CellValue, VInt, VFloat, VStr, VBool, VNull,
+  Column, ColInt, ColFloat, ColStr, ColBool,
+  NamedColumn, Table,
+  TableError, DuplicateColumn, ColumnNotFound, TypeMismatch, SchemaMismatch,
+  colType, colTypeName, colLength, colCellAt
+)
+import pkg/sunholo/table_core/table (
+  empty, fromColumns, rowCount, colCount, colNames, hasColumn,
+  getColumn, takeRows, addColumn, replaceColumn, isValidTable, toRows
+)
+
+-- Sort specification for one column in arrange. VNull always sorts last.
+export type SortKey = { col: string, descending: bool }
+
+-- Aggregation operation supported by summarize.
+export type AggOp =
+  | AggCount
+  | AggSum
+  | AggMean
+  | AggMin
+  | AggMax
+  deriving (Eq)
+
+-- Single aggregation column specification.
+-- For AggCount, col == "" or col == "*" counts all rows in the group; otherwise counts non-nulls in col.
+export type AggSpec = { outCol: string, op: AggOp, col: string }
+
+-- Grouped table preserving first-seen group order and backing row indices.
+export type TableGroups = {
+  table: Table,
+  keyCols: [string],
+  groups: [([CellValue], [int])]
+}
+
+-- Canonical collision-free string key for a CellValue.
+export pure func cellKey(c: CellValue) -> string ! {}
+ensures { strLen(result) >= 1 }
+{
+  match c {
+    VNull => "N",
+    VInt(i) => "I:${intToStr(i)}",
+    VFloat(f) =>
+      if isNaN(f) then "F:NaN"
+      else if f == 0.0 then "F:0"
+      else "F:${floatToStr(f)}",
+    VStr(s) => "S:${intToStr(strLen(s))}:${s}",
+    VBool(b) => if b then "B:1" else "B:0"
+  }
+}
+
+-- Canonical collision-free composite key for a list of CellValues.
+export pure func rowKey(cells: [CellValue]) -> string ! {}
+ensures { (List.length(cells) == 0) == (result == "") }
+{
+  join("\x1f", List.map(cellKey, cells))
+}
+
+pure func compareNonNull(a: CellValue, b: CellValue) -> int ! {} {
+  match (a, b) {
+    (VInt(x), VInt(y)) => if x < y then -1 else if x > y then 1 else 0,
+    (VFloat(x), VFloat(y)) =>
+      if isNaN(x) && isNaN(y) then 0
+      else if isNaN(x) then 1
+      else if isNaN(y) then -1
+      else if x < y then -1 else if x > y then 1 else 0,
+    (VInt(x), VFloat(y)) =>
+      let fx = intToFloat(x);
+      if isNaN(y) then -1 else if fx < y then -1 else if fx > y then 1 else 0,
+    (VFloat(x), VInt(y)) =>
+      let fy = intToFloat(y);
+      if isNaN(x) then 1 else if x < fy then -1 else if x > fy then 1 else 0,
+    (VStr(x), VStr(y)) => strCmp(x, y),
+    (VBool(x), VBool(y)) =>
+      if x == y then 0 else if x then 1 else -1,
+    _ => strCmp(cellKey(a), cellKey(b))
+  }
+}
+
+-- Deterministic cell comparator (-1, 0, +1). VNull always sorts LAST regardless of descending.
+export pure func compareCells(a: CellValue, b: CellValue, descending: bool) -> int ! {}
+ensures { result >= -1 && result <= 1 }
+{
+  match (a, b) {
+    (VNull, VNull) => 0,
+    (VNull, _) => 1,
+    (_, VNull) => -1,
+    _ =>
+      let c = compareNonNull(a, b);
+      if descending then 0 - c else c
+  }
+}
+
+-- Collect validated NamedColumns in requested order, rejecting missing or duplicate names.
+pure func selectAcc(
+  t: Table,
+  cols: [string],
+  seen: Map[string, bool],
+  acc: [NamedColumn]
+) -> Result[list[NamedColumn], TableError] ! {} {
+  match cols {
+    [] => Ok(List.reverse(acc)),
+    name :: rest =>
+      if Map.member(seen, name) then
+        Err(DuplicateColumn(name))
+      else
+        match getColumn(t, name) {
+          Err(e) => Err(e),
+          Ok(col) =>
+            selectAcc(t, rest, Map.insert(seen, name, true), { name: name, col: col } :: acc)
+        }
+  }
+}
+
+-- Select columns in the specified order. Fails if any column is missing or duplicated.
+-- Named selectCols because `select` is a reserved keyword in AILANG.
+export pure func selectCols(t: Table, cols: [string]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == List.length(cols) && isValidTable(out)
+  }
+}
+{
+  if List.length(cols) == 0 then
+    Ok(empty())
+  else
+    match selectAcc(t, cols, Map.empty(), []) {
+      Err(e) => Err(e),
+      Ok(ncs) => fromColumns(ncs)
+    }
+}
+
+pure func validateColsExist(t: Table, cols: [string]) -> Option[TableError] ! {} {
+  match cols {
+    [] => None,
+    c :: rest =>
+      if hasColumn(t, c) then validateColsExist(t, rest)
+      else Some(ColumnNotFound(c))
+  }
+}
+
+-- Drop the specified columns. Fails if any requested column does not exist.
+export pure func drop(t: Table, cols: [string]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) <= colCount(t) && isValidTable(out)
+  }
+}
+{
+  match validateColsExist(t, cols) {
+    Some(e) => Err(e),
+    None =>
+      let dropSet = Map.fromList(List.map(\c. (c, true), cols));
+      let keep = List.filter(\c. !Map.member(dropSet, c), colNames(t));
+      selectCols(t, keep)
+  }
+}
+
+-- Filter rows using a predicate over each row's [CellValue] in column order.
+export pure func filterRows(t: Table, pred: ([CellValue] -> bool)) -> Table ! {}
+ensures { colCount(result) == colCount(t) && rowCount(result) <= rowCount(t) && isValidTable(result) }
+{
+  let keep = List.foldl(
+    \acc pair. match pair {
+      (idx, row) => if pred(row) then idx :: acc else acc
+    },
+    [],
+    List.enumerate(toRows(t))
+  );
+  match takeRows(t, List.reverse(keep)) {
+    Ok(out) => out,
+    Err(_) => empty()
+  }
+}
+
+-- Filter rows using a predicate over a single named column.
+export pure func filterRowsBy(
+  t: Table,
+  colName: string,
+  pred: (CellValue -> bool)
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => !hasColumn(t, colName),
+    Ok(out) => colCount(out) == colCount(t) && rowCount(out) <= rowCount(t) && isValidTable(out)
+  }
+}
+{
+  match getColumn(t, colName) {
+    Err(e) => Err(e),
+    Ok(col) =>
+      let nrows = rowCount(t);
+      let keep = List.foldl(
+        \acc i. match colCellAt(col, i) {
+          Some(v) => if pred(v) then i :: acc else acc,
+          None => acc
+        },
+        [],
+        List.range(0, nrows)
+      );
+      takeRows(t, List.reverse(keep))
+  }
+}
+
+-- Filter rows using a predicate over a column-name -> CellValue map.
+export pure func filterRowsMap(t: Table, pred: (Map[string, CellValue] -> bool)) -> Table ! {}
+ensures { colCount(result) == colCount(t) && rowCount(result) <= rowCount(t) && isValidTable(result) }
+{
+  let names = colNames(t);
+  filterRows(t, \row. pred(Map.fromList(List.zipWith(\n v. (n, v), names, row))))
+}
+
+pure func buildValidatedColumn(
+  name: string,
+  ct: ColType,
+  values: [CellValue],
+  rowIdx: int
+) -> Option[TableError] ! {} {
+  match values {
+    [] => None,
+    c :: rest =>
+      let ok = match (ct, c) {
+        (_, VNull) => true,
+        (TInt, VInt(_)) => true,
+        (TFloat, VFloat(_)) => true,
+        (TStr, VStr(_)) => true,
+        (TBool, VBool(_)) => true,
+        _ => false
+      };
+      if ok then buildValidatedColumn(name, ct, rest, rowIdx + 1)
+      else Some(TypeMismatch(name, rowIdx, ct, c))
+  }
+}
+
+pure func cellsToColumn(ct: ColType, values: [CellValue]) -> Column ! {} {
+  match ct {
+    TInt => ColInt(Array.fromList(List.map(\c. match c { VInt(v) => Some(v), _ => None }, values))),
+    TFloat => ColFloat(Array.fromList(List.map(\c. match c { VFloat(v) => Some(v), _ => None }, values))),
+    TStr => ColStr(Array.fromList(List.map(\c. match c { VStr(v) => Some(v), _ => None }, values))),
+    TBool => ColBool(Array.fromList(List.map(\c. match c { VBool(v) => Some(v), _ => None }, values)))
+  }
+}
+
+-- Add or replace a column by evaluating f on each row's CellValue list.
+-- Fails with TypeMismatch if any returned cell does not match ct (VNull is always allowed).
+export pure func mutate(
+  t: Table,
+  name: string,
+  ct: ColType,
+  f: ([CellValue] -> CellValue)
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) =>
+      hasColumn(out, name) &&
+      rowCount(out) == rowCount(t) &&
+      isValidTable(out)
+  }
+}
+{
+  let vals = List.map(f, toRows(t));
+  match buildValidatedColumn(name, ct, vals, 0) {
+    Some(e) => Err(e),
+    None =>
+      let col = cellsToColumn(ct, vals);
+      if hasColumn(t, name) then
+        replaceColumn(t, name, col)
+      else
+        addColumn(t, { name: name, col: col })
+  }
+}
+
+pure func validateSortKeys(t: Table, keys: [SortKey]) -> Option[TableError] ! {} {
+  match keys {
+    [] => None,
+    k :: rest =>
+      if hasColumn(t, k.col) then validateSortKeys(t, rest)
+      else Some(ColumnNotFound(k.col))
+  }
+}
+
+pure func compareBySpecs(
+  specs: [(Column, bool)],
+  idxA: int,
+  idxB: int
+) -> int ! {} {
+  match specs {
+    [] => if idxA < idxB then -1 else if idxA > idxB then 1 else 0,
+    spec :: rest =>
+      match spec {
+        (col, desc) =>
+          let ca = match colCellAt(col, idxA) { Some(v) => v, None => VNull };
+          let cb = match colCellAt(col, idxB) { Some(v) => v, None => VNull };
+          let c = compareCells(ca, cb, desc);
+          if c != 0 then c else compareBySpecs(rest, idxA, idxB)
+      }
+  }
+}
+
+-- Sort rows stably by one or more SortKeys. VNull always sorts last.
+export pure func arrange(t: Table, keys: [SortKey]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) == rowCount(t) && colCount(out) == colCount(t) && isValidTable(out)
+  }
+}
+{
+  match validateSortKeys(t, keys) {
+    Some(e) => Err(e),
+    None =>
+      if List.length(keys) == 0 || rowCount(t) <= 1 then
+        Ok(t)
+      else
+        let specs = List.map(
+          \k. match getColumn(t, k.col) {
+            Ok(col) => (col, k.descending),
+            Err(_) => (ColInt(Array.empty()), false)
+          },
+          keys
+        );
+        let sorted = List.sortBy(\a b. compareBySpecs(specs, a, b), List.range(0, rowCount(t)));
+        takeRows(t, sorted)
+  }
+}
+
+pure func extractKeyCols(t: Table, cols: [string]) -> Result[list[Column], TableError] ! {} {
+  extractKeyColsAcc(t, cols, [])
+}
+
+pure func extractKeyColsAcc(
+  t: Table,
+  cols: [string],
+  acc: [Column]
+) -> Result[list[Column], TableError] ! {} {
+  match cols {
+    [] => Ok(List.reverse(acc)),
+    name :: rest =>
+      match getColumn(t, name) {
+        Err(e) => Err(e),
+        Ok(c) => extractKeyColsAcc(t, rest, c :: acc)
+      }
+  }
+}
+
+pure func rowKeyAt(cols: [Column], idx: int) -> [CellValue] ! {} {
+  List.map(\c. match colCellAt(c, idx) { Some(v) => v, None => VNull }, cols)
+}
+
+pure func distinctAcc(
+  cols: [Column],
+  idx: int,
+  nrows: int,
+  seen: Map[string, bool],
+  acc: [int]
+) -> [int] ! {} {
+  if idx >= nrows then List.reverse(acc)
+  else
+    let k = rowKey(rowKeyAt(cols, idx));
+    if Map.member(seen, k) then
+      distinctAcc(cols, idx + 1, nrows, seen, acc)
+    else
+      distinctAcc(cols, idx + 1, nrows, Map.insert(seen, k, true), idx :: acc)
+}
+
+-- Keep the first row for each distinct tuple across cols (all columns if cols is empty).
+export pure func distinct(t: Table, cols: [string]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(t) && rowCount(out) <= rowCount(t) && isValidTable(out)
+  }
+}
+{
+  let effCols = if List.length(cols) == 0 then colNames(t) else cols;
+  if List.length(effCols) == 0 then
+    Ok(t)
+  else
+    match extractKeyCols(t, effCols) {
+      Err(e) => Err(e),
+      Ok(keyCols) =>
+        let keep = distinctAcc(keyCols, 0, rowCount(t), Map.empty(), []);
+        takeRows(t, keep)
+    }
+}
+
+-- Group rows by keyCols, preserving first-seen group order and within-group row order.
+export pure func groupBy(t: Table, keyCols: [string]) -> Result[TableGroups, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(g) => g.keyCols == keyCols && rowCount(g.table) == rowCount(t)
+  }
+}
+{
+  match validateColsExist(t, keyCols) {
+    Some(e) => Err(e),
+    None =>
+      if List.length(keyCols) == 0 then
+        let allIdx = List.range(0, rowCount(t));
+        Ok({ table: t, keyCols: [], groups: if rowCount(t) == 0 then [] else [([], allIdx)] })
+      else
+        match extractKeyCols(t, keyCols) {
+          Err(e) => Err(e),
+          Ok(kCols) =>
+            let state = List.foldl(
+              \st idx. match st {
+                (order, valsMap, idxMap) =>
+                  let kv = rowKeyAt(kCols, idx) in
+                  let ks = rowKey(kv) in
+                  match Map.lookup(idxMap, ks) {
+                    Some(prev) => (order, valsMap, Map.insert(idxMap, ks, idx :: prev)),
+                    None => (ks :: order, Map.insert(valsMap, ks, kv), Map.insert(idxMap, ks, [idx]))
+                  }
+              },
+              ([], Map.empty(), Map.empty()),
+              List.range(0, rowCount(t))
+            );
+            match state {
+              (orderRev, valsMap, idxMap) =>
+                let groups = List.map(
+                  \ks.
+                    let kv = Map.getOrElse(valsMap, ks, []) in
+                    let idxs = List.reverse(Map.getOrElse(idxMap, ks, [])) in
+                    (kv, idxs),
+                  List.reverse(orderRev)
+                );
+                Ok({ table: t, keyCols: keyCols, groups: groups })
+            }
+        }
+  }
+}
+
+pure func numericVal(c: CellValue) -> Option[float] ! {} {
+  match c {
+    VInt(i) => Some(intToFloat(i)),
+    VFloat(f) => Some(f),
+    _ => None
+  }
+}
+
+pure func aggCountValues(col: Column, idxs: [int]) -> CellValue ! {} {
+  let n = List.foldl(
+    \acc i. match colCellAt(col, i) {
+      Some(VNull) => acc,
+      Some(_) => acc + 1,
+      None => acc
+    },
+    0,
+    idxs
+  );
+  VInt(n)
+}
+
+pure func aggSumValues(col: Column, idxs: [int]) -> CellValue ! {} {
+  let s = List.foldl(
+    \acc i. match colCellAt(col, i) {
+      Some(v) => match numericVal(v) { Some(f) => acc + f, None => acc },
+      None => acc
+    },
+    0.0,
+    idxs
+  );
+  VFloat(s)
+}
+
+pure func aggMeanValues(col: Column, idxs: [int]) -> CellValue ! {} {
+  let res = List.foldl(
+    \st i. match st {
+      (sum, cnt) => match colCellAt(col, i) {
+        Some(v) => match numericVal(v) {
+          Some(f) => (sum + f, cnt + 1),
+          None => st
+        },
+        None => st
+      }
+    },
+    (0.0, 0),
+    idxs
+  );
+  match res {
+    (sum, cnt) => if cnt == 0 then VNull else VFloat(sum / intToFloat(cnt))
+  }
+}
+
+pure func aggExtremeValues(col: Column, idxs: [int], isMax: bool) -> CellValue ! {} {
+  List.foldl(
+    \best i. match colCellAt(col, i) {
+      Some(VNull) => best,
+      Some(v) => match best {
+        VNull => v,
+        cur =>
+          let c = compareNonNull(v, cur);
+          if isMax then (if c > 0 then v else cur)
+          else (if c < 0 then v else cur)
+      },
+      None => best
+    },
+    VNull,
+    idxs
+  )
+}
+
+pure func aggOutputType(t: Table, spec: AggSpec) -> Result[ColType, TableError] ! {} {
+  match spec.op {
+    AggCount =>
+      if spec.col == "" || spec.col == "*" || hasColumn(t, spec.col) then Ok(TInt)
+      else Err(ColumnNotFound(spec.col)),
+    AggSum =>
+      match getColumn(t, spec.col) {
+        Err(e) => Err(e),
+        Ok(c) => match colType(c) {
+          TInt => Ok(TFloat),
+          TFloat => Ok(TFloat),
+          other => Err(SchemaMismatch("AggSum requires numeric column '${spec.col}', got ${colTypeName(other)}"))
+        }
+      },
+    AggMean =>
+      match getColumn(t, spec.col) {
+        Err(e) => Err(e),
+        Ok(c) => match colType(c) {
+          TInt => Ok(TFloat),
+          TFloat => Ok(TFloat),
+          other => Err(SchemaMismatch("AggMean requires numeric column '${spec.col}', got ${colTypeName(other)}"))
+        }
+      },
+    AggMin =>
+      match getColumn(t, spec.col) {
+        Err(e) => Err(e),
+        Ok(c) => Ok(colType(c))
+      },
+    AggMax =>
+      match getColumn(t, spec.col) {
+        Err(e) => Err(e),
+        Ok(c) => Ok(colType(c))
+      }
+  }
+}
+
+pure func buildAggColumn(
+  t: Table,
+  groups: [([CellValue], [int])],
+  spec: AggSpec
+) -> Result[NamedColumn, TableError] ! {} {
+  match aggOutputType(t, spec) {
+    Err(e) => Err(e),
+    Ok(outType) =>
+      let values = match spec.op {
+        AggCount =>
+          if spec.col == "" || spec.col == "*" then
+            List.map(\gr. match gr { (_, idxs) => VInt(List.length(idxs)) }, groups)
+          else
+            match getColumn(t, spec.col) {
+              Ok(col) => List.map(\gr. match gr { (_, idxs) => aggCountValues(col, idxs) }, groups),
+              Err(_) => []
+            },
+        AggSum =>
+          match getColumn(t, spec.col) {
+            Ok(col) => List.map(\gr. match gr { (_, idxs) => aggSumValues(col, idxs) }, groups),
+            Err(_) => []
+          },
+        AggMean =>
+          match getColumn(t, spec.col) {
+            Ok(col) => List.map(\gr. match gr { (_, idxs) => aggMeanValues(col, idxs) }, groups),
+            Err(_) => []
+          },
+        AggMin =>
+          match getColumn(t, spec.col) {
+            Ok(col) => List.map(\gr. match gr { (_, idxs) => aggExtremeValues(col, idxs, false) }, groups),
+            Err(_) => []
+          },
+        AggMax =>
+          match getColumn(t, spec.col) {
+            Ok(col) => List.map(\gr. match gr { (_, idxs) => aggExtremeValues(col, idxs, true) }, groups),
+            Err(_) => []
+          }
+      };
+      Ok({ name: spec.outCol, col: cellsToColumn(outType, values) })
+  }
+}
+
+pure func buildAggColsAcc(
+  t: Table,
+  groups: [([CellValue], [int])],
+  specs: [AggSpec],
+  acc: [NamedColumn]
+) -> Result[list[NamedColumn], TableError] ! {} {
+  match specs {
+    [] => Ok(List.reverse(acc)),
+    sp :: rest =>
+      match buildAggColumn(t, groups, sp) {
+        Err(e) => Err(e),
+        Ok(nc) => buildAggColsAcc(t, groups, rest, nc :: acc)
+      }
+  }
+}
+
+-- Compute grouped summary table with key columns followed by each AggSpec.outCol.
+export pure func summarize(g: TableGroups, specs: [AggSpec]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) =>
+      rowCount(out) == List.length(g.groups) &&
+      colCount(out) == List.length(g.keyCols) + List.length(specs) &&
+      isValidTable(out)
+  }
+}
+{
+  let keyNamedCols = List.map(
+    \pair. match pair {
+      (ki, kname) =>
+        let kt = match getColumn(g.table, kname) {
+          Ok(c) => colType(c),
+          Err(_) => TStr
+        } in
+        let vals = List.map(
+          \gr. match gr {
+            (kvs, _) => match List.nth(kvs, ki) { Some(v) => v, None => VNull }
+          },
+          g.groups
+        ) in
+        { name: kname, col: cellsToColumn(kt, vals) }
+    },
+    List.enumerate(g.keyCols)
+  );
+  match buildAggColsAcc(g.table, g.groups, specs, []) {
+    Err(e) => Err(e),
+    Ok(aggCols) => fromColumns(List.concat(keyNamedCols, aggCols))
+  }
+}

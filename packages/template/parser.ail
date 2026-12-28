@@ -1,0 +1,286 @@
+-- Pure Mustache/Jinja-subset template parser with 1-based line/col errors.
+--
+-- Supports:
+--   {{var}}, {{user.name}}, {{.}}           HTML-escaped variable interpolation
+--   {{{var}}}                               Raw unescaped variable interpolation
+--   {{var | upper | trim | default("x")}}   Piped built-in filters
+--   {{! comment }}                          Comments (ignored)
+--   {{#items}}...{{/items}}                 Sections (list iteration / scope push / truthy)
+--   {{^items}}...{{/items}}                 Inverted sections (missing / falsy / empty)
+--   {{#if cond}}...{{else}}...{{/if}}       Conditionals (optional {{else}})
+module sunholo/template/parser
+
+import std/list (reverse)
+import std/option (None, Option, Some)
+import std/result (Err, Ok, Result)
+import std/string (charAtOr, join as strJoin, length, split, startsWith, substring, trim)
+import ./types (
+  FDefault, FEscapeHtml, FLower, FTrim, FUpper, NIf, NInverted, NLit, NSection,
+  NVar, Template, TplError, TplFilter, TplNode
+)
+
+type Tag =
+  | TagComment
+  | TagVar([string], [TplFilter], bool)
+  | TagSection([string])
+  | TagInverted([string])
+  | TagIf([string])
+  | TagElse
+  | TagClose(string)
+
+type RawItem =
+  | RawLit(string)
+  | RawTag(Tag, int, int)
+
+-- Advance (line, col) over a substring to track 1-based error positions.
+pure func advancePos(s: string, i: int, n: int, line: int, col: int) -> (int, int) =
+  if i >= n then (line, col)
+  else if charAtOr(s, i, "") == "\n" then advancePos(s, i + 1, n, line + 1, 1)
+  else advancePos(s, i + 1, n, line, col + 1)
+
+pure func findSub(s: string, i: int, n: int, needle: string, nlen: int) -> int =
+  if i + nlen > n then -1
+  else if substring(s, i, i + nlen) == needle then i
+  else findSub(s, i + 1, n, needle, nlen)
+
+pure func mkErr(line: int, col: int, msg: string) -> TplError =
+  { line: line, col: col, message: msg }
+
+pure func validatePathSegments(segs: [string]) -> bool =
+  match segs {
+    [] => true,
+    s :: rest => s != "" && validatePathSegments(rest)
+  }
+
+pure func parsePath(raw: string, line: int, col: int) -> Result[[string], TplError] {
+  let t = trim(raw)
+  if t == "" then Err(mkErr(line, col, "empty path"))
+  else if t == "." then Ok(["."])
+  else {
+    let segs = split(t, ".")
+    if validatePathSegments(segs) then Ok(segs)
+    else Err(mkErr(line, col, "invalid dotted path: ${t}"))
+  }
+}
+
+pure func unescapeQuoted(s: string, i: int, n: int, acc: string) -> string =
+  if i >= n then acc
+  else {
+    let ch = charAtOr(s, i, "")
+    if ch == "\\" && i + 1 < n then {
+      let nxt = charAtOr(s, i + 1, "")
+      let rep = if nxt == "n" then "\n" else if nxt == "t" then "\t" else nxt
+      unescapeQuoted(s, i + 2, n, "${acc}${rep}")
+    } else unescapeQuoted(s, i + 1, n, "${acc}${ch}")
+  }
+
+pure func parseQuotedArg(raw: string, line: int, col: int) -> Result[string, TplError] {
+  let t = trim(raw)
+  let n = length(t)
+  if n < 2 then Err(mkErr(line, col, "expected quoted string argument in default()"))
+  else {
+    let q = charAtOr(t, 0, "")
+    let last = charAtOr(t, n - 1, "")
+    if (q != "\"" && q != "'") || last != q then
+      Err(mkErr(line, col, "default() argument must be wrapped in matching quotes"))
+    else Ok(unescapeQuoted(substring(t, 1, n - 1), 0, n - 2, ""))
+  }
+}
+
+pure func parseFilter(raw: string, line: int, col: int) -> Result[TplFilter, TplError] {
+  let t = trim(raw)
+  if t == "upper" then Ok(FUpper)
+  else if t == "lower" then Ok(FLower)
+  else if t == "trim" then Ok(FTrim)
+  else if t == "escapeHtml" then Ok(FEscapeHtml)
+  else if startsWith(t, "default(") then {
+    let n = length(t)
+    if charAtOr(t, n - 1, "") != ")" then
+      Err(mkErr(line, col, "unclosed default() filter"))
+    else match parseQuotedArg(substring(t, 8, n - 1), line, col) {
+      Ok(val) => Ok(FDefault(val)),
+      Err(e) => Err(e)
+    }
+  } else Err(mkErr(line, col, "unknown filter: ${t}"))
+}
+
+pure func parseFilters(parts: [string], line: int, col: int, acc: [TplFilter]) -> Result[[TplFilter], TplError] =
+  match parts {
+    [] => Ok(reverse(acc)),
+    p :: rest => match parseFilter(p, line, col) {
+      Ok(f) => parseFilters(rest, line, col, f :: acc),
+      Err(e) => Err(e)
+    }
+  }
+
+-- Split on '|' while respecting single- and double-quoted strings inside filter args.
+pure func splitPipes(s: string, i: int, n: int, quote: string, cur: string, acc: [string]) -> [string] =
+  if i >= n then reverse(cur :: acc)
+  else {
+    let ch = charAtOr(s, i, "")
+    if quote != "" then {
+      if ch == "\\" && i + 1 < n then
+        splitPipes(s, i + 2, n, quote, "${cur}${ch}${charAtOr(s, i + 1, "")}", acc)
+      else if ch == quote then
+        splitPipes(s, i + 1, n, "", "${cur}${ch}", acc)
+      else
+        splitPipes(s, i + 1, n, quote, "${cur}${ch}", acc)
+    } else if ch == "\"" || ch == "'" then
+      splitPipes(s, i + 1, n, ch, "${cur}${ch}", acc)
+    else if ch == "|" then
+      splitPipes(s, i + 1, n, "", "", cur :: acc)
+    else
+      splitPipes(s, i + 1, n, "", "${cur}${ch}", acc)
+  }
+
+pure func parseTagContent(raw: string, isRaw: bool, line: int, col: int) -> Result[Tag, TplError] {
+  let t = trim(raw)
+  if t == "" then Err(mkErr(line, col, "empty template tag"))
+  else if isRaw then {
+    let parts = splitPipes(t, 0, length(t), "", "", [])
+    match parts {
+      [] => Err(mkErr(line, col, "empty raw variable tag")),
+      expr :: fParts => match parsePath(expr, line, col) {
+        Err(e) => Err(e),
+        Ok(path) => match parseFilters(fParts, line, col, []) {
+          Err(e) => Err(e),
+          Ok(filters) => Ok(TagVar(path, filters, true))
+        }
+      }
+    }
+  } else if startsWith(t, "!") then Ok(TagComment)
+  else if t == "else" then Ok(TagElse)
+  else if startsWith(t, "#if ") || startsWith(t, "#if\t") then
+    match parsePath(substring(t, 3, length(t)), line, col) {
+      Ok(path) => Ok(TagIf(path)),
+      Err(e) => Err(e)
+    }
+  else if startsWith(t, "#") then
+    match parsePath(substring(t, 1, length(t)), line, col) {
+      Ok(path) => Ok(TagSection(path)),
+      Err(e) => Err(e)
+    }
+  else if startsWith(t, "^") then
+    match parsePath(substring(t, 1, length(t)), line, col) {
+      Ok(path) => Ok(TagInverted(path)),
+      Err(e) => Err(e)
+    }
+  else if startsWith(t, "/") then {
+    let name = trim(substring(t, 1, length(t)))
+    if name == "" then Err(mkErr(line, col, "empty closing tag"))
+    else Ok(TagClose(name))
+  } else {
+    let parts = splitPipes(t, 0, length(t), "", "", [])
+    match parts {
+      [] => Err(mkErr(line, col, "empty variable tag")),
+      expr :: fParts => match parsePath(expr, line, col) {
+        Err(e) => Err(e),
+        Ok(path) => match parseFilters(fParts, line, col, []) {
+          Err(e) => Err(e),
+          Ok(filters) => Ok(TagVar(path, filters, false))
+        }
+      }
+    }
+  }
+}
+
+pure func tokenize(src: string, i: int, n: int, line: int, col: int, acc: [RawItem]) -> Result[[RawItem], TplError] =
+  if i >= n then Ok(reverse(acc))
+  else {
+    let open = findSub(src, i, n, "{{", 2)
+    if open < 0 then {
+      let lit = substring(src, i, n)
+      Ok(reverse(if lit == "" then acc else RawLit(lit) :: acc))
+    } else {
+      let lit = substring(src, i, open)
+      let (tagLine, tagCol) = advancePos(src, i, open, line, col)
+      let acc1 = if lit == "" then acc else RawLit(lit) :: acc
+      let isTriple = open + 2 < n && charAtOr(src, open + 2, "") == "{"
+      let closeDelim = if isTriple then "}}}" else "}}"
+      let closeLen = if isTriple then 3 else 2
+      let contentStart = open + closeLen
+      let close = findSub(src, contentStart, n, closeDelim, closeLen)
+      if close < 0 then
+        Err(mkErr(tagLine, tagCol, if isTriple then "unclosed '{{{' tag" else "unclosed '{{' tag"))
+      else {
+        let raw = substring(src, contentStart, close)
+        let after = close + closeLen
+        let (nextLine, nextCol) = advancePos(src, open, after, tagLine, tagCol)
+        match parseTagContent(raw, isTriple, tagLine, tagCol) {
+          Err(e) => Err(e),
+          Ok(TagComment) => tokenize(src, after, n, nextLine, nextCol, acc1),
+          Ok(tag) => tokenize(src, after, n, nextLine, nextCol, RawTag(tag, tagLine, tagCol) :: acc1)
+        }
+      }
+    }
+  }
+
+pure func pathName(path: [string]) -> string = strJoin(".", path)
+
+-- Recursive-descent parser over tokenized items.
+-- Returns (nodes, sawElse, remainingItems) or Err.
+pure func parseSeq(
+  items: [RawItem],
+  expectedClose: Option[string],
+  allowElse: bool,
+  acc: [TplNode]
+) -> Result[([TplNode], bool, [RawItem]), TplError] =
+  match items {
+    [] => match expectedClose {
+      None => Ok((reverse(acc), false, [])),
+      Some(name) => Err(mkErr(1, 1, "unclosed block '${name}'"))
+    },
+    RawLit(s) :: rest => parseSeq(rest, expectedClose, allowElse, NLit(s) :: acc),
+    RawTag(tag, line, col) :: rest => match tag {
+      TagComment => parseSeq(rest, expectedClose, allowElse, acc),
+      TagVar(path, filters, raw) => parseSeq(rest, expectedClose, allowElse, NVar(path, filters, raw) :: acc),
+      TagElse =>
+        if allowElse then Ok((reverse(acc), true, rest))
+        else Err(mkErr(line, col, "unexpected '{{else}}'")),
+      TagClose(name) => match expectedClose {
+        None => Err(mkErr(line, col, "unexpected closing tag '{{/${name}}}'")),
+        Some(exp) =>
+          if name == exp then Ok((reverse(acc), false, rest))
+          else Err(mkErr(line, col, "mismatched closing tag: expected '{{/${exp}}}', got '{{/${name}}}'"))
+      },
+      TagSection(path) => {
+        let name = pathName(path)
+        match parseSeq(rest, Some(name), false, []) {
+          Err(e) => Err(e),
+          Ok((body, _, after)) => parseSeq(after, expectedClose, allowElse, NSection(path, body) :: acc)
+        }
+      },
+      TagInverted(path) => {
+        let name = pathName(path)
+        match parseSeq(rest, Some(name), false, []) {
+          Err(e) => Err(e),
+          Ok((body, _, after)) => parseSeq(after, expectedClose, allowElse, NInverted(path, body) :: acc)
+        }
+      },
+      TagIf(path) =>
+        match parseSeq(rest, Some("if"), true, []) {
+          Err(e) => Err(e),
+          Ok((thenBody, sawElse, afterThen)) =>
+            if not sawElse then
+              parseSeq(afterThen, expectedClose, allowElse, NIf(path, thenBody, []) :: acc)
+            else match parseSeq(afterThen, Some("if"), false, []) {
+              Err(e) => Err(e),
+              Ok((elseBody, _, afterElse)) =>
+                parseSeq(afterElse, expectedClose, allowElse, NIf(path, thenBody, elseBody) :: acc)
+            }
+        }
+    }
+  }
+
+-- Parse a template string into a compiled Template AST.
+export pure func parse(src: string) -> Result[Template, TplError]
+  ensures { match result { Ok(t) => src != "" || t.nodes == [], Err(e) => e.line >= 1 && e.col >= 1 } }
+{
+  match tokenize(src, 0, length(src), 1, 1, []) {
+    Err(e) => Err(e),
+    Ok(items) => match parseSeq(items, None, false, []) {
+      Err(e) => Err(e),
+      Ok((nodes, _, _)) => Ok({ nodes: nodes })
+    }
+  }
+}

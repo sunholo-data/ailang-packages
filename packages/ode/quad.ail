@@ -1,0 +1,194 @@
+-- Pure 1D numerical quadrature: composite trapezoid, composite Simpson,
+-- adaptive Simpson (Richardson error estimate), and 5-point Gauss-Legendre.
+module sunholo/ode/quad
+
+import std/math (absFloat, intToFloat, isFinite)
+import std/result (Err, Ok, Result)
+
+export type QuadError =
+  | InvalidInterval(string)
+  | InvalidSubdivisions(string)
+  | NonFiniteResult(string)
+  | MaxDepthReached(string)
+  deriving (Eq)
+
+-- Scalar validation: trapezoid subdivision count must be >= 1.
+export pure func isValidSubdivisions(n: int) -> bool
+  ensures { result == (n >= 1) }
+{
+  n >= 1
+}
+
+-- Scalar validation: Simpson subdivision count must be even and >= 2.
+export pure func isValidEvenSubdivisions(n: int) -> bool
+  ensures { result == (n >= 2 && n % 2 == 0) }
+{
+  n >= 2 && n % 2 == 0
+}
+
+-- Scalar validation: quadrature tolerance must be strictly positive.
+export pure func isValidQuadTol(tol: float) -> bool
+  ensures { result == (tol > 0.0) }
+{
+  tol > 0.0
+}
+
+pure func trapezoidLoop(f: (float) -> float, a: float, h: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else trapezoidLoop(f, a, h, i + 1, n, acc + f(a + intToFloat(i) * h))
+
+-- Composite trapezoidal rule over [a, b] with n subdivisions.
+export pure func trapezoid(f: (float) -> float, a: float, b: float, n: int) -> Result[float, QuadError]
+  ensures {
+    match result {
+      Ok(_) => n >= 1,
+      Err(_) => true
+    }
+  }
+{
+  if !isFinite(a) || !isFinite(b) then
+    Err(InvalidInterval("integration bounds must be finite"))
+  else if !isValidSubdivisions(n) then
+    Err(InvalidSubdivisions("trapezoid requires n >= 1"))
+  else if a == b then
+    Ok(0.0)
+  else {
+    let h = (b - a) / intToFloat(n)
+    let endpoints = 0.5 * (f(a) + f(b))
+    let total = h * trapezoidLoop(f, a, h, 1, n, endpoints)
+    if !isFinite(total) then Err(NonFiniteResult("trapezoid produced non-finite value"))
+    else Ok(total)
+  }
+}
+
+pure func simpsonLoop(f: (float) -> float, a: float, h: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let w = if i % 2 == 1 then 4.0 else 2.0
+    simpsonLoop(f, a, h, i + 1, n, acc + w * f(a + intToFloat(i) * h))
+  }
+
+-- Composite Simpson's rule over [a, b] with even n >= 2 subdivisions.
+export pure func simpson(f: (float) -> float, a: float, b: float, n: int) -> Result[float, QuadError]
+  ensures {
+    match result {
+      Ok(_) => n >= 2 && n % 2 == 0,
+      Err(_) => true
+    }
+  }
+{
+  if !isFinite(a) || !isFinite(b) then
+    Err(InvalidInterval("integration bounds must be finite"))
+  else if !isValidEvenSubdivisions(n) then
+    Err(InvalidSubdivisions("simpson requires even n >= 2"))
+  else if a == b then
+    Ok(0.0)
+  else {
+    let h = (b - a) / intToFloat(n)
+    let endpoints = f(a) + f(b)
+    let total = (h / 3.0) * simpsonLoop(f, a, h, 1, n, endpoints)
+    if !isFinite(total) then Err(NonFiniteResult("simpson produced non-finite value"))
+    else Ok(total)
+  }
+}
+
+pure func adaptSimpRec(
+  f: (float) -> float,
+  a: float, fa: float,
+  b: float, fb: float,
+  m: float, fm: float,
+  whole: float,
+  tol: float,
+  depth: int
+) -> Result[float, QuadError] = {
+  let lm = 0.5 * (a + m)
+  let rm = 0.5 * (m + b)
+  let flm = f(lm)
+  let frm = f(rm)
+  let left = ((m - a) / 6.0) * (fa + 4.0 * flm + fm)
+  let right = ((b - m) / 6.0) * (fm + 4.0 * frm + fb)
+  let delta = left + right - whole
+  if !isFinite(left) || !isFinite(right) then
+    Err(NonFiniteResult("adaptiveSimpson encountered non-finite value"))
+  else if absFloat(delta) <= 15.0 * tol then
+    Ok(left + right + delta / 15.0)
+  else if depth <= 0 then
+    Err(MaxDepthReached("adaptiveSimpson exceeded maxDepth"))
+  else {
+    match adaptSimpRec(f, a, fa, m, fm, lm, flm, left, 0.5 * tol, depth - 1) {
+      Err(e) => Err(e),
+      Ok(lVal) =>
+        match adaptSimpRec(f, m, fm, b, fb, rm, frm, right, 0.5 * tol, depth - 1) {
+          Err(e) => Err(e),
+          Ok(rVal) => Ok(lVal + rVal)
+        }
+    }
+  }
+}
+
+-- Adaptive Simpson quadrature over [a, b] using Richardson extrapolation (delta / 15).
+export pure func adaptiveSimpson(
+  f: (float) -> float,
+  a: float,
+  b: float,
+  tol: float,
+  maxDepth: int
+) -> Result[float, QuadError]
+  ensures {
+    match result {
+      Ok(_) => tol > 0.0 && maxDepth >= 0,
+      Err(_) => true
+    }
+  }
+{
+  if !isFinite(a) || !isFinite(b) then
+    Err(InvalidInterval("integration bounds must be finite"))
+  else if !isValidQuadTol(tol) || !isFinite(tol) then
+    Err(InvalidSubdivisions("adaptiveSimpson requires finite tol > 0"))
+  else if maxDepth < 0 then
+    Err(InvalidSubdivisions("adaptiveSimpson requires maxDepth >= 0"))
+  else if a == b then
+    Ok(0.0)
+  else {
+    let m = 0.5 * (a + b)
+    let fa = f(a)
+    let fm = f(m)
+    let fb = f(b)
+    let whole = ((b - a) / 6.0) * (fa + 4.0 * fm + fb)
+    if !isFinite(whole) then
+      Err(NonFiniteResult("adaptiveSimpson initial evaluation is non-finite"))
+    else
+      adaptSimpRec(f, a, fa, b, fb, m, fm, whole, tol, maxDepth)
+  }
+}
+
+-- 5-point Gauss-Legendre quadrature on [a, b]; exact for polynomials up to degree 9.
+export pure func gaussLegendre5(f: (float) -> float, a: float, b: float) -> Result[float, QuadError]
+  ensures {
+    match result {
+      Ok(_) => isFinite(a) && isFinite(b),
+      Err(_) => true
+    }
+  }
+{
+  if !isFinite(a) || !isFinite(b) then
+    Err(InvalidInterval("integration bounds must be finite"))
+  else if a == b then
+    Ok(0.0)
+  else {
+    let half = 0.5 * (b - a)
+    let mid = 0.5 * (a + b)
+    let x1 = 0.538469310105683
+    let x2 = 0.906179845938664
+    let w0 = 0.5688888888888889
+    let w1 = 0.47862867049936647
+    let w2 = 0.23692688505618908
+    let sum =
+      w0 * f(mid) +
+      w1 * (f(mid - half * x1) + f(mid + half * x1)) +
+      w2 * (f(mid - half * x2) + f(mid + half * x2))
+    let total = half * sum
+    if !isFinite(total) then Err(NonFiniteResult("gaussLegendre5 produced non-finite value"))
+    else Ok(total)
+  }
+}

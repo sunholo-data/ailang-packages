@@ -1,0 +1,159 @@
+module sunholo/survival/survival_test
+
+import std/array (fromList, get, length)
+import std/math (absFloat, exp)
+import std/option (None, Some)
+import ./survival (SurvObs, clampUnit, coxPh1d, kaplanMeier, kaplanMeierWith, logRankTest)
+
+pure func near(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+-- Frozen Python 3.14.5 oracle tests for Kaplan-Meier (Greenwood SE + log-log 95% CI).
+test "frozen oracle kaplanMeier with ties and censoring" {
+  let obs = fromList([
+    { time: 2.0, event: true },
+    { time: 3.0, event: false },
+    { time: 5.0, event: true },
+    { time: 5.0, event: true },
+    { time: 7.0, event: false },
+    { time: 9.0, event: true },
+    { time: 12.0, event: true }
+  ])
+  assert match kaplanMeier(obs) {
+    Some(r) => {
+      let c = r.curve
+      let p0 = get(c, 0)
+      let p1 = get(c, 1)
+      let p2 = get(c, 2)
+      let p3 = get(c, 3)
+      length(c) == 4 &&
+      r.medianSurvival == Some(9.0) &&
+      p0.time == 2.0 && p0.nRisk == 7 && p0.nEvent == 1 &&
+      near(p0.survival, 0.8571428571428572, 1.0e-12) &&
+      near(p0.stdErr, 0.13226001425322165, 1.0e-12) &&
+      near(p0.ciLower, 0.3340538792922218, 1.0e-12) &&
+      near(p0.ciUpper, 0.9785610585261756, 1.0e-12) &&
+      p1.time == 5.0 && p1.nRisk == 5 && p1.nEvent == 2 &&
+      near(p1.survival, 0.5142857142857143, 1.0e-12) &&
+      near(p1.stdErr, 0.20386927727282364, 1.0e-12) &&
+      near(p1.ciLower, 0.11775958391657312, 1.0e-12) &&
+      near(p1.ciUpper, 0.8132486075757586, 1.0e-12) &&
+      p2.time == 9.0 && p2.nRisk == 2 && p2.nEvent == 1 &&
+      near(p2.survival, 0.2571428571428572, 1.0e-12) &&
+      near(p2.stdErr, 0.20845118143999997, 1.0e-12) &&
+      near(p2.ciLower, 0.012584262070462773, 1.0e-12) &&
+      near(p2.ciUpper, 0.6560159632044947, 1.0e-12) &&
+      p3.time == 12.0 && p3.nRisk == 1 && p3.nEvent == 1 &&
+      p3.survival == 0.0 && p3.stdErr == 0.0 && p3.ciLower == 0.0 && p3.ciUpper == 0.0
+    },
+    None => false
+  }
+  -- Linear CI mode keeps bounds in [0, 1]
+  assert match kaplanMeierWith(obs, false) {
+    Some(r) => {
+      let p0 = get(r.curve, 0)
+      p0.ciLower >= 0.0 && p0.ciUpper <= 1.0 && p0.ciLower < p0.survival && p0.ciUpper > p0.survival
+    },
+    None => false
+  }
+  -- Invalid / all-censored inputs
+  assert match kaplanMeier(fromList([])) { None => true, Some(_) => false }
+  assert match kaplanMeier(fromList([{ time: -1.0, event: true }])) { None => true, Some(_) => false }
+  assert match kaplanMeier(fromList([{ time: 1.0, event: false }, { time: 2.0, event: false }])) {
+    Some(r) => length(r.curve) == 0 && r.medianSurvival == None,
+    None => false
+  }
+}
+
+-- Frozen Python 3.14.5 oracle tests for two-group log-rank test.
+test "frozen oracle logRankTest" {
+  let gA = fromList([
+    { time: 1.0, event: true },
+    { time: 2.0, event: true },
+    { time: 3.0, event: false },
+    { time: 4.0, event: true },
+    { time: 6.0, event: true }
+  ])
+  let gB = fromList([
+    { time: 3.0, event: true },
+    { time: 5.0, event: true },
+    { time: 7.0, event: false },
+    { time: 8.0, event: true },
+    { time: 10.0, event: true }
+  ])
+  assert match logRankTest(gA, gB) {
+    Some(r) =>
+      r.df == 1 &&
+      near(r.observedA, 4.0, 1.0e-15) &&
+      near(r.expectedA, 2.102777777777778, 1.0e-12) &&
+      near(r.observedB, 4.0, 1.0e-15) &&
+      near(r.expectedB, 5.897222222222222, 1.0e-12) &&
+      near(r.chi2, 2.7666581658373413, 1.0e-12) &&
+      near(r.pValue, 0.09624690926835092, 1.0e-12),
+    None => false
+  }
+  -- Symmetry: swapping groups yields identical chi2 and pValue
+  assert match logRankTest(gB, gA) {
+    Some(r) =>
+      near(r.chi2, 2.7666581658373413, 1.0e-12) &&
+      near(r.pValue, 0.09624690926835092, 1.0e-12),
+    None => false
+  }
+  -- Identical groups give chi2 == 0.0, pValue == 1.0
+  assert match logRankTest(gA, gA) {
+    Some(r) => near(r.chi2, 0.0, 1.0e-15) && near(r.pValue, 1.0, 1.0e-15),
+    None => false
+  }
+}
+
+-- Frozen Python 3.14.5 oracle tests for 1D Cox PH (Breslow ties).
+test "frozen oracle coxPh1d" {
+  let pooled = fromList([
+    { time: 1.0, event: true }, { time: 2.0, event: true }, { time: 3.0, event: false },
+    { time: 4.0, event: true }, { time: 6.0, event: true }, { time: 3.0, event: true },
+    { time: 5.0, event: true }, { time: 7.0, event: false }, { time: 8.0, event: true },
+    { time: 10.0, event: true }
+  ])
+  let x = fromList([1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+  assert match coxPh1d(pooled, x) {
+    Some(r) =>
+      r.converged &&
+      near(r.beta, 1.3816517380779674, 1.0e-10) &&
+      near(r.se, 0.8880824676158257, 1.0e-10) &&
+      near(r.hazardRatio, 3.9814725490958436, 1.0e-10) &&
+      near(r.zStat, 1.555769636785189, 1.0e-10) &&
+      near(r.pValue, 0.11976288069261065, 1.0e-10),
+    None => false
+  }
+  -- Shift invariance: adding constant to covariate leaves beta, se, pValue unchanged
+  let xShift = fromList([101.0, 101.0, 101.0, 101.0, 101.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+  assert match coxPh1d(pooled, xShift) {
+    Some(r) => near(r.beta, 1.3816517380779674, 1.0e-10) && near(r.pValue, 0.11976288069261065, 1.0e-10),
+    None => false
+  }
+  -- Invalid inputs
+  assert match coxPh1d(pooled, fromList([1.0, 0.0])) { None => true, Some(_) => false }
+  assert match coxPh1d(pooled, fromList([5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0])) { None => true, Some(_) => false }
+  assert clampUnit(-0.2) == 0.0 && clampUnit(1.5) == 1.0
+}
+
+-- Property test: covariate shift invariance for Cox PH 1D.
+pure func propCoxShiftInvariant(shift: float) -> bool
+  properties [forall(shift: float) => coxShiftCheck(shift)]
+{
+  coxShiftCheck(shift)
+}
+
+pure func coxShiftCheck(shift: float) -> bool {
+  let c = if shift != shift || absFloat(shift) > 1.0e4 then 7.0 else shift
+  let pooled = fromList([
+    { time: 1.0, event: true }, { time: 2.0, event: true }, { time: 3.0, event: false },
+    { time: 4.0, event: true }, { time: 6.0, event: true }, { time: 3.0, event: true },
+    { time: 5.0, event: true }, { time: 7.0, event: false }, { time: 8.0, event: true },
+    { time: 10.0, event: true }
+  ])
+  let x = fromList([1.0 + c, 1.0 + c, 1.0 + c, 1.0 + c, 1.0 + c, c, c, c, c, c])
+  match coxPh1d(pooled, x) {
+    Some(r) => r.converged && near(r.beta, 1.3816517380779674, 1.0e-8) && near(r.hazardRatio, exp(r.beta), 1.0e-12),
+    None => false
+  }
+}

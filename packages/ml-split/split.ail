@@ -1,0 +1,223 @@
+-- Pure deterministic ML dataset splitting built on sunholo/prng.
+--
+-- Every splitter is pure (! {}) and total: invalid counts, ratios, or
+-- insufficient per-class samples return None instead of panicking.
+module sunholo/ml_split/split
+
+import std/array (fromList, get, length as arrLen, make, set, toList)
+import std/list (length as listLen, map as listMap, range, reverse)
+import std/map (empty as mapEmpty, insert as mapInsert, keys as mapKeys, lookup as mapLookup)
+import std/math (floatToInt, intToFloat, maxInt, minInt, round)
+import std/option (None, Option, Some)
+import std/string (intToStr)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextRange, split as splitRng)
+import pkg/sunholo/prng/sample (shuffle)
+
+export type Split = {
+  train: [int],
+  test: [int]
+} deriving (Eq)
+
+export type BootstrapSplit = {
+  inBag: [int],
+  outOfBag: [int]
+} deriving (Eq)
+
+pure func shuffleIndices(n: int, rng: Rng) -> ([int], Rng) {
+  let (arr, nextR) = shuffle(fromList(range(0, n)), rng)
+  (toList(arr), nextR)
+}
+
+-- Deterministic train/test split using SplitMix64 shuffle via sunholo/prng.
+-- Returns None if n < 2 or testRatio is not strictly inside (0.0, 1.0).
+export pure func trainTestSplit(n: int, testRatio: float, seed: int) -> Option[Split]
+  ensures { match result { Some(s) => n >= 2 && testRatio > 0.0 && testRatio < 1.0 && listLen(s.train) + listLen(s.test) == n, None => true } }
+{
+  if n < 2 || testRatio <= 0.0 || testRatio >= 1.0 then None
+  else {
+    let raw = floatToInt(round(intToFloat(n) * testRatio))
+    let testSize = maxInt(1, minInt(n - 1, raw))
+    let (perm, _) = shuffleIndices(n, fromSeed(seed))
+    let (te, tr) = splitAt(perm, testSize, [])
+    Some({ train: tr, test: te })
+  }
+}
+
+pure func splitAt(xs: [int], k: int, acc: [int]) -> ([int], [int]) =
+  if k <= 0 then (reverse(acc), xs)
+  else match xs {
+    [] => (reverse(acc), []),
+    x :: rest => splitAt(rest, k - 1, x :: acc)
+  }
+
+pure func sliceFolds(xs: [int], f: int, k: int, baseSize: int, extra: int, acc: [[int]]) -> [[int]] =
+  if f >= k then reverse(acc)
+  else {
+    let sz = if f < extra then baseSize + 1 else baseSize
+    let (chunk, rest) = splitAt(xs, sz, [])
+    sliceFolds(rest, f + 1, k, baseSize, extra, chunk :: acc)
+  }
+
+pure func appendRev(xs: [int], acc: [int]) -> [int] =
+  match xs {
+    [] => acc,
+    x :: rest => appendRev(rest, x :: acc)
+  }
+
+pure func collectOtherFolds(folds: Array[[int]], skipIdx: int, i: int, k: int, acc: [int]) -> [int] =
+  if i >= k then reverse(acc)
+  else if i == skipIdx then collectOtherFolds(folds, skipIdx, i + 1, k, acc)
+  else collectOtherFolds(folds, skipIdx, i + 1, k, appendRev(get(folds, i), acc))
+
+pure func buildSplitsFromFolds(folds: Array[[int]], f: int, k: int, acc: [Split]) -> [Split] =
+  if f >= k then reverse(acc)
+  else {
+    let te = get(folds, f)
+    let tr = collectOtherFolds(folds, f, 0, k, [])
+    buildSplitsFromFolds(folds, f + 1, k, { train: tr, test: te } :: acc)
+  }
+
+-- Deterministic K-fold cross-validation splitter.
+-- First (n % k) folds contain (n / k + 1) items; remaining folds contain (n / k).
+-- Returns None if k < 2 or n < k.
+export pure func kFoldSplit(n: int, k: int, shuffleData: bool, seed: int) -> Option[[Split]]
+  ensures { match result { Some(ss) => k >= 2 && n >= k && listLen(ss) == k, None => k < 2 || n < k } }
+{
+  if k < 2 || n < k then None
+  else {
+    let order = if shuffleData then {
+      let (p, _) = shuffleIndices(n, fromSeed(seed))
+      p
+    } else range(0, n)
+    let foldsList = sliceFolds(order, 0, k, n / k, n % k, [])
+    let foldsArr = fromList(foldsList)
+    Some(buildSplitsFromFolds(foldsArr, 0, k, []))
+  }
+}
+
+pure func groupByLabel(labels: [string], idx: int, m: Map[string, [int]]) -> Map[string, [int]] =
+  match labels {
+    [] => m,
+    lbl :: rest => {
+      let existing = match mapLookup(m, lbl) { Some(xs) => xs, None => [] }
+      groupByLabel(rest, idx + 1, mapInsert(m, lbl, idx :: existing))
+    }
+  }
+
+pure func allGroupsAtLeast(m: Map[string, [int]], ks: [string], k: int) -> bool =
+  match ks {
+    [] => true,
+    key :: rest => match mapLookup(m, key) {
+      Some(xs) => listLen(xs) >= k && allGroupsAtLeast(m, rest, k),
+      None => false
+    }
+  }
+
+pure func dealIntoFolds(idxs: [int], pos: int, k: int, folds: Array[[int]]) -> Array[[int]] =
+  match idxs {
+    [] => folds,
+    x :: rest => {
+      let f = pos % k
+      let updated = set(folds, f, x :: get(folds, f))
+      dealIntoFolds(rest, pos + 1, k, updated)
+    }
+  }
+
+pure func assignGroups(m: Map[string, [int]], ks: [string], k: int, rng: Rng, folds: Array[[int]]) -> Array[[int]] =
+  match ks {
+    [] => folds,
+    key :: rest => match mapLookup(m, key) {
+      None => assignGroups(m, rest, k, rng, folds),
+      Some(idxs) => {
+        let (childR, nextR) = splitRng(rng)
+        let (shuffledArr, _) = shuffle(fromList(reverse(idxs)), childR)
+        let nextFolds = dealIntoFolds(toList(shuffledArr), 0, k, folds)
+        assignGroups(m, rest, k, nextR, nextFolds)
+      }
+    }
+  }
+
+pure func reverseEachFold(folds: Array[[int]], i: int, k: int, acc: [[int]]) -> [[int]] =
+  if i >= k then reverse(acc)
+  else reverseEachFold(folds, i + 1, k, reverse(get(folds, i)) :: acc)
+
+-- Deterministic stratified K-fold splitter over string class labels.
+-- Groups indices by sorted class label, shuffles within each class using split
+-- PRNG streams, and deals round-robin across folds so every class count differs
+-- by at most 1 across folds.
+-- Returns None if k < 2, length(labels) < k, or any class has fewer than k items.
+export pure func stratifiedKFold(labels: [string], k: int, seed: int) -> Option[[Split]]
+  ensures { match result { Some(ss) => k >= 2 && listLen(labels) >= k && listLen(ss) == k, None => true } }
+{
+  let n = listLen(labels)
+  if k < 2 || n < k then None
+  else {
+    let grouped = groupByLabel(labels, 0, mapEmpty())
+    let ks = mapKeys(grouped)
+    if not allGroupsAtLeast(grouped, ks, k) then None
+    else {
+      let emptyFolds = make(k, [])
+      let rawFolds = assignGroups(grouped, ks, k, fromSeed(seed), emptyFolds)
+      let foldsArr = fromList(reverseEachFold(rawFolds, 0, k, []))
+      Some(buildSplitsFromFolds(foldsArr, 0, k, []))
+    }
+  }
+}
+
+-- Convenience stratified K-fold splitter over integer class labels.
+export pure func stratifiedKFoldInt(labels: [int], k: int, seed: int) -> Option[[Split]]
+  ensures { match result { Some(ss) => k >= 2 && listLen(labels) >= k && listLen(ss) == k, None => true } }
+{
+  stratifiedKFold(listMap(intToStr, labels), k, seed)
+}
+
+pure func tsSplitsLoop(i: int, nSplits: int, firstTestStart: int, testSize: int, acc: [Split]) -> [Split] =
+  if i >= nSplits then reverse(acc)
+  else {
+    let testStart = firstTestStart + i * testSize
+    let tr = range(0, testStart)
+    let te = range(testStart, testStart + testSize)
+    tsSplitsLoop(i + 1, nSplits, firstTestStart, testSize, { train: tr, test: te } :: acc)
+  }
+
+-- Expanding-window forward-chaining time-series splitter.
+-- Every test index is strictly greater than every train index (zero look-ahead).
+-- Returns None if nSplits < 1, minTrainSize < 1, or n < minTrainSize + nSplits.
+export pure func timeSeriesSplit(n: int, nSplits: int, minTrainSize: int) -> Option[[Split]]
+  ensures { match result { Some(ss) => nSplits >= 1 && minTrainSize >= 1 && n >= minTrainSize + nSplits && listLen(ss) == nSplits, None => nSplits < 1 || minTrainSize < 1 || n < minTrainSize + nSplits } }
+{
+  if nSplits < 1 || minTrainSize < 1 || n < minTrainSize + nSplits then None
+  else {
+    let testSize = (n - minTrainSize) / nSplits
+    let firstTestStart = n - nSplits * testSize
+    Some(tsSplitsLoop(0, nSplits, firstTestStart, testSize, []))
+  }
+}
+
+pure func drawBootstrapOne(n: int, i: int, rng: Rng, seen: Array[bool], inAcc: [int]) -> ([int], Array[bool], Rng) =
+  if i >= n then (reverse(inAcc), seen, rng)
+  else {
+    let (idx, nextR) = nextRange(0, n, rng)
+    drawBootstrapOne(n, i + 1, nextR, set(seen, idx, true), idx :: inAcc)
+  }
+
+pure func collectOob(seen: Array[bool], i: int, n: int, acc: [int]) -> [int] =
+  if i >= n then reverse(acc)
+  else collectOob(seen, i + 1, n, if get(seen, i) then acc else i :: acc)
+
+pure func bootstrapLoop(n: int, rem: int, rng: Rng, acc: [BootstrapSplit]) -> [BootstrapSplit] =
+  if rem <= 0 then reverse(acc)
+  else {
+    let (inBag, seen, nextR) = drawBootstrapOne(n, 0, rng, make(n, false), [])
+    let oob = collectOob(seen, 0, n, [])
+    bootstrapLoop(n, rem - 1, nextR, { inBag: inBag, outOfBag: oob } :: acc)
+  }
+
+-- Generate nResamples deterministic bootstrap splits (in-bag with replacement + out-of-bag).
+-- Returns None if n < 1 or nResamples < 1.
+export pure func bootstrapSplits(n: int, nResamples: int, seed: int) -> Option[[BootstrapSplit]]
+  ensures { match result { Some(bs) => n >= 1 && nResamples >= 1 && listLen(bs) == nResamples, None => n < 1 || nResamples < 1 } }
+{
+  if n < 1 || nResamples < 1 then None
+  else Some(bootstrapLoop(n, nResamples, fromSeed(seed), []))
+}

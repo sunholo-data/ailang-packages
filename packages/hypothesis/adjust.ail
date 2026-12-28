@@ -1,0 +1,135 @@
+-- Multiple-testing adjustments and deterministic bootstrap confidence intervals.
+--
+-- Zero effects (! {}). Zero Rand effect (uses explicit seed via sunholo/prng).
+
+module sunholo/hypothesis/adjust
+
+import std/array as A
+import std/list (reverse as listRev, sortBy as listSortBy)
+import std/math (intToFloat, isFinite)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextRange)
+import pkg/sunholo/stats_desc/summary (mean, quantile)
+import ./types (BootstrapCi, clampP)
+
+pure func validatePLoop(ps: Array[float], i: int, n: int) -> bool ! {} =
+  if i >= n then true
+  else {
+    let p = A.get(ps, i);
+    if isFinite(p) && p >= 0.0 && p <= 1.0 then validatePLoop(ps, i + 1, n)
+    else false
+  }
+
+pure func bonfLoop(ps: Array[float], nf: float, i: int, n: int, accRev: [float]) -> Array[float] ! {} =
+  if i >= n then A.fromList(listRev(accRev))
+  else {
+    let adj = A.get(ps, i) * nf;
+    bonfLoop(ps, nf, i + 1, n, clampP(adj) :: accRev)
+  }
+
+-- Bonferroni family-wise error rate adjustment: min(1.0, p_i * n).
+export pure func bonferroniAdjust(pValues: Array[float]) -> Result[Array[float], string] ! {}
+ensures { match result { Ok(out) => A.length(out) == A.length(pValues), Err(msg) => msg != "" } }
+{
+  let n = A.length(pValues);
+  if n == 0 then Ok(A.fromList([]))
+  else if not validatePLoop(pValues, 0, n) then
+    Err("bonferroniAdjust requires p-values in [0, 1]")
+  else Ok(bonfLoop(pValues, intToFloat(n), 0, n, []))
+}
+
+pure func makeIndexedPairs(ps: Array[float], i: int, n: int, accRev: [(float, int)]) -> [(float, int)] ! {} =
+  if i >= n then listRev(accRev)
+  else makeIndexedPairs(ps, i + 1, n, (A.get(ps, i), i) :: accRev)
+
+pure func cmpPair(a: (float, int), b: (float, int)) -> int ! {} =
+  let (pa, ia) = a in
+  let (pb, ib) = b in
+  if pa < pb then -1
+  else if pa > pb then 1
+  else if ia < ib then -1
+  else if ia > ib then 1
+  else 0
+
+-- Walk sorted (p, origIdx) in descending order enforcing running minimum of p * n / rank.
+pure func bhMonotoneLoop(
+  sortedDesc: [(float, int)],
+  rank: int,
+  nf: float,
+  runMin: float,
+  out: Array[float]
+) -> Array[float] ! {} =
+  match sortedDesc {
+    [] => out,
+    (p, origIdx) :: rest => {
+      let raw = p * nf / intToFloat(rank);
+      let q = if raw < runMin then raw else runMin;
+      let nextOut = A.set(out, origIdx, clampP(q));
+      bhMonotoneLoop(rest, rank - 1, nf, q, nextOut)
+    }
+  }
+
+-- Benjamini-Hochberg false discovery rate (FDR) adjusted q-values.
+export pure func benjaminiHochbergFdr(pValues: Array[float]) -> Result[Array[float], string] ! {}
+ensures { match result { Ok(out) => A.length(out) == A.length(pValues), Err(msg) => msg != "" } }
+{
+  let n = A.length(pValues);
+  if n == 0 then Ok(A.fromList([]))
+  else if not validatePLoop(pValues, 0, n) then
+    Err("benjaminiHochbergFdr requires p-values in [0, 1]")
+  else {
+    let pairs = makeIndexedPairs(pValues, 0, n, []);
+    let sortedAsc = listSortBy(cmpPair, pairs);
+    let sortedDesc = listRev(sortedAsc);
+    let initOut = A.make(n, 0.0);
+    Ok(bhMonotoneLoop(sortedDesc, n, intToFloat(n), 1.0, initOut))
+  }
+}
+
+pure func allFiniteLoop(xs: Array[float], i: int, n: int) -> bool ! {} =
+  if i >= n then true
+  else if isFinite(A.get(xs, i)) then allFiniteLoop(xs, i + 1, n)
+  else false
+
+pure func resampleSumLoop(xs: Array[float], n: int, remaining: int, rng: Rng, acc: float) -> (float, Rng) ! {} =
+  if remaining <= 0 then (acc, rng)
+  else {
+    let (idx, rng1) = nextRange(0, n, rng);
+    resampleSumLoop(xs, n, remaining - 1, rng1, acc + A.get(xs, idx))
+  }
+
+pure func bootMeansLoop(xs: Array[float], n: int, nf: float, remaining: int, rng: Rng, accRev: [float]) -> Array[float] ! {} =
+  if remaining <= 0 then A.fromList(listRev(accRev))
+  else {
+    let (total, rng1) = resampleSumLoop(xs, n, n, rng, 0.0);
+    bootMeansLoop(xs, n, nf, remaining - 1, rng1, (total / nf) :: accRev)
+  }
+
+-- Deterministic percentile bootstrap confidence interval for the sample mean.
+export pure func bootstrapMeanCi(xs: Array[float], nBoot: int, alpha: float, seed: int) -> Result[BootstrapCi, string] ! {}
+ensures { match result { Ok(ci) => ci.lower <= ci.upper && ci.nBoot == nBoot, Err(msg) => msg != "" } }
+{
+  let n = A.length(xs);
+  if n < 1 then Err("bootstrapMeanCi requires at least 1 observation")
+  else if nBoot < 1 then Err("bootstrapMeanCi requires nBoot >= 1")
+  else if not isFinite(alpha) || alpha <= 0.0 || alpha >= 1.0 then
+    Err("bootstrapMeanCi requires alpha in (0, 1)")
+  else if not allFiniteLoop(xs, 0, n) then
+    Err("bootstrapMeanCi requires finite observations")
+  else {
+    let rng = fromSeed(seed);
+    let nf = intToFloat(n);
+    let bootMeans = bootMeansLoop(xs, n, nf, nBoot, rng, []);
+    match (mean(xs), quantile(bootMeans, alpha / 2.0), quantile(bootMeans, 1.0 - alpha / 2.0)) {
+      (Some(est), Some(lo), Some(hi)) => Ok({
+        estimate: est,
+        lower: lo,
+        upper: hi,
+        alpha: alpha,
+        nBoot: nBoot
+      }),
+      _ => Err("bootstrapMeanCi: failed to compute bootstrap quantiles")
+    }
+  }
+}

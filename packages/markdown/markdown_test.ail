@@ -1,0 +1,149 @@
+module sunholo/markdown/markdown_test
+
+import std/string (contains)
+import ./ast (
+  BlockQuote, BulletList, Code, CodeBlock, Emph, HardBreak, Heading, Image,
+  Link, OrderedList, Paragraph, SoftBreak, Strong, Table, Text, ThematicBreak,
+  blockKind, clampHeadingLevel, inlineKind, isValidHeadingLevel
+)
+import ./parser (parse, parseInlines)
+import ./render (escapeHtml, isSafeUrl, renderHtml, sanitizeUrl, toHtml, toPlainText)
+
+test "headings, paragraphs, emphasis, code, and thematic break" {
+  let md = "# Title #\n\n## Sub\n\nHello **world** and *emph* with `a < b`.\n\n---\n"
+  let blocks = parse(md)
+  assert blocks == [
+    Heading(1, [Text("Title")]),
+    Heading(2, [Text("Sub")]),
+    Paragraph([
+      Text("Hello "), Strong([Text("world")]),
+      Text(" and "), Emph([Text("emph")]),
+      Text(" with "), Code("a < b"), Text(".")
+    ]),
+    ThematicBreak
+  ]
+  assert toHtml(blocks) == "<h1>Title</h1>\n<h2>Sub</h2>\n<p>Hello <strong>world</strong> and <em>emph</em> with <code>a &lt; b</code>.</p>\n<hr />"
+  assert toPlainText(blocks) == "Title\n\nSub\n\nHello world and emph with a < b.\n\n---"
+}
+
+test "fenced code blocks with backticks and tildes" {
+  let md = "```ailang\nlet x = 1 < 2\n```\n\n~~~\nraw\n~~~\n"
+  let blocks = parse(md)
+  assert blocks == [
+    CodeBlock("ailang", "let x = 1 < 2"),
+    CodeBlock("", "raw")
+  ]
+  assert toHtml(blocks) == "<pre><code class=\"language-ailang\">let x = 1 &lt; 2</code></pre>\n<pre><code>raw</code></pre>"
+}
+
+test "block quotes, bullet lists, and ordered lists" {
+  let md = "> Quoted line\n> second\n\n- one\n- two\n\n3. three\n4. four\n"
+  let blocks = parse(md)
+  assert blocks == [
+    BlockQuote([Paragraph([Text("Quoted line"), SoftBreak, Text("second")])]),
+    BulletList([[Paragraph([Text("one")])], [Paragraph([Text("two")])]]),
+    OrderedList(3, [[Paragraph([Text("three")])], [Paragraph([Text("four")])]])
+  ]
+  let html = toHtml(blocks)
+  assert contains(html, "<blockquote>")
+  assert contains(html, "<ul>\n<li>one</li>\n<li>two</li>\n</ul>")
+  assert contains(html, "<ol start=\"3\">\n<li>three</li>\n<li>four</li>\n</ol>")
+}
+
+test "GFM pipe table parsing and HTML rendering" {
+  let md = "| Name | Score |\n| --- | ---: |\n| Alice | 10 |\n| Bob | 20 |\n"
+  let blocks = parse(md)
+  let ok = match blocks {
+    [Table(hdr, rows)] =>
+      hdr == [{ inlines: [Text("Name")] }, { inlines: [Text("Score")] }]
+      && rows == [
+        { cells: [{ inlines: [Text("Alice")] }, { inlines: [Text("10")] }] },
+        { cells: [{ inlines: [Text("Bob")] }, { inlines: [Text("20")] }] }
+      ],
+    _ => false
+  }
+  assert ok
+  assert toHtml(blocks) == "<table><thead><tr><th>Name</th><th>Score</th></tr></thead><tbody><tr><td>Alice</td><td>10</td></tr><tr><td>Bob</td><td>20</td></tr></tbody></table>"
+}
+
+test "links, images, hard breaks, escapes, and CRLF" {
+  let md = "Line1  \r\nLine2\\\r\n\\*lit\\* [Site](https://example.com \"t\") ![pic](https://example.com/a.png)"
+  let blocks = parse(md)
+  assert blocks == [
+    Paragraph([
+      Text("Line1"), HardBreak,
+      Text("Line2"), HardBreak,
+      Text("*lit* "),
+      Link("https://example.com", [Text("Site")]),
+      Text(" "),
+      Image("https://example.com/a.png", "pic")
+    ])
+  ]
+  assert isValidHeadingLevel(1) && isValidHeadingLevel(6) && (not isValidHeadingLevel(0))
+  assert clampHeadingLevel(0) == 1 && clampHeadingLevel(9) == 6
+  assert blockKind(ThematicBreak) == "thematic_break"
+  assert inlineKind(SoftBreak) == "soft_break"
+}
+
+test "XSS escaping and dangerous URL scheme rejection" {
+  assert escapeHtml("<script>&\"'") == "&lt;script&gt;&amp;&quot;&#39;"
+  assert isSafeUrl("")
+  assert isSafeUrl("/relative/path")
+  assert isSafeUrl("#section-1")
+  assert isSafeUrl("https://example.com/a?x=1")
+  assert isSafeUrl("http://example.com")
+  assert isSafeUrl("mailto:hi@example.com")
+  assert isSafeUrl("tel:+15551234")
+  assert not isSafeUrl("javascript:alert(1)")
+  assert not isSafeUrl("  JaVaScRiPt:alert(1)")
+  assert not isSafeUrl("java\tscript:alert(1)")
+  assert not isSafeUrl("java\nscript:alert(1)")
+  assert not isSafeUrl("data:text/html,<script>alert(1)</script>")
+  assert not isSafeUrl("vbscript:msgbox(1)")
+  assert not isSafeUrl("file:///etc/passwd")
+  assert sanitizeUrl("javascript:alert(1)") == ""
+
+  let evil = "<script>alert(1)</script> [click](javascript:alert(1)) ![x](data:image/svg+xml,<svg>)"
+  let html = renderHtml(evil)
+  assert contains(html, "&lt;script&gt;")
+  assert not contains(html, "<script>")
+  assert not contains(html, "javascript:")
+  assert not contains(html, "data:")
+  assert contains(html, "<a href=\"\">click</a>")
+  assert contains(html, "<img src=\"\" alt=\"x\" />")
+}
+
+test "intraword underscores and unmatched delimiters stay literal" {
+  assert parseInlines("foo_bar_baz") == [Text("foo_bar_baz")]
+  assert parseInlines("a * b") == [Text("a * b")]
+  assert parseInlines("unclosed `code") == [Text("unclosed `code")]
+  assert parseInlines("``a ` b``") == [Code("a ` b")]
+}
+
+-- Safety property: escapeHtml output never contains raw '<' or '>'
+pure func propEscapeNoAngles(s: string) -> bool
+  properties [forall(s: string) => escapeNoAnglesCheck(s)]
+{
+  escapeNoAnglesCheck(s)
+}
+
+pure func escapeNoAnglesCheck(s: string) -> bool {
+  let e = escapeHtml(s)
+  (not contains(e, "<")) && (not contains(e, ">"))
+}
+
+-- Safety property: javascript:/data:/vbscript: prefixes are always rejected
+pure func propRejectDangerousSchemes(payload: string) -> bool
+  properties [forall(payload: string) => rejectSchemesCheck(payload)]
+{
+  rejectSchemesCheck(payload)
+}
+
+pure func rejectSchemesCheck(payload: string) -> bool {
+  (not isSafeUrl("javascript:${payload}"))
+  && (not isSafeUrl("JAVASCRIPT:${payload}"))
+  && (not isSafeUrl("java\tscript:${payload}"))
+  && (not isSafeUrl("data:${payload}"))
+  && (not isSafeUrl("vbscript:${payload}"))
+  && (sanitizeUrl("javascript:${payload}") == "")
+}

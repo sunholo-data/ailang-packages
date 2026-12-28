@@ -1,0 +1,409 @@
+-- Pure spectral decompositions over sunholo/ndarray:
+-- symmetric cyclic Jacobi eigendecomposition, one-sided Jacobi thin SVD, rank, and cond.
+module sunholo/linalg/spectral
+
+import std/array (fromList, get as arrGet, length as arrLen, updateMany)
+import std/list (sortBy)
+import std/math (absFloat, hypot, intToFloat, isFinite, sqrt)
+import std/result (Err, Ok, Result)
+import pkg/sunholo/ndarray/matrix (Matrix, isValidMatrix, transpose)
+import ./types (
+  DimensionMismatch, EigenResult, LinalgError, NotConverged, SingularMatrix, SvdResult,
+  isSquareDims, isValidTol, minDim
+)
+
+pure func maxAbsArrLoop(a: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let v = absFloat(arrGet(a, i))
+    maxAbsArrLoop(a, i + 1, n, if v > best then v else best)
+  }
+
+pure func allFiniteLoop(a: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if !isFinite(arrGet(a, i)) then false
+  else allFiniteLoop(a, i + 1, n)
+
+pure func identityArrLoop(n: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else identityArrLoop(n, idx - 1, (if idx / n == idx % n then 1.0 else 0.0) :: acc)
+
+pure func checkSymLoop(data: Array[float], n: int, i: int, j: int, tol: float) -> bool =
+  if i >= n then true
+  else if j >= n then checkSymLoop(data, n, i + 1, i + 2, tol)
+  else if absFloat(arrGet(data, i * n + j) - arrGet(data, j * n + i)) > tol then false
+  else checkSymLoop(data, n, i, j + 1, tol)
+
+-- ---------------------------------------------------------------------------
+-- Symmetric cyclic Jacobi eigendecomposition
+-- ---------------------------------------------------------------------------
+
+pure func maxOffDiagLoop(a: Array[float], n: int, p: int, q: int, best: float) -> float =
+  if p >= n then best
+  else if q >= n then maxOffDiagLoop(a, n, p + 1, p + 2, best)
+  else {
+    let v = absFloat(arrGet(a, p * n + q))
+    maxOffDiagLoop(a, n, p, q + 1, if v > best then v else best)
+  }
+
+pure func jacobiRotateColsRows(
+  a: Array[float],
+  n: int,
+  p: int,
+  q: int,
+  c: float,
+  s: float,
+  k: int,
+  acc: [(int, float)]
+) -> [(int, float)] =
+  if k >= n then acc
+  else if k == p || k == q then
+    jacobiRotateColsRows(a, n, p, q, c, s, k + 1, acc)
+  else {
+    let akp = arrGet(a, k * n + p)
+    let akq = arrGet(a, k * n + q)
+    let np = c * akp - s * akq
+    let nq = s * akp + c * akq
+    let acc1 =
+      (k * n + p, np) :: (p * n + k, np) ::
+      (k * n + q, nq) :: (q * n + k, nq) :: acc
+    jacobiRotateColsRows(a, n, p, q, c, s, k + 1, acc1)
+  }
+
+pure func jacobiRotateV(
+  v: Array[float],
+  n: int,
+  p: int,
+  q: int,
+  c: float,
+  s: float,
+  k: int,
+  acc: [(int, float)]
+) -> [(int, float)] =
+  if k >= n then acc
+  else {
+    let vkp = arrGet(v, k * n + p)
+    let vkq = arrGet(v, k * n + q)
+    let np = c * vkp - s * vkq
+    let nq = s * vkp + c * vkq
+    jacobiRotateV(v, n, p, q, c, s, k + 1, (k * n + p, np) :: (k * n + q, nq) :: acc)
+  }
+
+pure func jacobiPairLoop(
+  a: Array[float],
+  v: Array[float],
+  n: int,
+  p: int,
+  q: int,
+  pairTol: float
+) -> (Array[float], Array[float]) =
+  if p >= n - 1 then (a, v)
+  else if q >= n then jacobiPairLoop(a, v, n, p + 1, p + 2, pairTol)
+  else {
+    let apq = arrGet(a, p * n + q)
+    if absFloat(apq) <= pairTol then
+      jacobiPairLoop(a, v, n, p, q + 1, pairTol)
+    else {
+      let app = arrGet(a, p * n + p)
+      let aqq = arrGet(a, q * n + q)
+      let tau = (aqq - app) / (2.0 * apq)
+      let t =
+        if tau >= 0.0 then 1.0 / (tau + sqrt(1.0 + tau * tau))
+        else -1.0 / ((0.0 - tau) + sqrt(1.0 + tau * tau))
+      let c = 1.0 / sqrt(1.0 + t * t)
+      let s = t * c
+      let npp = app - t * apq
+      let nqq = aqq + t * apq
+      let aWrites = jacobiRotateColsRows(a, n, p, q, c, s, 0, [
+        (p * n + p, npp),
+        (q * n + q, nqq),
+        (p * n + q, 0.0),
+        (q * n + p, 0.0)
+      ])
+      let vWrites = jacobiRotateV(v, n, p, q, c, s, 0, [])
+      jacobiPairLoop(updateMany(a, aWrites), updateMany(v, vWrites), n, p, q + 1, pairTol)
+    }
+  }
+
+pure func jacobiSweepLoop(
+  a: Array[float],
+  v: Array[float],
+  n: int,
+  sweep: int,
+  maxSweeps: int,
+  tol: float
+) -> Result[(Array[float], Array[float]), LinalgError] = {
+  let maxOff = maxOffDiagLoop(a, n, 0, 1, 0.0)
+  if maxOff <= tol then Ok((a, v))
+  else if sweep >= maxSweeps then Err(NotConverged("Jacobi eigendecomposition did not converge"))
+  else {
+    let (a1, v1) = jacobiPairLoop(a, v, n, 0, 1, tol * 0.1)
+    jacobiSweepLoop(a1, v1, n, sweep + 1, maxSweeps, tol)
+  }
+}
+
+pure func makeEigenPairs(a: Array[float], n: int, i: int, acc: [(float, int)]) -> [(float, int)] =
+  if i < 0 then acc
+  else makeEigenPairs(a, n, i - 1, (arrGet(a, i * n + i), i) :: acc)
+
+pure func cmpEigenDesc(p1: (float, int), p2: (float, int)) -> int = {
+  let (v1, _) = p1
+  let (v2, _) = p2
+  if v1 > v2 then -1 else if v1 < v2 then 1 else 0
+}
+
+pure func extractSortedVals(pairs: [(float, int)]) -> [float] =
+  match pairs {
+    [] => [],
+    (val, _) :: rest => val :: extractSortedVals(rest)
+  }
+
+pure func extractColOrder(pairs: [(float, int)]) -> [int] =
+  match pairs {
+    [] => [],
+    (_, idx) :: rest => idx :: extractColOrder(rest)
+  }
+
+pure func reorderColsLoop(v: Array[float], n: int, order: Array[int], r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then reorderColsLoop(v, n, order, r - 1, n - 1, acc)
+  else reorderColsLoop(v, n, order, r, c - 1, arrGet(v, r * n + arrGet(order, c)) :: acc)
+
+-- Symmetric cyclic Jacobi eigendecomposition; eigenvalues sorted descending, columns of vectors orthonormal.
+export pure func eigenSymmetric(a: Matrix, maxSweeps: int, tol: float) -> Result[EigenResult, LinalgError]
+  ensures {
+    match result {
+      Ok(res) => arrLen(res.values) == a.rows && res.vectors.rows == a.rows && res.vectors.cols == a.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
+    Err(DimensionMismatch("eigenSymmetric requires a non-empty square matrix"))
+  else if maxSweeps <= 0 || !isValidTol(tol) then
+    Err(DimensionMismatch("eigenSymmetric requires maxSweeps > 0 and tol > 0"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(NotConverged("matrix contains non-finite entries"))
+  else {
+    let n = a.rows
+    let mx = maxAbsArrLoop(a.data, 0, arrLen(a.data), 0.0)
+    let scale = if mx > 0.0 then mx else 1.0
+    if !checkSymLoop(a.data, n, 0, 1, 1.0e-10 * scale) then
+      Err(DimensionMismatch("eigenSymmetric requires a symmetric matrix"))
+    else {
+      let v0 = fromList(identityArrLoop(n, n * n - 1, []))
+      match jacobiSweepLoop(a.data, v0, n, 0, maxSweeps, tol * scale) {
+        Err(e) => Err(e),
+        Ok((aDiag, vRaw)) => {
+          let sorted = sortBy(cmpEigenDesc, makeEigenPairs(aDiag, n, n - 1, []))
+          let vals = fromList(extractSortedVals(sorted))
+          let order = fromList(extractColOrder(sorted))
+          let vecs = fromList(reorderColsLoop(vRaw, n, order, n - 1, n - 1, []))
+          Ok({ values: vals, vectors: { rows: n, cols: n, data: vecs } })
+        }
+      }
+    }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- One-sided Jacobi thin SVD (avoids squaring condition number of A^T * A)
+-- ---------------------------------------------------------------------------
+
+pure func colDotLoop(w: Array[float], cols: int, p: int, q: int, r: int, rows: int, acc: float) -> float =
+  if r >= rows then acc
+  else colDotLoop(w, cols, p, q, r + 1, rows, acc + arrGet(w, r * cols + p) * arrGet(w, r * cols + q))
+
+pure func rotateTwoColsWrites(
+  m: Array[float],
+  rows: int,
+  cols: int,
+  p: int,
+  q: int,
+  c: float,
+  s: float,
+  r: int,
+  acc: [(int, float)]
+) -> [(int, float)] =
+  if r >= rows then acc
+  else {
+    let mp = arrGet(m, r * cols + p)
+    let mq = arrGet(m, r * cols + q)
+    let np = c * mp - s * mq
+    let nq = s * mp + c * mq
+    rotateTwoColsWrites(m, rows, cols, p, q, c, s, r + 1, (r * cols + p, np) :: (r * cols + q, nq) :: acc)
+  }
+
+pure func svdPairLoop(
+  w: Array[float],
+  v: Array[float],
+  m: int,
+  n: int,
+  p: int,
+  q: int,
+  tol: float,
+  rotated: bool
+) -> (Array[float], Array[float], bool) =
+  if p >= n - 1 then (w, v, rotated)
+  else if q >= n then svdPairLoop(w, v, m, n, p + 1, p + 2, tol, rotated)
+  else {
+    let alpha = colDotLoop(w, n, p, p, 0, m, 0.0)
+    let beta = colDotLoop(w, n, q, q, 0, m, 0.0)
+    let gamma = colDotLoop(w, n, p, q, 0, m, 0.0)
+    let denom = sqrt(alpha * beta)
+    if denom == 0.0 || absFloat(gamma) <= tol * denom then
+      svdPairLoop(w, v, m, n, p, q + 1, tol, rotated)
+    else {
+      let zeta = (beta - alpha) / (2.0 * gamma)
+      let t =
+        if zeta >= 0.0 then 1.0 / (zeta + sqrt(1.0 + zeta * zeta))
+        else -1.0 / ((0.0 - zeta) + sqrt(1.0 + zeta * zeta))
+      let c = 1.0 / sqrt(1.0 + t * t)
+      let s = c * t
+      let w1 = updateMany(w, rotateTwoColsWrites(w, m, n, p, q, c, s, 0, []))
+      let v1 = updateMany(v, rotateTwoColsWrites(v, n, n, p, q, c, s, 0, []))
+      svdPairLoop(w1, v1, m, n, p, q + 1, tol, true)
+    }
+  }
+
+pure func svdSweepLoop(
+  w: Array[float],
+  v: Array[float],
+  m: int,
+  n: int,
+  sweep: int,
+  maxSweeps: int,
+  tol: float
+) -> Result[(Array[float], Array[float]), LinalgError] =
+  if sweep >= maxSweeps then Err(NotConverged("one-sided Jacobi SVD did not converge"))
+  else {
+    let (w1, v1, rotated) = svdPairLoop(w, v, m, n, 0, 1, tol, false)
+    if !rotated then Ok((w1, v1))
+    else svdSweepLoop(w1, v1, m, n, sweep + 1, maxSweeps, tol)
+  }
+
+pure func colNormLoop(w: Array[float], cols: int, c: int, r: int, rows: int, acc: float) -> float =
+  if r >= rows then acc
+  else colNormLoop(w, cols, c, r + 1, rows, hypot(acc, arrGet(w, r * cols + c)))
+
+pure func makeSvdPairs(w: Array[float], m: int, n: int, c: int, acc: [(float, int)]) -> [(float, int)] =
+  if c < 0 then acc
+  else makeSvdPairs(w, m, n, c - 1, (colNormLoop(w, n, c, 0, m, 0.0), c) :: acc)
+
+pure func buildThinULoop(w: Array[float], m: int, n: int, order: Array[int], sigmas: Array[float], r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then buildThinULoop(w, m, n, order, sigmas, r - 1, n - 1, acc)
+  else {
+    let s = arrGet(sigmas, c)
+    let val = if s > 0.0 then arrGet(w, r * n + arrGet(order, c)) / s else 0.0
+    buildThinULoop(w, m, n, order, sigmas, r, c - 1, val :: acc)
+  }
+
+pure func buildVtLoop(v: Array[float], n: int, order: Array[int], r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then buildVtLoop(v, n, order, r - 1, n - 1, acc)
+  else buildVtLoop(v, n, order, r, c - 1, arrGet(v, c * n + arrGet(order, r)) :: acc)
+
+pure func svdTall(a: Matrix) -> Result[SvdResult, LinalgError] = {
+  let m = a.rows
+  let n = a.cols
+  let v0 = fromList(identityArrLoop(n, n * n - 1, []))
+  match svdSweepLoop(a.data, v0, m, n, 0, 100, 1.0e-13) {
+    Err(e) => Err(e),
+    Ok((wFinal, vFinal)) => {
+      let sorted = sortBy(cmpEigenDesc, makeSvdPairs(wFinal, m, n, n - 1, []))
+      let sArr = fromList(extractSortedVals(sorted))
+      let order = fromList(extractColOrder(sorted))
+      let uData = fromList(buildThinULoop(wFinal, m, n, order, sArr, m - 1, n - 1, []))
+      let vtData = fromList(buildVtLoop(vFinal, n, order, n - 1, n - 1, []))
+      Ok({
+        u: { rows: m, cols: n, data: uData },
+        s: sArr,
+        vt: { rows: n, cols: n, data: vtData }
+      })
+    }
+  }
+}
+
+-- Thin singular value decomposition A = U * diag(s) * Vt using one-sided Jacobi rotations.
+-- Handles both tall/square (m >= n) and wide (m < n) matrices.
+export pure func svd(a: Matrix) -> Result[SvdResult, LinalgError]
+  ensures {
+    match result {
+      Ok(res) =>
+        let k = minDim(a.rows, a.cols)
+        res.u.rows == a.rows && res.u.cols == k &&
+        arrLen(res.s) == k &&
+        res.vt.rows == k && res.vt.cols == a.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || a.rows <= 0 || a.cols <= 0 then
+    Err(DimensionMismatch("svd requires a non-empty matrix"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(NotConverged("matrix contains non-finite entries"))
+  else if a.rows >= a.cols then
+    svdTall(a)
+  else
+    match svdTall(transpose(a)) {
+      Err(e) => Err(e),
+      Ok(res) =>
+        Ok({
+          u: transpose(res.vt),
+          s: res.s,
+          vt: transpose(res.u)
+        })
+    }
+}
+
+pure func countAboveLoop(s: Array[float], tol: float, i: int, n: int, acc: int) -> int =
+  if i >= n then acc
+  else countAboveLoop(s, tol, i + 1, n, if arrGet(s, i) > tol then acc + 1 else acc)
+
+-- Numerical rank from SVD. When tol <= 0.0, uses max(m, n) * eps * s_max.
+export pure func rank(a: Matrix, tol: float) -> Result[int, LinalgError]
+  ensures {
+    match result {
+      Ok(r) => r >= 0 && r <= minDim(a.rows, a.cols),
+      Err(_) => true
+    }
+  }
+{
+  match svd(a) {
+    Err(e) => Err(e),
+    Ok(res) => {
+      let k = arrLen(res.s)
+      let sMax = if k > 0 then arrGet(res.s, 0) else 0.0
+      let maxMN = if a.rows >= a.cols then a.rows else a.cols
+      let effTol = if tol > 0.0 then tol else intToFloat(maxMN) * 2.220446049250313e-16 * sMax
+      Ok(countAboveLoop(res.s, effTol, 0, k, 0))
+    }
+  }
+}
+
+-- 2-norm condition number s_max / s_min from SVD; Err(SingularMatrix) if s_min == 0.
+export pure func cond(a: Matrix) -> Result[float, LinalgError]
+  ensures {
+    match result {
+      Ok(c) => c >= 1.0,
+      Err(_) => true
+    }
+  }
+{
+  match svd(a) {
+    Err(e) => Err(e),
+    Ok(res) => {
+      let k = arrLen(res.s)
+      if k == 0 then Err(SingularMatrix("matrix is empty"))
+      else {
+        let sMax = arrGet(res.s, 0)
+        let sMin = arrGet(res.s, k - 1)
+        if sMin <= 0.0 || sMax <= 0.0 then
+          Err(SingularMatrix("matrix is singular; condition number is infinite"))
+        else
+          Ok(sMax / sMin)
+      }
+    }
+  }
+}

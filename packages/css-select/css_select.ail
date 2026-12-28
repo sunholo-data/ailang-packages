@@ -1,0 +1,482 @@
+-- Pure CSS selector parser and matcher over std/xml.XmlNode (and std/html trees).
+--
+-- Zero effects (! {}).
+-- Supports: *, tag, #id, .class, [attr], [attr=v], [attr^=v], [attr$=v], [attr*=v],
+-- compound selectors, selector lists (,), descendant (A B), child (A > B),
+-- adjacent sibling (A + B), general sibling (A ~ B), :first-child, :last-child.
+-- Text and Comment nodes are ignored when computing sibling order and child positions.
+
+module sunholo/css_select/css_select
+
+import std/list (any as listAny, length as listLen, reverse as listRev, foldl)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAtOr, charCode, contains, endsWith, length as strLen, startsWith, substring, trim, words)
+import std/xml (XmlNode, Element)
+
+export type AttrOp =
+  | AttrExists
+  | AttrEq
+  | AttrPrefix
+  | AttrSuffix
+  | AttrContains
+  deriving (Eq)
+
+export type SimpleSelector =
+  | SelAny
+  | SelTag(string)
+  | SelId(string)
+  | SelClass(string)
+  | SelAttr(string, AttrOp, string)
+  | SelFirstChild
+  | SelLastChild
+  deriving (Eq)
+
+export type Combinator =
+  | CombDescendant
+  | CombChild
+  | CombAdjacent
+  | CombGeneralSibling
+  deriving (Eq)
+
+export type ComplexSelector = {
+  head: [SimpleSelector],
+  tail: [(Combinator, [SimpleSelector])]
+} deriving (Eq)
+
+export type SelectorList = [ComplexSelector]
+
+-- Internal cursor carrying full immutable ancestor and preceding-sibling context.
+type NodeCtx =
+  | NoCtx
+  | NodeCtx(XmlNode, bool, bool, bool, [NodeCtx], [NodeCtx])
+
+pure func isSpace(ch: string) -> bool ! {} =
+  ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+
+pure func skipWs(s: string, i: int, n: int) -> int ! {} =
+  if i >= n then i
+  else if isSpace(charAtOr(s, i, "")) then skipWs(s, i + 1, n)
+  else i
+
+pure func isIdentChar(ch: string) -> bool ! {} = {
+  if strLen(ch) != 1 then false
+  else {
+    let c = charCode(ch);
+    (c >= 97 && c <= 122) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 48 && c <= 57) ||
+    ch == "-" || ch == "_" || ch == "\\" || c > 127
+  }
+}
+
+pure func isAttrNameChar(ch: string) -> bool ! {} =
+  isIdentChar(ch) || ch == ":"
+
+pure func scanIdent(s: string, i: int, n: int) -> int ! {} =
+  if i >= n then i
+  else if isIdentChar(charAtOr(s, i, "")) then scanIdent(s, i + 1, n)
+  else i
+
+pure func scanAttrName(s: string, i: int, n: int) -> int ! {} =
+  if i >= n then i
+  else if isAttrNameChar(charAtOr(s, i, "")) then scanAttrName(s, i + 1, n)
+  else i
+
+pure func parseQuotedLoop(s: string, i: int, n: int, quote: string, acc: string) -> Result[(string, int), string] ! {} =
+  if i >= n then Err("unterminated quoted string in attribute selector")
+  else {
+    let ch = charAtOr(s, i, "");
+    if ch == "\\" then
+      if i + 1 >= n then Err("trailing escape in quoted attribute value")
+      else parseQuotedLoop(s, i + 2, n, quote, "${acc}${charAtOr(s, i + 1, "")}")
+    else if ch == quote then Ok((acc, i + 1))
+    else parseQuotedLoop(s, i + 1, n, quote, "${acc}${ch}")
+  }
+
+pure func scanUnquotedAttrVal(s: string, i: int, n: int) -> int ! {} =
+  if i >= n then i
+  else {
+    let ch = charAtOr(s, i, "");
+    if ch == "]" || isSpace(ch) then i
+    else scanUnquotedAttrVal(s, i + 1, n)
+  }
+
+pure func parseAttrSelector(s: string, startAfterBracket: int, n: int) -> Result[(SimpleSelector, int), string] ! {} = {
+  let i0 = skipWs(s, startAfterBracket, n);
+  let nameEnd = scanAttrName(s, i0, n);
+  if nameEnd == i0 then Err("expected attribute name at position ${show(i0)}")
+  else {
+    let attrName = substring(s, i0, nameEnd);
+    let i1 = skipWs(s, nameEnd, n);
+    if i1 >= n then Err("unterminated '[' attribute selector")
+    else {
+      let c1 = charAtOr(s, i1, "");
+      if c1 == "]" then Ok((SelAttr(attrName, AttrExists, ""), i1 + 1))
+      else {
+        let opRes =
+          if c1 == "=" then Ok((AttrEq, i1 + 1))
+          else if i1 + 1 < n && charAtOr(s, i1 + 1, "") == "=" then
+            match c1 {
+              "^" => Ok((AttrPrefix, i1 + 2)),
+              "$" => Ok((AttrSuffix, i1 + 2)),
+              "*" => Ok((AttrContains, i1 + 2)),
+              _ => Err("unsupported attribute operator '${c1}=' at position ${show(i1)}")
+            }
+          else Err("expected '=' or ']' in attribute selector at position ${show(i1)}");
+        match opRes {
+          Err(e) => Err(e),
+          Ok((op, afterOp)) => {
+            let i2 = skipWs(s, afterOp, n);
+            if i2 >= n then Err("expected attribute value at position ${show(i2)}")
+            else {
+              let vc = charAtOr(s, i2, "");
+              let valRes =
+                if vc == "\"" || vc == "'" then parseQuotedLoop(s, i2 + 1, n, vc, "")
+                else {
+                  let vEnd = scanUnquotedAttrVal(s, i2, n);
+                  if vEnd == i2 then Err("empty unquoted attribute value at position ${show(i2)}")
+                  else Ok((substring(s, i2, vEnd), vEnd))
+                };
+              match valRes {
+                Err(e) => Err(e),
+                Ok((val, afterVal)) => {
+                  let i3 = skipWs(s, afterVal, n);
+                  if i3 >= n || charAtOr(s, i3, "") != "]" then
+                    Err("expected ']' to close attribute selector at position ${show(i3)}")
+                  else Ok((SelAttr(attrName, op, val), i3 + 1))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func isCompoundBoundary(ch: string) -> bool ! {} =
+  ch == "," || ch == ">" || ch == "+" || ch == "~" || isSpace(ch)
+
+pure func parseCompoundLoop(s: string, i: int, n: int, acc: [SimpleSelector]) -> Result[([SimpleSelector], int), string] ! {} = {
+  if i >= n then
+    if listLen(acc) == 0 then Err("expected selector at end of input")
+    else Ok((listRev(acc), i))
+  else {
+    let ch = charAtOr(s, i, "");
+    if isCompoundBoundary(ch) then
+      if listLen(acc) == 0 then Err("expected selector before '${ch}' at position ${show(i)}")
+      else Ok((listRev(acc), i))
+    else if ch == "*" then
+      parseCompoundLoop(s, i + 1, n, SelAny :: acc)
+    else if ch == "#" then {
+      let endIdx = scanIdent(s, i + 1, n);
+      if endIdx == i + 1 then Err("expected id name after '#' at position ${show(i)}")
+      else parseCompoundLoop(s, endIdx, n, SelId(substring(s, i + 1, endIdx)) :: acc)
+    } else if ch == "." then {
+      let endIdx = scanIdent(s, i + 1, n);
+      if endIdx == i + 1 then Err("expected class name after '.' at position ${show(i)}")
+      else parseCompoundLoop(s, endIdx, n, SelClass(substring(s, i + 1, endIdx)) :: acc)
+    } else if ch == "[" then
+      match parseAttrSelector(s, i + 1, n) {
+        Err(e) => Err(e),
+        Ok((sel, nextIdx)) => parseCompoundLoop(s, nextIdx, n, sel :: acc)
+      }
+    else if ch == ":" then {
+      let endIdx = scanIdent(s, i + 1, n);
+      let pseudo = substring(s, i + 1, endIdx);
+      match pseudo {
+        "first-child" => parseCompoundLoop(s, endIdx, n, SelFirstChild :: acc),
+        "last-child" => parseCompoundLoop(s, endIdx, n, SelLastChild :: acc),
+        _ => Err("unsupported pseudo-class ':${pseudo}' at position ${show(i)}")
+      }
+    } else if isIdentChar(ch) then {
+      let endIdx = scanIdent(s, i, n);
+      parseCompoundLoop(s, endIdx, n, SelTag(substring(s, i, endIdx)) :: acc)
+    } else Err("unexpected character '${ch}' in selector at position ${show(i)}")
+  }
+}
+
+pure func parseComplexTail(
+  s: string,
+  i: int,
+  n: int,
+  head: [SimpleSelector],
+  tailRev: [(Combinator, [SimpleSelector])]
+) -> Result[(ComplexSelector, int), string] ! {} = {
+  let i1 = skipWs(s, i, n);
+  let sawWs = i1 > i;
+  if i1 >= n || charAtOr(s, i1, "") == "," then
+    Ok(({ head: head, tail: listRev(tailRev) }, i1))
+  else {
+    let ch = charAtOr(s, i1, "");
+    let combRes =
+      if ch == ">" then Ok((CombChild, skipWs(s, i1 + 1, n)))
+      else if ch == "+" then Ok((CombAdjacent, skipWs(s, i1 + 1, n)))
+      else if ch == "~" then Ok((CombGeneralSibling, skipWs(s, i1 + 1, n)))
+      else if sawWs then Ok((CombDescendant, i1))
+      else Err("unexpected character '${ch}' at position ${show(i1)}");
+    match combRes {
+      Err(e) => Err(e),
+      Ok((comb, nextStart)) =>
+        match parseCompoundLoop(s, nextStart, n, []) {
+          Err(e) => Err(e),
+          Ok((comp, afterComp)) =>
+            parseComplexTail(s, afterComp, n, head, (comb, comp) :: tailRev)
+        }
+    }
+  }
+}
+
+pure func parseComplex(s: string, i: int, n: int) -> Result[(ComplexSelector, int), string] ! {} = {
+  let i0 = skipWs(s, i, n);
+  match parseCompoundLoop(s, i0, n, []) {
+    Err(e) => Err(e),
+    Ok((head, afterHead)) => parseComplexTail(s, afterHead, n, head, [])
+  }
+}
+
+pure func parseSelectorListLoop(s: string, i: int, n: int, acc: [ComplexSelector]) -> Result[SelectorList, string] ! {} =
+  match parseComplex(s, i, n) {
+    Err(e) => Err(e),
+    Ok((sel, afterSel)) => {
+      let nextAcc = sel :: acc;
+      let i1 = skipWs(s, afterSel, n);
+      if i1 >= n then Ok(listRev(nextAcc))
+      else if charAtOr(s, i1, "") == "," then parseSelectorListLoop(s, i1 + 1, n, nextAcc)
+      else Err("unexpected trailing input at position ${show(i1)}")
+    }
+  }
+
+-- Parse a CSS selector string (may be a comma-separated selector list).
+export pure func parseSelector(input: string) -> Result[SelectorList, string] ! {}
+ensures { match result { Ok(xs) => listLen(xs) > 0, Err(msg) => msg != "" } }
+{
+  let s = trim(input);
+  let n = strLen(s);
+  if n == 0 then Err("empty CSS selector")
+  else parseSelectorListLoop(s, 0, n, [])
+}
+
+pure func lookupAttr(attrs: [{ name: string, value: string }], target: string) -> Option[string] ! {} =
+  match attrs {
+    [] => None,
+    a :: rest =>
+      if a.name == target then Some(a.value)
+      else lookupAttr(rest, target)
+  }
+
+pure func matchAttrOp(actual: string, op: AttrOp, expected: string) -> bool ! {} =
+  match op {
+    AttrExists => true,
+    AttrEq => actual == expected,
+    AttrPrefix => expected != "" && startsWith(actual, expected),
+    AttrSuffix => expected != "" && endsWith(actual, expected),
+    AttrContains => expected != "" && contains(actual, expected)
+  }
+
+pure func matchSimple(sel: SimpleSelector, ctx: NodeCtx) -> bool ! {} =
+  match ctx {
+    NoCtx => false,
+    NodeCtx(node, hasParent, isFirst, isLast, _, _) =>
+      match node {
+        Element(tag, attrs, _) =>
+          match sel {
+            SelAny => true,
+            SelTag(expected) => tag == expected,
+            SelId(expected) =>
+              match lookupAttr(attrs, "id") {
+                Some(v) => v == expected,
+                None => false
+              },
+            SelClass(cls) =>
+              match lookupAttr(attrs, "class") {
+                Some(v) => listAny(\tok. tok == cls, words(v)),
+                None => false
+              },
+            SelAttr(name, op, val) =>
+              match lookupAttr(attrs, name) {
+                Some(actual) => matchAttrOp(actual, op, val),
+                None => false
+              },
+            SelFirstChild => hasParent && isFirst,
+            SelLastChild => hasParent && isLast
+          },
+        _ => false
+      }
+  }
+
+pure func matchCompound(parts: [SimpleSelector], ctx: NodeCtx) -> bool ! {} =
+  match parts {
+    [] => true,
+    p :: rest => if matchSimple(p, ctx) then matchCompound(rest, ctx) else false
+  }
+
+-- Build reversed right-to-left chain: (targetCompound, [(combinatorToLeft, leftCompound), ...])
+pure func reverseComplex(
+  cur: [SimpleSelector],
+  tail: [(Combinator, [SimpleSelector])],
+  acc: [(Combinator, [SimpleSelector])]
+) -> ([SimpleSelector], [(Combinator, [SimpleSelector])]) ! {} =
+  match tail {
+    [] => (cur, acc),
+    (comb, nextComp) :: rest => reverseComplex(nextComp, rest, (comb, cur) :: acc)
+  }
+
+pure func matchAnyAncestor(ancestors: [NodeCtx], comp: [SimpleSelector], rest: [(Combinator, [SimpleSelector])]) -> bool ! {} =
+  match ancestors {
+    [] => false,
+    anc :: more =>
+      if matchChain(anc, comp, rest) then true
+      else matchAnyAncestor(more, comp, rest)
+  }
+
+pure func matchAnyPrevSib(sibs: [NodeCtx], comp: [SimpleSelector], rest: [(Combinator, [SimpleSelector])]) -> bool ! {} =
+  match sibs {
+    [] => false,
+    sib :: more =>
+      if matchChain(sib, comp, rest) then true
+      else matchAnyPrevSib(more, comp, rest)
+  }
+
+pure func matchChain(ctx: NodeCtx, target: [SimpleSelector], rest: [(Combinator, [SimpleSelector])]) -> bool ! {} = {
+  if not matchCompound(target, ctx) then false
+  else
+    match rest {
+      [] => true,
+      (comb, prevComp) :: more =>
+        match ctx {
+          NoCtx => false,
+          NodeCtx(_, _, _, _, prevSibs, ancestors) =>
+            match comb {
+              CombChild =>
+                match ancestors {
+                  parent :: _ => matchChain(parent, prevComp, more),
+                  [] => false
+                },
+              CombDescendant =>
+                matchAnyAncestor(ancestors, prevComp, more),
+              CombAdjacent =>
+                match prevSibs {
+                  prev :: _ => matchChain(prev, prevComp, more),
+                  [] => false
+                },
+              CombGeneralSibling =>
+                matchAnyPrevSib(prevSibs, prevComp, more)
+            }
+        }
+    }
+}
+
+pure func matchComplex(sel: ComplexSelector, ctx: NodeCtx) -> bool ! {} = {
+  let (target, revSteps) = reverseComplex(sel.head, sel.tail, []);
+  matchChain(ctx, target, revSteps)
+}
+
+pure func matchAnySelector(sels: SelectorList, ctx: NodeCtx) -> bool ! {} =
+  match sels {
+    [] => false,
+    s :: rest => if matchComplex(s, ctx) then true else matchAnySelector(rest, ctx)
+  }
+
+-- Check whether a standalone XmlNode matches the selector list (no parent/sibling context).
+export pure func matches(sel: SelectorList, node: XmlNode) -> bool ! {}
+ensures { match node { Element(_, _, _) => true, _ => not result } }
+{
+  match node {
+    Element(_, _, _) => matchAnySelector(sel, NodeCtx(node, false, false, false, [], [])),
+    _ => false
+  }
+}
+
+pure func filterElements(children: [XmlNode], acc: [XmlNode]) -> [XmlNode] ! {} =
+  match children {
+    [] => listRev(acc),
+    c :: rest =>
+      match c {
+        Element(_, _, _) => filterElements(rest, c :: acc),
+        _ => filterElements(rest, acc)
+      }
+  }
+
+pure func collectChildren(
+  sels: SelectorList,
+  elems: [XmlNode],
+  idx: int,
+  total: int,
+  prevSibs: [NodeCtx],
+  ancestors: [NodeCtx],
+  accRev: [XmlNode]
+) -> [XmlNode] ! {} =
+  match elems {
+    [] => accRev,
+    el :: rest => {
+      let ctx = NodeCtx(el, true, idx == 0, idx == total - 1, prevSibs, ancestors);
+      let nextAcc = collectNode(sels, ctx, accRev);
+      collectChildren(sels, rest, idx + 1, total, ctx :: prevSibs, ancestors, nextAcc)
+    }
+  }
+
+pure func collectNode(sels: SelectorList, ctx: NodeCtx, accRev: [XmlNode]) -> [XmlNode] ! {} =
+  match ctx {
+    NoCtx => accRev,
+    NodeCtx(node, _, _, _, _, ancestors) =>
+      match node {
+        Element(_, _, children) => {
+          let acc1 = if matchAnySelector(sels, ctx) then node :: accRev else accRev;
+          let elemKids = filterElements(children, []);
+          collectChildren(sels, elemKids, 0, listLen(elemKids), [], ctx :: ancestors, acc1)
+        },
+        _ => accRev
+      }
+  }
+
+-- Find all elements in root (including root itself) matching the selector list,
+-- in document pre-order without duplicates.
+export pure func selectAll(sel: SelectorList, root: XmlNode) -> [XmlNode] ! {}
+ensures { match root { Element(_, _, _) => true, _ => listLen(result) == 0 } }
+{
+  let rootCtx = NodeCtx(root, false, false, false, [], []);
+  listRev(collectNode(sel, rootCtx, []))
+}
+
+pure func findFirstChildren(
+  sels: SelectorList,
+  elems: [XmlNode],
+  idx: int,
+  total: int,
+  prevSibs: [NodeCtx],
+  ancestors: [NodeCtx]
+) -> Option[XmlNode] ! {} =
+  match elems {
+    [] => None,
+    el :: rest => {
+      let ctx = NodeCtx(el, true, idx == 0, idx == total - 1, prevSibs, ancestors);
+      match findFirstNode(sels, ctx) {
+        Some(hit) => Some(hit),
+        None => findFirstChildren(sels, rest, idx + 1, total, ctx :: prevSibs, ancestors)
+      }
+    }
+  }
+
+pure func findFirstNode(sels: SelectorList, ctx: NodeCtx) -> Option[XmlNode] ! {} =
+  match ctx {
+    NoCtx => None,
+    NodeCtx(node, _, _, _, _, ancestors) =>
+      match node {
+        Element(_, _, children) =>
+          if matchAnySelector(sels, ctx) then Some(node)
+          else {
+            let elemKids = filterElements(children, []);
+            findFirstChildren(sels, elemKids, 0, listLen(elemKids), [], ctx :: ancestors)
+          },
+        _ => None
+      }
+  }
+
+-- Find the first element in root (including root itself) matching the selector list.
+export pure func selectFirst(sel: SelectorList, root: XmlNode) -> Option[XmlNode] ! {}
+ensures { match root { Element(_, _, _) => true, _ => match result { None => true, Some(_) => false } } }
+{
+  findFirstNode(sel, NodeCtx(root, false, false, false, [], []))
+}

@@ -1,0 +1,293 @@
+-- Pure time-series primitives over Array[float].
+--
+-- All functions are pure (! {}) and total:
+--   - lag/lead/diff/pctChange return [] for negative k.
+--   - rollSum/rollMean/rollMin/rollMax/rollStd return [] for window <= 0.
+--   - rollStd uses sample std dev (ddof=1, compensated two-pass variance) and yields
+--     None when window < 2.
+--   - ewma uses pandas adjust=False recursion and returns None outside (0, 1].
+--   - autocorr uses the full-series biased ACF estimator (autocorr(xs, 0) == 1.0
+--     for non-constant series).
+module sunholo/timeseries/series
+
+import std/array (fromList, get, length)
+import std/list (reverse)
+import std/math (intToFloat, sqrt)
+import std/option (None, Option, Some)
+
+-- Pure scalar helper: non-negative variance clamping against tiny floating-point roundoff.
+export pure func clampNonNeg(v: float) -> float
+  ensures { result >= 0.0 }
+{
+  if v < 0.0 then 0.0 else v
+}
+
+pure func lagLoop(xs: Array[float], k: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < k then None else Some(get(xs, i - k))
+    lagLoop(xs, k, i + 1, n, v :: acc)
+  }
+
+-- Shift series right by k >= 0 positions, filling leading entries with None.
+-- Returns empty array for k < 0.
+export pure func lag(xs: Array[float], k: int) -> Array[Option[float]]
+  ensures { if k >= 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if k < 0 then fromList([])
+  else fromList(lagLoop(xs, k, 0, length(xs), []))
+}
+
+pure func leadLoop(xs: Array[float], k: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i + k >= n then None else Some(get(xs, i + k))
+    leadLoop(xs, k, i + 1, n, v :: acc)
+  }
+
+-- Shift series left by k >= 0 positions, filling trailing entries with None.
+-- Returns empty array for k < 0.
+export pure func lead(xs: Array[float], k: int) -> Array[Option[float]]
+  ensures { if k >= 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if k < 0 then fromList([])
+  else fromList(leadLoop(xs, k, 0, length(xs), []))
+}
+
+pure func diffLoop(xs: Array[float], k: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < k then None else Some(get(xs, i) - get(xs, i - k))
+    diffLoop(xs, k, i + 1, n, v :: acc)
+  }
+
+-- First-order difference at lag k >= 0: xs[i] - xs[i - k] (None for i < k).
+-- Returns empty array for k < 0.
+export pure func diff(xs: Array[float], k: int) -> Array[Option[float]]
+  ensures { if k >= 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if k < 0 then fromList([])
+  else fromList(diffLoop(xs, k, 0, length(xs), []))
+}
+
+pure func pctChangeLoop(xs: Array[float], k: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < k then None
+            else {
+              let prev = get(xs, i - k)
+              if prev == 0.0 then None
+              else Some((get(xs, i) - prev) / prev)
+            }
+    pctChangeLoop(xs, k, i + 1, n, v :: acc)
+  }
+
+-- Percentage change at lag k >= 0: (xs[i] - xs[i - k]) / xs[i - k].
+-- Returns None where i < k or xs[i - k] == 0.0; empty array for k < 0.
+export pure func pctChange(xs: Array[float], k: int) -> Array[Option[float]]
+  ensures { if k >= 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if k < 0 then fromList([])
+  else fromList(pctChangeLoop(xs, k, 0, length(xs), []))
+}
+
+pure func cumsumLoop(xs: Array[float], i: int, n: int, running: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let next = running + get(xs, i)
+    cumsumLoop(xs, i + 1, n, next, next :: acc)
+  }
+
+-- Cumulative sum of xs (same length as xs).
+export pure func cumsum(xs: Array[float]) -> Array[float]
+  ensures { length(result) == length(xs) }
+{
+  fromList(cumsumLoop(xs, 0, length(xs), 0.0, []))
+}
+
+pure func expandingMeanLoop(xs: Array[float], i: int, n: int, running: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let next = running + get(xs, i)
+    expandingMeanLoop(xs, i + 1, n, next, (next / intToFloat(i + 1)) :: acc)
+  }
+
+-- Expanding arithmetic mean up to each index i (same length as xs).
+export pure func expandingMean(xs: Array[float]) -> Array[float]
+  ensures { length(result) == length(xs) }
+{
+  fromList(expandingMeanLoop(xs, 0, length(xs), 0.0, []))
+}
+
+pure func ewmaLoop(xs: Array[float], alpha: float, oneMinus: float, i: int, n: int, prev: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let cur = alpha * get(xs, i) + oneMinus * prev
+    ewmaLoop(xs, alpha, oneMinus, i + 1, n, cur, cur :: acc)
+  }
+
+-- Exponentially weighted moving average (adjust=False convention):
+-- y[0] = x[0], y[i] = alpha * x[i] + (1 - alpha) * y[i - 1].
+-- Returns None unless 0.0 < alpha && alpha <= 1.0 (handles NaN safely).
+export pure func ewma(xs: Array[float], alpha: float) -> Option[Array[float]]
+  ensures { match result { Some(arr) => length(arr) == length(xs), None => !(alpha > 0.0 && alpha <= 1.0) } }
+{
+  if !(alpha > 0.0 && alpha <= 1.0) then None
+  else {
+    let n = length(xs)
+    if n == 0 then Some(fromList([]))
+    else {
+      let x0 = get(xs, 0)
+      Some(fromList(ewmaLoop(xs, alpha, 1.0 - alpha, 1, n, x0, [x0])))
+    }
+  }
+}
+
+pure func windowSum(xs: Array[float], start: int, endIdx: int, acc: float) -> float =
+  if start >= endIdx then acc
+  else windowSum(xs, start + 1, endIdx, acc + get(xs, start))
+
+pure func rollSumLoop(xs: Array[float], w: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < w - 1 then None
+            else Some(windowSum(xs, i - w + 1, i + 1, 0.0))
+    rollSumLoop(xs, w, i + 1, n, v :: acc)
+  }
+
+-- Trailing rolling sum over windows of size w > 0 (None for i < w - 1).
+-- Returns empty array for w <= 0.
+export pure func rollSum(xs: Array[float], w: int) -> Array[Option[float]]
+  ensures { if w > 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if w <= 0 then fromList([])
+  else fromList(rollSumLoop(xs, w, 0, length(xs), []))
+}
+
+pure func rollMeanLoop(xs: Array[float], w: int, wf: float, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < w - 1 then None
+            else Some(windowSum(xs, i - w + 1, i + 1, 0.0) / wf)
+    rollMeanLoop(xs, w, wf, i + 1, n, v :: acc)
+  }
+
+-- Trailing rolling mean over windows of size w > 0 (None for i < w - 1).
+-- Returns empty array for w <= 0.
+export pure func rollMean(xs: Array[float], w: int) -> Array[Option[float]]
+  ensures { if w > 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if w <= 0 then fromList([])
+  else fromList(rollMeanLoop(xs, w, intToFloat(w), 0, length(xs), []))
+}
+
+pure func windowMin(xs: Array[float], start: int, endIdx: int, cur: float) -> float =
+  if start >= endIdx then cur
+  else {
+    let x = get(xs, start)
+    let next = if x != x || (cur == cur && x < cur) then x else cur
+    windowMin(xs, start + 1, endIdx, next)
+  }
+
+pure func rollMinLoop(xs: Array[float], w: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < w - 1 then None
+            else {
+              let start = i - w + 1
+              Some(windowMin(xs, start + 1, i + 1, get(xs, start)))
+            }
+    rollMinLoop(xs, w, i + 1, n, v :: acc)
+  }
+
+-- Trailing rolling minimum over windows of size w > 0 (None for i < w - 1).
+-- Returns empty array for w <= 0.
+export pure func rollMin(xs: Array[float], w: int) -> Array[Option[float]]
+  ensures { if w > 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if w <= 0 then fromList([])
+  else fromList(rollMinLoop(xs, w, 0, length(xs), []))
+}
+
+pure func windowMax(xs: Array[float], start: int, endIdx: int, cur: float) -> float =
+  if start >= endIdx then cur
+  else {
+    let x = get(xs, start)
+    let next = if x != x || (cur == cur && x > cur) then x else cur
+    windowMax(xs, start + 1, endIdx, next)
+  }
+
+pure func rollMaxLoop(xs: Array[float], w: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if i < w - 1 then None
+            else {
+              let start = i - w + 1
+              Some(windowMax(xs, start + 1, i + 1, get(xs, start)))
+            }
+    rollMaxLoop(xs, w, i + 1, n, v :: acc)
+  }
+
+-- Trailing rolling maximum over windows of size w > 0 (None for i < w - 1).
+-- Returns empty array for w <= 0.
+export pure func rollMax(xs: Array[float], w: int) -> Array[Option[float]]
+  ensures { if w > 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if w <= 0 then fromList([])
+  else fromList(rollMaxLoop(xs, w, 0, length(xs), []))
+}
+
+pure func compSSLoop(xs: Array[float], start: int, endIdx: int, m: float, s1: float, s2: float) -> (float, float) =
+  if start >= endIdx then (s1, s2)
+  else {
+    let d = get(xs, start) - m
+    compSSLoop(xs, start + 1, endIdx, m, s1 + d, s2 + d * d)
+  }
+
+pure func windowSampleStd(xs: Array[float], start: int, endIdx: int, w: int) -> float {
+  let wf = intToFloat(w)
+  let m = windowSum(xs, start, endIdx, 0.0) / wf
+  let (s1, s2) = compSSLoop(xs, start, endIdx, m, 0.0, 0.0)
+  let ss = clampNonNeg(s2 - (s1 * s1) / wf)
+  sqrt(clampNonNeg(ss / intToFloat(w - 1)))
+}
+
+pure func rollStdLoop(xs: Array[float], w: int, i: int, n: int, acc: [Option[float]]) -> [Option[float]] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if w < 2 || i < w - 1 then None
+            else Some(windowSampleStd(xs, i - w + 1, i + 1, w))
+    rollStdLoop(xs, w, i + 1, n, v :: acc)
+  }
+
+-- Trailing rolling sample standard deviation (ddof=1, compensated two-pass variance).
+-- Yields None for i < w - 1 or when w == 1; returns empty array for w <= 0.
+export pure func rollStd(xs: Array[float], w: int) -> Array[Option[float]]
+  ensures { if w > 0 then length(result) == length(xs) else length(result) == 0 }
+{
+  if w <= 0 then fromList([])
+  else fromList(rollStdLoop(xs, w, 0, length(xs), []))
+}
+
+pure func autocovLoop(xs: Array[float], k: int, i: int, n: int, m: float, acc: float) -> float =
+  if i >= n then acc
+  else autocovLoop(xs, k, i + 1, n, m, acc + (get(xs, i) - m) * (get(xs, i - k) - m))
+
+-- Full-series sample autocorrelation (biased ACF estimator):
+--   sum_{i=k}^{n-1} (x[i] - m)(x[i-k] - m) / sum_{i=0}^{n-1} (x[i] - m)^2
+-- Guarantees autocorr(xs, 0) == 1.0 for any non-constant series.
+-- Returns None for k < 0, k >= n, empty series, or zero variance.
+export pure func autocorr(xs: Array[float], lagK: int) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0 && lagK >= 0 && lagK < length(xs), None => true } }
+{
+  let n = length(xs)
+  if n == 0 || lagK < 0 || lagK >= n then None
+  else {
+    let m = windowSum(xs, 0, n, 0.0) / intToFloat(n)
+    let (s1, s2) = compSSLoop(xs, 0, n, m, 0.0, 0.0)
+    let denom = clampNonNeg(s2 - (s1 * s1) / intToFloat(n))
+    if denom == 0.0 then None
+    else if lagK == 0 then Some(1.0)
+    else Some(autocovLoop(xs, lagK, lagK, n, m, 0.0) / denom)
+  }
+}

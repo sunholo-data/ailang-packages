@@ -1,0 +1,722 @@
+-- Pure linear and generalized linear model estimators:
+-- OLS, WLS, Ridge, Lasso (coordinate descent), Logistic (IRLS), and Poisson (IRLS).
+module sunholo/glm/fit
+
+import std/array (fromList, get as arrGet, length as arrLen, make as arrMake, set as arrSet)
+import std/math (absFloat, exp, intToFloat, isFinite, lgamma, log, sqrt, PI)
+import std/result (Err, Ok, Result)
+import pkg/sunholo/ndarray/matrix (Matrix, isValidMatrix, matmul, matvec, transpose)
+import pkg/sunholo/linalg/decomp (inv, leastSquares, solve)
+import pkg/sunholo/special_math/gamma (incBeta)
+import pkg/sunholo/special_math/normal (normalCdf)
+import ./types (
+  Binomial, Gaussian, GlmError, GlmFamily, GlmSummary, InvalidHyperparam, NotConverged,
+  Poisson, ShapeError, SingularDesign,
+  isPositiveMaxIter, isValidGlmTol, isValidPenalty, sigmoid
+)
+
+-- ---------------------------------------------------------------------------
+-- Shared pure Array[float] helpers (tail-recursive)
+-- ---------------------------------------------------------------------------
+
+pure func allFiniteLoop(a: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if !isFinite(arrGet(a, i)) then false
+  else allFiniteLoop(a, i + 1, n)
+
+pure func sumLoop(a: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else sumLoop(a, i + 1, n, acc + arrGet(a, i))
+
+pure func subLoop(a: Array[float], b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else subLoop(a, b, i - 1, (arrGet(a, i) - arrGet(b, i)) :: acc)
+
+pure func weightedSumLoop(a: Array[float], w: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else weightedSumLoop(a, w, i + 1, n, acc + arrGet(w, i) * arrGet(a, i))
+
+pure func weightedSumSqDiffLoop(a: Array[float], c: float, w: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let d = arrGet(a, i) - c
+    weightedSumSqDiffLoop(a, c, w, i + 1, n, acc + arrGet(w, i) * d * d)
+  }
+
+pure func sumSqLoop(a: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let v = arrGet(a, i)
+    sumSqLoop(a, i + 1, n, acc + v * v)
+  }
+
+pure func sumSqDiffLoop(a: Array[float], c: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let d = arrGet(a, i) - c
+    sumSqDiffLoop(a, c, i + 1, n, acc + d * d)
+  }
+
+pure func studentTwoSidedP(tStat: float, df: float) -> float =
+  if df <= 0.0 || !isFinite(tStat) then 1.0
+  else incBeta(df * 0.5, 0.5, df / (df + tStat * tStat))
+
+pure func normalTwoSidedP(zStat: float) -> float =
+  if !isFinite(zStat) then 1.0
+  else {
+    let p = 2.0 * (1.0 - normalCdf(absFloat(zStat)))
+    if p < 0.0 then 0.0 else if p > 1.0 then 1.0 else p
+  }
+
+pure func diagSeLoop(cov: Array[float], p: int, scale: float, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = scale * arrGet(cov, i * p + i)
+    let se = if v > 0.0 then sqrt(v) else 0.0
+    diagSeLoop(cov, p, scale, i - 1, se :: acc)
+  }
+
+pure func testStatsLoop(coefs: Array[float], ses: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else {
+    let se = arrGet(ses, i)
+    let t = if se > 0.0 then arrGet(coefs, i) / se else 0.0
+    testStatsLoop(coefs, ses, i - 1, t :: acc)
+  }
+
+pure func tPvalsLoop(ts: Array[float], df: float, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else tPvalsLoop(ts, df, i - 1, studentTwoSidedP(arrGet(ts, i), df) :: acc)
+
+pure func zPvalsLoop(zs: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else zPvalsLoop(zs, i - 1, normalTwoSidedP(arrGet(zs, i)) :: acc)
+
+pure func validateXy(x: Matrix, y: Array[float]) -> Result[(int, int), GlmError] =
+  if !isValidMatrix(x) || x.rows <= 0 || x.cols <= 0 then
+    Err(ShapeError("design matrix must be valid and non-empty"))
+  else if arrLen(y) != x.rows then
+    Err(ShapeError("target vector length must match design matrix rows"))
+  else if !allFiniteLoop(x.data, 0, arrLen(x.data)) || !allFiniteLoop(y, 0, arrLen(y)) then
+    Err(InvalidHyperparam("inputs must contain finite values"))
+  else
+    Ok((x.rows, x.cols))
+
+pure func addDiagLoop(data: Array[float], p: int, alpha: float, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / p
+    let c = idx % p
+    let v = arrGet(data, idx) + (if r == c then alpha else 0.0)
+    addDiagLoop(data, p, alpha, idx - 1, v :: acc)
+  }
+
+-- Compute X^T * diag(w) * X and X^T * (w * z) for WLS / IRLS.
+pure func xtwxCell(xData: Array[float], n: int, p: int, w: Array[float], j: int, k: int, i: int, acc: float) -> float =
+  if i >= n then acc
+  else xtwxCell(xData, n, p, w, j, k, i + 1, acc + arrGet(w, i) * arrGet(xData, i * p + j) * arrGet(xData, i * p + k))
+
+pure func xtwxLoop(xData: Array[float], n: int, p: int, w: Array[float], r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then xtwxLoop(xData, n, p, w, r - 1, p - 1, acc)
+  else xtwxLoop(xData, n, p, w, r, c - 1, xtwxCell(xData, n, p, w, r, c, 0, 0.0) :: acc)
+
+pure func xtgCell(xData: Array[float], n: int, p: int, gVec: Array[float], j: int, i: int, acc: float) -> float =
+  if i >= n then acc
+  else xtgCell(xData, n, p, gVec, j, i + 1, acc + arrGet(xData, i * p + j) * arrGet(gVec, i))
+
+pure func xtgLoop(xData: Array[float], n: int, p: int, gVec: Array[float], j: int, acc: [float]) -> [float] =
+  if j < 0 then acc
+  else xtgLoop(xData, n, p, gVec, j - 1, xtgCell(xData, n, p, gVec, j, 0, 0.0) :: acc)
+
+-- ---------------------------------------------------------------------------
+-- Gaussian OLS, WLS, Ridge
+-- ---------------------------------------------------------------------------
+
+pure func buildLinearSummary(
+  n: int,
+  p: int,
+  coefs: Array[float],
+  fitted: Array[float],
+  residuals: Array[float],
+  rss: float,
+  tss: float,
+  covOpt: Result[Matrix, GlmError]
+) -> Result[GlmSummary, GlmError] = {
+  let df = intToFloat(n - p)
+  let r2 = if tss > 0.0 then 1.0 - rss / tss else 0.0
+  let adjR2 = if n > p && tss > 0.0 then 1.0 - (1.0 - r2) * intToFloat(n - 1) / df else r2
+  let k = intToFloat(p + 1)
+  let sigma2Mle = rss / intToFloat(n)
+  let ll = if sigma2Mle > 0.0 then -0.5 * intToFloat(n) * (log(2.0 * PI()) + log(sigma2Mle) + 1.0) else 0.0
+  let aic = 2.0 * k - 2.0 * ll
+  let bic = k * log(intToFloat(n)) - 2.0 * ll
+  match covOpt {
+    Err(e) => Err(e),
+    Ok(cov) => {
+      let ses = fromList(diagSeLoop(cov.data, p, 1.0, p - 1, []))
+      let ts = fromList(testStatsLoop(coefs, ses, p - 1, []))
+      let ps = fromList(tPvalsLoop(ts, df, p - 1, []))
+      Ok({
+        family: Gaussian,
+        coefs: coefs,
+        stdErrors: ses,
+        testStats: ts,
+        pValues: ps,
+        rSquared: r2,
+        adjRSquared: adjR2,
+        aic: aic,
+        bic: bic,
+        deviance: rss,
+        residuals: residuals,
+        fitted: fitted,
+        iterations: 1,
+        converged: true
+      })
+    }
+  }
+}
+
+-- Ordinary Least Squares via Householder QR with Student-t inference.
+export pure func fitOls(x: Matrix, y: Array[float]) -> Result[GlmSummary, GlmError]
+  ensures {
+    match result {
+      Ok(s) => s.family == Gaussian && arrLen(s.coefs) == x.cols && arrLen(s.fitted) == x.rows && arrLen(s.residuals) == x.rows,
+      Err(_) => true
+    }
+  }
+{
+  match validateXy(x, y) {
+    Err(e) => Err(e),
+    Ok((n, p)) =>
+      if n < p then Err(ShapeError("OLS requires rows >= cols"))
+      else
+        match (leastSquares(x, y), matmul(transpose(x), x)) {
+          (Ok(coefs), Ok(xtx)) =>
+            match (matvec(x, coefs), inv(xtx)) {
+              (Ok(fitted), Ok(xtxInv)) => {
+                let resids = fromList(subLoop(y, fitted, n - 1, []))
+                let rss = sumSqLoop(resids, 0, n, 0.0)
+                let yMean = sumLoop(y, 0, n, 0.0) / intToFloat(n)
+                let tss = sumSqDiffLoop(y, yMean, 0, n, 0.0)
+                let sigma2 = if n > p then rss / intToFloat(n - p) else 0.0
+                let covData = fromList(scaleArrLoop(sigma2, xtxInv.data, arrLen(xtxInv.data) - 1, []))
+                buildLinearSummary(n, p, coefs, fitted, resids, rss, tss, Ok({ rows: p, cols: p, data: covData }))
+              },
+              _ => Err(SingularDesign("design matrix is singular"))
+            },
+          _ => Err(SingularDesign("design matrix is rank deficient"))
+        }
+  }
+}
+
+pure func scaleArrLoop(s: float, a: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else scaleArrLoop(s, a, i - 1, (s * arrGet(a, i)) :: acc)
+
+pure func checkWeightsLoop(w: Array[float], i: int, n: int, wSum: float) -> Result[float, GlmError] =
+  if i >= n then
+    if wSum > 0.0 then Ok(wSum) else Err(InvalidHyperparam("weights must sum to a positive value"))
+  else {
+    let wi = arrGet(w, i)
+    if !isFinite(wi) || wi < 0.0 then
+      Err(InvalidHyperparam("weights must be finite and non-negative"))
+    else
+      checkWeightsLoop(w, i + 1, n, wSum + wi)
+  }
+
+pure func scaleRowsSqrtW(xData: Array[float], w: Array[float], n: int, p: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / p
+    scaleRowsSqrtW(xData, w, n, p, idx - 1, (sqrt(arrGet(w, r)) * arrGet(xData, idx)) :: acc)
+  }
+
+pure func scaleVecSqrtW(y: Array[float], w: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else scaleVecSqrtW(y, w, i - 1, (sqrt(arrGet(w, i)) * arrGet(y, i)) :: acc)
+
+-- Weighted Least Squares via sqrt(w)-scaled Householder QR.
+export pure func fitWls(x: Matrix, y: Array[float], weights: Array[float]) -> Result[GlmSummary, GlmError]
+  ensures {
+    match result {
+      Ok(s) => s.family == Gaussian && arrLen(s.coefs) == x.cols && arrLen(s.fitted) == x.rows,
+      Err(_) => true
+    }
+  }
+{
+  match validateXy(x, y) {
+    Err(e) => Err(e),
+    Ok((n, p)) =>
+      if n < p then Err(ShapeError("WLS requires rows >= cols"))
+      else if arrLen(weights) != n then Err(ShapeError("weights length must match row count"))
+      else
+        match checkWeightsLoop(weights, 0, n, 0.0) {
+          Err(e) => Err(e),
+          Ok(wSum) => {
+            let xw = { rows: n, cols: p, data: fromList(scaleRowsSqrtW(x.data, weights, n, p, n * p - 1, [])) }
+            let yw = fromList(scaleVecSqrtW(y, weights, n - 1, []))
+            match (leastSquares(xw, yw), matmul(transpose(xw), xw)) {
+              (Ok(coefs), Ok(xtwx)) =>
+                match (matvec(x, coefs), inv(xtwx)) {
+                  (Ok(fitted), Ok(covInv)) => {
+                    let resids = fromList(subLoop(y, fitted, n - 1, []))
+                    let wrss = weightedSumSqDiffLoop(resids, 0.0, weights, 0, n, 0.0)
+                    let yWMean = weightedSumLoop(y, weights, 0, n, 0.0) / wSum
+                    let wtss = weightedSumSqDiffLoop(y, yWMean, weights, 0, n, 0.0)
+                    let sigma2 = if n > p then wrss / intToFloat(n - p) else 0.0
+                    let covData = fromList(scaleArrLoop(sigma2, covInv.data, arrLen(covInv.data) - 1, []))
+                    buildLinearSummary(n, p, coefs, fitted, resids, wrss, wtss, Ok({ rows: p, cols: p, data: covData }))
+                  },
+                  _ => Err(SingularDesign("weighted design matrix is singular"))
+                },
+              _ => Err(SingularDesign("weighted design matrix is rank deficient"))
+            }
+          }
+        }
+  }
+}
+
+-- Ridge (L2-penalized) linear regression: (X^T X + alpha * I) beta = X^T y.
+export pure func fitRidge(x: Matrix, y: Array[float], alpha: float) -> Result[GlmSummary, GlmError]
+  ensures {
+    match result {
+      Ok(s) => s.family == Gaussian && arrLen(s.coefs) == x.cols && arrLen(s.fitted) == x.rows,
+      Err(_) => true
+    }
+  }
+{
+  match validateXy(x, y) {
+    Err(e) => Err(e),
+    Ok((n, p)) =>
+      if !isFinite(alpha) || !isValidPenalty(alpha) then
+        Err(InvalidHyperparam("ridge alpha must be finite and >= 0"))
+      else
+        match matmul(transpose(x), x) {
+          Err(_) => Err(ShapeError("failed to form normal matrix")),
+          Ok(xtx) => {
+            let xty = fromList(xtgLoop(x.data, n, p, y, p - 1, []))
+            let reg = { rows: p, cols: p, data: fromList(addDiagLoop(xtx.data, p, alpha, p * p - 1, [])) }
+            match (solve(reg, xty), inv(reg)) {
+              (Ok(coefs), Ok(regInv)) =>
+                match (matvec(x, coefs), matmul(regInv, xtx)) {
+                  (Ok(fitted), Ok(tmp)) =>
+                    match matmul(tmp, regInv) {
+                      Ok(covUnit) => {
+                        let resids = fromList(subLoop(y, fitted, n - 1, []))
+                        let rss = sumSqLoop(resids, 0, n, 0.0)
+                        let yMean = sumLoop(y, 0, n, 0.0) / intToFloat(n)
+                        let tss = sumSqDiffLoop(y, yMean, 0, n, 0.0)
+                        let sigma2 = if n > p then rss / intToFloat(n - p) else 0.0
+                        let covData = fromList(scaleArrLoop(sigma2, covUnit.data, arrLen(covUnit.data) - 1, []))
+                        buildLinearSummary(n, p, coefs, fitted, resids, rss, tss, Ok({ rows: p, cols: p, data: covData }))
+                      },
+                      Err(_) => Err(SingularDesign("failed to form ridge covariance"))
+                    },
+                  _ => Err(SingularDesign("failed to evaluate ridge predictions"))
+                },
+              _ => Err(SingularDesign("regularized normal matrix is singular"))
+            }
+          }
+        }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Lasso (L1 coordinate descent)
+-- Minimizes (1/(2n)) ||y - X beta||_2^2 + alpha * ||beta||_1
+-- ---------------------------------------------------------------------------
+
+pure func softThresh(z: float, lam: float) -> float =
+  if z > lam then z - lam
+  else if z < (0.0 - lam) then z + lam
+  else 0.0
+
+pure func colNormSqLoop(xData: Array[float], n: int, p: int, j: int, i: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let v = arrGet(xData, i * p + j)
+    colNormSqLoop(xData, n, p, j, i + 1, acc + v * v)
+  }
+
+pure func partialRhoLoop(
+  xData: Array[float],
+  y: Array[float],
+  coefs: Array[float],
+  n: int,
+  p: int,
+  j: int,
+  i: int,
+  acc: float
+) -> float =
+  if i >= n then acc
+  else {
+    let predFull = rowDot(xData, i * p, coefs, 0, p, 0.0)
+    let xij = arrGet(xData, i * p + j)
+    let rWithoutJ = arrGet(y, i) - (predFull - xij * arrGet(coefs, j))
+    partialRhoLoop(xData, y, coefs, n, p, j, i + 1, acc + xij * rWithoutJ)
+  }
+
+pure func rowDot(data: Array[float], base: int, v: Array[float], k: int, p: int, acc: float) -> float =
+  if k >= p then acc
+  else rowDot(data, base, v, k + 1, p, acc + arrGet(data, base + k) * arrGet(v, k))
+
+pure func lassoCoordSweep(
+  xData: Array[float],
+  y: Array[float],
+  coefs: Array[float],
+  n: int,
+  p: int,
+  alpha: float,
+  j: int,
+  maxDelta: float
+) -> (Array[float], float) =
+  if j >= p then (coefs, maxDelta)
+  else {
+    let denom = colNormSqLoop(xData, n, p, j, 0, 0.0) / intToFloat(n)
+    let oldB = arrGet(coefs, j)
+    let newB =
+      if denom == 0.0 then 0.0
+      else {
+        let rho = partialRhoLoop(xData, y, coefs, n, p, j, 0, 0.0) / intToFloat(n)
+        softThresh(rho, alpha) / denom
+      }
+    let delta = absFloat(newB - oldB)
+    let nextMax = if delta > maxDelta then delta else maxDelta
+    lassoCoordSweep(xData, y, arrSet(coefs, j, newB), n, p, alpha, j + 1, nextMax)
+  }
+
+pure func lassoIterLoop(
+  xData: Array[float],
+  y: Array[float],
+  coefs: Array[float],
+  n: int,
+  p: int,
+  alpha: float,
+  iter: int,
+  maxIter: int,
+  tol: float
+) -> (Array[float], int, bool) =
+  if iter >= maxIter then (coefs, iter, false)
+  else {
+    let (nextCoefs, maxDelta) = lassoCoordSweep(xData, y, coefs, n, p, alpha, 0, 0.0)
+    if maxDelta <= tol then (nextCoefs, iter + 1, true)
+    else lassoIterLoop(xData, y, nextCoefs, n, p, alpha, iter + 1, maxIter, tol)
+  }
+
+-- Lasso (L1-penalized) linear regression via cyclic coordinate descent.
+-- Minimizes (1/(2n)) ||y - X*beta||_2^2 + alpha * ||beta||_1.
+export pure func fitLasso(
+  x: Matrix,
+  y: Array[float],
+  alpha: float,
+  maxIter: int,
+  tol: float
+) -> Result[GlmSummary, GlmError]
+  ensures {
+    match result {
+      Ok(s) => s.family == Gaussian && arrLen(s.coefs) == x.cols && s.iterations <= maxIter,
+      Err(_) => true
+    }
+  }
+{
+  match validateXy(x, y) {
+    Err(e) => Err(e),
+    Ok((n, p)) =>
+      if !isFinite(alpha) || !isValidPenalty(alpha) || !isPositiveMaxIter(maxIter) || !isValidGlmTol(tol) then
+        Err(InvalidHyperparam("lasso requires alpha >= 0, maxIter > 0, and tol > 0"))
+      else {
+        let (coefs, iters, conv) = lassoIterLoop(x.data, y, arrMake(p, 0.0), n, p, alpha, 0, maxIter, tol)
+        match matvec(x, coefs) {
+          Err(_) => Err(ShapeError("failed to evaluate lasso predictions")),
+          Ok(fitted) => {
+            let resids = fromList(subLoop(y, fitted, n - 1, []))
+            let rss = sumSqLoop(resids, 0, n, 0.0)
+            let yMean = sumLoop(y, 0, n, 0.0) / intToFloat(n)
+            let tss = sumSqDiffLoop(y, yMean, 0, n, 0.0)
+            let r2 = if tss > 0.0 then 1.0 - rss / tss else 0.0
+            let df = intToFloat(n - p)
+            let adjR2 = if n > p && tss > 0.0 then 1.0 - (1.0 - r2) * intToFloat(n - 1) / df else r2
+            let k = intToFloat(p + 1)
+            let sigma2Mle = rss / intToFloat(n)
+            let ll = if sigma2Mle > 0.0 then -0.5 * intToFloat(n) * (log(2.0 * PI()) + log(sigma2Mle) + 1.0) else 0.0
+            Ok({
+              family: Gaussian,
+              coefs: coefs,
+              stdErrors: arrMake(p, 0.0),
+              testStats: arrMake(p, 0.0),
+              pValues: arrMake(p, 1.0),
+              rSquared: r2,
+              adjRSquared: adjR2,
+              aic: 2.0 * k - 2.0 * ll,
+              bic: k * log(intToFloat(n)) - 2.0 * ll,
+              deviance: rss,
+              residuals: resids,
+              fitted: fitted,
+              iterations: iters,
+              converged: conv
+            })
+          }
+        }
+      }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Logistic Regression (IRLS)
+-- ---------------------------------------------------------------------------
+
+pure func checkUnitYLoop(y: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else {
+    let v = arrGet(y, i)
+    if v < 0.0 || v > 1.0 then false
+    else checkUnitYLoop(y, i + 1, n)
+  }
+
+pure func maxAbsStepLoop(step: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let v = absFloat(arrGet(step, i))
+    maxAbsStepLoop(step, i + 1, n, if v > best then v else best)
+  }
+
+pure func logisticWeightsLoop(probs: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else {
+    let p = arrGet(probs, i)
+    let w = p * (1.0 - p)
+    logisticWeightsLoop(probs, i - 1, (if w < 1.0e-12 then 1.0e-12 else w) :: acc)
+  }
+
+pure func logisticProbsLoop(eta: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else logisticProbsLoop(eta, i - 1, sigmoid(arrGet(eta, i)) :: acc)
+
+pure func logisticLogLikLoop(y: Array[float], probs: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let yi = arrGet(y, i)
+    let pRaw = arrGet(probs, i)
+    let pi = if pRaw < 1.0e-15 then 1.0e-15 else if pRaw > 1.0 - 1.0e-15 then 1.0 - 1.0e-15 else pRaw
+    logisticLogLikLoop(y, probs, i + 1, n, acc + yi * log(pi) + (1.0 - yi) * log(1.0 - pi))
+  }
+
+pure func addVecLoop(a: Array[float], b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else addVecLoop(a, b, i - 1, (arrGet(a, i) + arrGet(b, i)) :: acc)
+
+pure func logisticIrlsLoop(
+  x: Matrix,
+  y: Array[float],
+  coefs: Array[float],
+  n: int,
+  p: int,
+  iter: int,
+  maxIter: int,
+  tol: float
+) -> Result[(Array[float], Matrix, int, bool), GlmError] =
+  match matvec(x, coefs) {
+    Err(_) => Err(ShapeError("failed to compute linear predictor")),
+    Ok(eta) => {
+      let probs = fromList(logisticProbsLoop(eta, n - 1, []))
+      let ws = fromList(logisticWeightsLoop(probs, n - 1, []))
+      let diff = fromList(subLoop(y, probs, n - 1, []))
+      let h = { rows: p, cols: p, data: fromList(xtwxLoop(x.data, n, p, ws, p - 1, p - 1, [])) }
+      let g = fromList(xtgLoop(x.data, n, p, diff, p - 1, []))
+      match solve(h, g) {
+        Err(_) => Err(SingularDesign("logistic Fisher information matrix is singular")),
+        Ok(step) => {
+          let nextCoefs = fromList(addVecLoop(coefs, step, p - 1, []))
+          if maxAbsStepLoop(step, 0, p, 0.0) <= tol then Ok((nextCoefs, h, iter + 1, true))
+          else if iter + 1 >= maxIter then Ok((nextCoefs, h, iter + 1, false))
+          else logisticIrlsLoop(x, y, nextCoefs, n, p, iter + 1, maxIter, tol)
+        }
+      }
+    }
+  }
+
+-- Logistic regression via Iteratively Reweighted Least Squares (IRLS) with Wald inference.
+export pure func fitLogistic(
+  x: Matrix,
+  y: Array[float],
+  maxIter: int,
+  tol: float
+) -> Result[GlmSummary, GlmError]
+  ensures {
+    match result {
+      Ok(s) => s.family == Binomial && arrLen(s.coefs) == x.cols && s.iterations <= maxIter,
+      Err(_) => true
+    }
+  }
+{
+  match validateXy(x, y) {
+    Err(e) => Err(e),
+    Ok((n, p)) =>
+      if !isPositiveMaxIter(maxIter) || !isValidGlmTol(tol) then
+        Err(InvalidHyperparam("logistic requires maxIter > 0 and tol > 0"))
+      else if !checkUnitYLoop(y, 0, n) then
+        Err(InvalidHyperparam("logistic targets must lie in [0, 1]"))
+      else
+        match logisticIrlsLoop(x, y, arrMake(p, 0.0), n, p, 0, maxIter, tol) {
+          Err(e) => Err(e),
+          Ok((coefs, h, iters, conv)) =>
+            match (matvec(x, coefs), inv(h)) {
+              (Ok(eta), Ok(hInv)) => {
+                let probs = fromList(logisticProbsLoop(eta, n - 1, []))
+                let resids = fromList(subLoop(y, probs, n - 1, []))
+                let ll = logisticLogLikLoop(y, probs, 0, n, 0.0)
+                let yBarRaw = sumLoop(y, 0, n, 0.0) / intToFloat(n)
+                let yBar = if yBarRaw < 1.0e-15 then 1.0e-15 else if yBarRaw > 1.0 - 1.0e-15 then 1.0 - 1.0e-15 else yBarRaw
+                let llNull = intToFloat(n) * (yBar * log(yBar) + (1.0 - yBar) * log(1.0 - yBar))
+                let dev = -2.0 * ll
+                let r2 = if llNull != 0.0 then 1.0 - ll / llNull else 0.0
+                let k = intToFloat(p)
+                let ses = fromList(diagSeLoop(hInv.data, p, 1.0, p - 1, []))
+                let zs = fromList(testStatsLoop(coefs, ses, p - 1, []))
+                let ps = fromList(zPvalsLoop(zs, p - 1, []))
+                Ok({
+                  family: Binomial,
+                  coefs: coefs,
+                  stdErrors: ses,
+                  testStats: zs,
+                  pValues: ps,
+                  rSquared: r2,
+                  adjRSquared: r2,
+                  aic: dev + 2.0 * k,
+                  bic: dev + k * log(intToFloat(n)),
+                  deviance: dev,
+                  residuals: resids,
+                  fitted: probs,
+                  iterations: iters,
+                  converged: conv
+                })
+              },
+              _ => Err(SingularDesign("failed to invert logistic Fisher information matrix"))
+            }
+        }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Poisson Regression (IRLS)
+-- ---------------------------------------------------------------------------
+
+pure func checkNonNegYLoop(y: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if arrGet(y, i) < 0.0 then false
+  else checkNonNegYLoop(y, i + 1, n)
+
+pure func clampEtaPoisson(eta: float) -> float =
+  if eta > 25.0 then 25.0 else if eta < -25.0 then -25.0 else eta
+
+pure func poissonMusLoop(eta: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else poissonMusLoop(eta, i - 1, exp(clampEtaPoisson(arrGet(eta, i))) :: acc)
+
+pure func poissonLogLikLoop(y: Array[float], mu: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let yi = arrGet(y, i)
+    let mi = arrGet(mu, i)
+    poissonLogLikLoop(y, mu, i + 1, n, acc + yi * log(mi) - mi - lgamma(yi + 1.0))
+  }
+
+pure func poissonDevianceLoop(y: Array[float], mu: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then 2.0 * acc
+  else {
+    let yi = arrGet(y, i)
+    let mi = arrGet(mu, i)
+    let term = if yi > 0.0 then yi * log(yi / mi) - (yi - mi) else mi
+    poissonDevianceLoop(y, mu, i + 1, n, acc + term)
+  }
+
+pure func poissonIrlsLoop(
+  x: Matrix,
+  y: Array[float],
+  coefs: Array[float],
+  n: int,
+  p: int,
+  iter: int,
+  maxIter: int,
+  tol: float
+) -> Result[(Array[float], Matrix, int, bool), GlmError] =
+  match matvec(x, coefs) {
+    Err(_) => Err(ShapeError("failed to compute linear predictor")),
+    Ok(eta) => {
+      let mu = fromList(poissonMusLoop(eta, n - 1, []))
+      let diff = fromList(subLoop(y, mu, n - 1, []))
+      let h = { rows: p, cols: p, data: fromList(xtwxLoop(x.data, n, p, mu, p - 1, p - 1, [])) }
+      let g = fromList(xtgLoop(x.data, n, p, diff, p - 1, []))
+      match solve(h, g) {
+        Err(_) => Err(SingularDesign("Poisson Fisher information matrix is singular")),
+        Ok(step) => {
+          let nextCoefs = fromList(addVecLoop(coefs, step, p - 1, []))
+          if maxAbsStepLoop(step, 0, p, 0.0) <= tol then Ok((nextCoefs, h, iter + 1, true))
+          else if iter + 1 >= maxIter then Ok((nextCoefs, h, iter + 1, false))
+          else poissonIrlsLoop(x, y, nextCoefs, n, p, iter + 1, maxIter, tol)
+        }
+      }
+    }
+  }
+
+-- Poisson log-link regression via Iteratively Reweighted Least Squares (IRLS) with Wald inference.
+export pure func fitPoisson(
+  x: Matrix,
+  y: Array[float],
+  maxIter: int,
+  tol: float
+) -> Result[GlmSummary, GlmError]
+  ensures {
+    match result {
+      Ok(s) => s.family == Poisson && arrLen(s.coefs) == x.cols && s.iterations <= maxIter,
+      Err(_) => true
+    }
+  }
+{
+  match validateXy(x, y) {
+    Err(e) => Err(e),
+    Ok((n, p)) =>
+      if !isPositiveMaxIter(maxIter) || !isValidGlmTol(tol) then
+        Err(InvalidHyperparam("poisson requires maxIter > 0 and tol > 0"))
+      else if !checkNonNegYLoop(y, 0, n) then
+        Err(InvalidHyperparam("poisson targets must be non-negative"))
+      else
+        match poissonIrlsLoop(x, y, arrMake(p, 0.0), n, p, 0, maxIter, tol) {
+          Err(e) => Err(e),
+          Ok((coefs, h, iters, conv)) =>
+            match (matvec(x, coefs), inv(h)) {
+              (Ok(eta), Ok(hInv)) => {
+                let mu = fromList(poissonMusLoop(eta, n - 1, []))
+                let resids = fromList(subLoop(y, mu, n - 1, []))
+                let ll = poissonLogLikLoop(y, mu, 0, n, 0.0)
+                let dev = poissonDevianceLoop(y, mu, 0, n, 0.0)
+                let yMean = sumLoop(y, 0, n, 0.0) / intToFloat(n)
+                let devNull = poissonDevianceLoop(y, arrMake(n, if yMean > 0.0 then yMean else 1.0e-12), 0, n, 0.0)
+                let r2 = if devNull > 0.0 then 1.0 - dev / devNull else 0.0
+                let k = intToFloat(p)
+                let ses = fromList(diagSeLoop(hInv.data, p, 1.0, p - 1, []))
+                let zs = fromList(testStatsLoop(coefs, ses, p - 1, []))
+                let ps = fromList(zPvalsLoop(zs, p - 1, []))
+                Ok({
+                  family: Poisson,
+                  coefs: coefs,
+                  stdErrors: ses,
+                  testStats: zs,
+                  pValues: ps,
+                  rSquared: r2,
+                  adjRSquared: r2,
+                  aic: 2.0 * k - 2.0 * ll,
+                  bic: k * log(intToFloat(n)) - 2.0 * ll,
+                  deviance: dev,
+                  residuals: resids,
+                  fitted: mu,
+                  iterations: iters,
+                  converged: conv
+                })
+              },
+              _ => Err(SingularDesign("failed to invert Poisson Fisher information matrix"))
+            }
+        }
+  }
+}
