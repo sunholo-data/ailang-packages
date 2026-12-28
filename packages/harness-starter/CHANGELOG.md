@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- The model can write tools of its own and use them at once, with `sunholo/extensions`. They stay in `~/.harness/extensions`.
+- Extensions can also refuse a tool call (`on_call`) or change a result (`on_result`).
+
 ## 0.7.0
 
 - Also edits part of a file and searches, with `sunholo/coding_tools`: `edit`, `grep` and `glob` join `read`, `write` and `bash`.

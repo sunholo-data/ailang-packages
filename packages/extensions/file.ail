@@ -1,0 +1,187 @@
+module sunholo/extensions/file
+
+-- What an extension file offers, worked out from its text and the compiler's report on it. Pure.
+import std/ai (ToolSchema)
+import std/json (Json, decode, encode, getString, getInt, getArray, jo, ja, kv, js)
+import std/list (map, filter, filterMap, flatMap, any, find, reverse, take, length as listLength)
+import std/option (Option, Some, None, getOrElse, isSome)
+import std/result (Result, Ok, Err)
+import std/string (split, join, trim, startsWith, endsWith, contains, substring, length)
+import ./hook (Hook, hookFor)
+
+export type Tool = { file: string, schema: ToolSchema, takesNothing: bool, effects: [string] }
+
+-- `problem` says why the file was not loaded; then it has no tools.
+export type Extension = { file: string, text: string, tools: [Tool], problem: string }
+
+-- /a/count.ail is count.
+export pure func nameOf(file: string) -> string ! {}
+ensures { length(result) <= length(file) }
+tests [("/a/count.ail", "count"), ("count.ail", "count")] {
+  match reverse(split(file, "/")) { last :: _ => substring(last, 0, length(last) - 4), [] => file }
+}
+
+-- The comment lines directly above line `n`.
+pure func commentAbove(text: string, n: int) -> string tests [
+  (("-- a\n\n-- b\n-- c\nexport", 5), "b c"), (("x\nexport", 2), ""), (("export", 1), "")
+] {
+  join(" ", reverse(comments(reverse(take(n - 1, split(text, "\n"))))))
+}
+
+pure func comments(above: [string]) -> [string] = match above {
+  l :: rest => if startsWith(l, "--") then trim(substring(l, 2, length(l))) :: comments(rest) else [],
+  [] => []
+}
+
+pure func kindOf(t: string) -> Option[Json] = match t {
+  "string" => Some(jo([kv("type", js("string"))])),
+  "int" => Some(jo([kv("type", js("integer"))])),
+  "float" => Some(jo([kv("type", js("number"))])),
+  "bool" => Some(jo([kv("type", js("boolean"))])),
+  _ => if startsWith(t, "list[") && endsWith(t, "]") then match kindOf(substring(t, 5, length(t) - 1)) {
+    Some(k) => Some(jo([kv("type", js("array")), kv("items", k)])),
+    None => None
+  } else None
+}
+
+pure func field(f: string) -> Option[(string, Json)] = match split(f, ": ") {
+  name :: kind :: [] => match kindOf(kind) { Some(k) => Some((name, k)), None => None },
+  _ => None
+}
+
+pure func allFields(fs: [string]) -> Option[[(string, Json)]] = match fs {
+  [] => Some([]),
+  f :: rest => match (field(f), allFields(rest)) { (Some(x), Some(xs)) => Some(x :: xs), _ => None }
+}
+
+-- A function's type, as `ailang inspect` prints it, turned into the JSON schema of its arguments.
+pure func parameters(signature: string) -> Option[string] tests [
+  ("({ n: int, path: string }) -> string ! {FS}", Some("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"n\",\"path\"]}")),
+  ("({ xs: list[string] }) -> string", Some("{\"type\":\"object\",\"properties\":{\"xs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"xs\"]}")),
+  ("(()) -> string", Some("{\"type\":\"object\",\"properties\":{},\"required\":[]}")),
+  ("({ a: string }) -> int", None),
+  ("({ a: { b: int } }) -> string", None),
+  ("(string, int) -> string", None)
+] {
+  match split(signature, ") -> ") {
+    args :: result :: [] => if result != "string" && not startsWith(result, "string ! ") then None
+      else if args == "(()" then Some(schemaOf([]))
+      else if not startsWith(args, "({ ") || not endsWith(args, " }") then None
+      else match allFields(split(substring(args, 3, length(args) - 2), ", ")) { Some(fs) => Some(schemaOf(fs)), None => None },
+    _ => None
+  }
+}
+
+pure func schemaOf(fs: [(string, Json)]) -> string = encode(jo([kv("type", js("object")), kv("properties", jo(map(\f. match f { (n, k) => kv(n, k) }, fs))), kv("required", ja(map(\f. match f { (n, _) => js(n) }, fs)))]))
+
+pure func texts(j: Json, key: string) -> [string] = filterMap(\x. getString(jo([kv("v", x)]), "v"), getOrElse(getArray(j, key), []))
+
+-- Model keys stay with the model worker, so an extension can't use AI or Secret.
+pure func grantable(e: string) -> bool = any(\x. x == e, ["IO", "FS", "Net", "Env", "Process", "Clock", "Stream", "Rand"])
+
+-- An effect can carry details, such as Net[scope=public]; permission goes by its name.
+pure func plainEffect(e: string) -> string tests [("Net[scope=public]", "Net"), ("FS @limit=2", "FS"), ("IO", "IO")] {
+  match split(e, "[") { a :: _ => match split(a, " ") { b :: _ => b, [] => a }, [] => e }
+}
+
+-- Which hook a name is, if the harness runs it.
+pure func hookOf(hooks: [Hook], name: string) -> Result[Option[Hook], string] = match hookFor(name) {
+  Some(h) => if any(\x. x.name == h.name, hooks) then Ok(Some(h)) else Err("this harness does not run ${if h.name == "cmd_" then "commands (cmd_)" else name}"),
+  None => if startsWith(name, "on_") then Err("${name} is not a hook, and other names may not start with on_") else Ok(None)
+}
+
+pure func toTool(hooks: [Hook], file: string, text: string, s: Json) -> Result[Tool, string] {
+  let name = getOrElse(getString(s, "name"), "")
+  let signature = getOrElse(getString(s, "signature"), "")
+  let effects = map(plainEffect, texts(s, "effects"))
+  let about = commentAbove(text, getOrElse(getInt(s, "line"), 1))
+  match filter(\e. not grantable(e), effects) {
+    e :: _ => Err("${name} uses ${e}, which extensions may not"),
+    [] => match parameters(signature) {
+      None => Err("${name} must take one record of string, int, float, bool or lists of those, or (), and return string; don't export helpers"),
+      Some(p) => match hookOf(hooks, name) {
+        Err(why) => Err(why),
+        Ok(Some(h)) if signature != h.signature && not startsWith(signature, "${h.signature} ! ") => Err("${name} must have the type ${h.signature}"),
+        Ok(h) => if about == "" && (h == None || startsWith(name, "cmd_")) then Err("${name} needs a comment on the line above; it says what the tool or command does")
+          else Ok({ file: file, schema: { name: name, description: about, parameters: p }, takesNothing: startsWith(signature, "(())"), effects: effects })
+      }
+    }
+  }
+}
+
+pure func toolsOf(hooks: [Hook], file: string, text: string, symbols: [Json]) -> Result[[Tool], string] = match symbols {
+  [] => Ok([]),
+  s :: rest => match (toTool(hooks, file, text, s), toolsOf(hooks, file, text, rest)) {
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e),
+    (Ok(t), Ok(ts)) => Ok(t :: ts)
+  }
+}
+
+pure func exported(report: string) -> [Json] = match decode(report) {
+  Err(_) => [],
+  Ok(j) => filter(\s. contains(encode(s), "\"exported\":true"), flatMap(\f. getOrElse(getArray(f, "symbols"), []), getOrElse(getArray(j, "files"), [])))
+}
+
+-- The tools and hooks in a file. `report` is what `ailang inspect FILE --json` printed.
+export pure func offered(hooks: [Hook], file: string, text: string, report: string) -> Result[[Tool], string] ! {}
+ensures { match result { Ok(ts) => listLength(ts) > 0, Err(why) => why != "" } }
+= match toolsOf(hooks, file, text, exported(report)) {
+  Ok([]) => Err("it exports no functions"),
+  r => r
+}
+
+pure func about(e: Extension) -> string = if e.problem != "" then "extension ${nameOf(e.file)} was not loaded: ${e.problem}"
+else "extension ${nameOf(e.file)} loaded: ${join(", ", map(\t. "${t.schema.name}${if t.effects == [] then "" else " (${join(", ", t.effects)})"}", e.tools))}"
+
+-- What changed between two loads, one line each, for the person and the model.
+export pure func changes(old: [Extension], now: [Extension]) -> [string] ! {}
+ensures { listLength(result) <= listLength(old) + listLength(now) }
+=
+  map(about, filter(\e. not any(\o. o.file == e.file && o.text == e.text, old), now))
+  ++ map(\o. "extension ${nameOf(o.file)} was removed", filter(\o. not any(\e. e.file == o.file, now), old))
+
+pure func allTools(es: [Extension]) -> [Tool] = flatMap(\e. e.tools, es)
+
+-- The first extension to claim a name keeps it. A hook is not a tool.
+export pure func findTool(es: [Extension], name: string) -> Option[Tool] ! {}
+ensures { match result { Some(t) => t.schema.name == name, None => true } }
+= if isSome(hookFor(name)) then None else find(\t. t.schema.name == name, allTools(es))
+
+pure func firsts(ts: [Tool], seen: [string]) -> [ToolSchema] = match ts {
+  [] => [],
+  t :: rest => if isSome(hookFor(t.schema.name)) || any(\n. n == t.schema.name, seen) then firsts(rest, seen) else t.schema :: firsts(rest, t.schema.name :: seen)
+}
+
+-- An extension can replace a built-in tool by using its name.
+export pure func withBuiltIns(builtIn: [ToolSchema], es: [Extension]) -> [ToolSchema] ! {}
+ensures { listLength(result) >= listLength(builtIn) || listLength(es) > 0 }
+{
+  let mine = firsts(allTools(es), [])
+  filter(\b. not any(\m. m.name == b.name, mine), builtIn) ++ mine
+}
+
+export pure func findCommand(es: [Extension], name: string) -> Option[Tool] ! {}
+ensures { match result { Some(t) => t.schema.name == "cmd_${name}", None => true } }
+= find(\t. t.schema.name == "cmd_${name}", allTools(es))
+
+export pure func commandList(es: [Extension]) -> [string] ! {}
+ensures { listLength(es) > 0 || listLength(result) == 0 }
+= map(\t. "/${substring(t.schema.name, 4, length(t.schema.name))}  ${t.schema.description}", filter(\t. startsWith(t.schema.name, "cmd_"), allTools(es)))
+
+-- "/review the parser" is the command review with the text "the parser". A path is not a command.
+export pure func commandOf(line: string) -> Option[(string, string)] ! {}
+ensures { startsWith(line, "/") || not isSome(result) }
+tests [
+  ("/review the parser", Some(("review", "the parser"))), ("/help", Some(("help", ""))), ("/usr/bin/x fails", None), ("a /b", None), ("/ x", None)
+] {
+  if not startsWith(line, "/") then None else match split(substring(line, 1, length(line)), " ") {
+    name :: rest => if name == "" || contains(name, "/") then None else Some((name, trim(join(" ", rest)))),
+    [] => None
+  }
+}
+
+-- Every extension's function for a hook, in the order they run.
+export pure func hooked(es: [Extension], name: string) -> [Tool] ! {}
+ensures { listLength(es) > 0 || listLength(result) == 0 }
+= filter(\t. t.schema.name == name, allTools(es))

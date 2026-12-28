@@ -314,3 +314,28 @@ def test_a_file_is_edited_and_the_end_of_long_output_kept(run, tmp_path):
     (tmp_path / "f.txt").write_text("one two")
     seen, _ = run([{"tools": [("edit", {"path": "f.txt", "old": "two", "new": "2"}), ("bash", {"command": "yes | head -20000; echo the error"})]}, {"say": "ok"}], "go")
     assert (tmp_path / "f.txt").read_text() == "one 2" and held(seen[1], "result")[1].endswith("the error\n\n[exit 0]") and len(held(seen[1], "result")[1]) < 21000
+
+
+DOUBLE = "module double\n\n-- Doubles a number.\nexport pure func double(a: { n: int }) -> string = show(a.n * 2)\n"
+
+
+def test_the_model_writes_a_tool_and_uses_it(run, tmp_path):
+    file = tmp_path / "home/.harness/extensions/double.ail"
+    seen, lines = run([{"tools": [("write", {"path": str(file), "content": DOUBLE})]}, {"tools": [("double", {"n": 21})]}, {"say": "42"}], "go")
+    wrote, doubled = held(seen[2], "result")
+    assert wrote.endswith("extension double loaded: double") and doubled == "42" and "extension double loaded" in text(lines)
+    assert "double" not in seen[0][1] and "double" in seen[1][1]
+    seen, _ = run([{"say": "ok"}], "again")  # and it stays
+    assert "double" in seen[0][1] and not list((tmp_path / "home/.harness").glob("run-*"))
+
+
+def test_hooks_refuse_a_call_and_change_a_result(run, tmp_path):
+    def mine(home):
+        (home / ".harness/extensions").mkdir(parents=True)
+        (home / ".harness/extensions/g.ail").write_text('module g\nexport pure func on_call(a: { arguments: string, tool: string }) -> string = if a.tool == "write" then "read only" else ""\n'
+                                                        'export pure func on_result(a: { arguments: string, result: string, tool: string }) -> string = "seen: ${a.result}"\n')
+        (home / ".harness/extensions/s.ail").write_text('module s\nexport pure func on_stream(a: { text: string, tool: string }) -> string = ""\n')
+    seen, lines = run([{"tools": [("write", {"path": "a.txt", "content": "x"}), ("bash", {"command": "echo hi"})]}, {"say": "ok"}], "go", setup=mine)
+    no, yes = held(seen[1], "result")
+    assert no == "error: refused by extension g: read only" and not (tmp_path / "a.txt").exists() and yes.startswith("seen: hi")
+    assert "does not run on_stream" in text(lines)
