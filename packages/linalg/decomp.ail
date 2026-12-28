@@ -2,8 +2,9 @@
 -- partial-pivoted LU, determinant, solve, inverse, Cholesky, Householder QR, leastSquares.
 module sunholo/linalg/decomp
 
-import std/array (fromList, get as arrGet, length as arrLen, make as arrMake, set as arrSet, updateMany)
-import std/math (absFloat, hypot, isFinite, sqrt)
+import std/array (axpy, dot, fromList, get as arrGet, length as arrLen, make as arrMake, map, scale, set as arrSet, slice, updateMany)
+import std/list (map as listMap, nthOr, reverse)
+import std/math (absFloat, isFinite, sqrt)
 import std/result (Err, Ok, Result)
 import pkg/sunholo/ndarray/matrix (Matrix, isValidMatrix)
 import ./types (
@@ -325,103 +326,110 @@ export pure func cholesky(a: Matrix) -> Result[Matrix, LinalgError]
 -- Thin Householder QR (m >= n) and linear least squares
 -- ---------------------------------------------------------------------------
 
-pure func householderNormLoop(rData: Array[float], n: int, k: int, i: int, m: int, acc: float) -> float =
-  if i >= m then acc
-  else householderNormLoop(rData, n, k, i + 1, m, hypot(acc, arrGet(rData, i * n + k)))
+-- Largest finite range in which a column's sum of squares is trusted as it is.
+-- Outside it, squaring may have overflowed or underflowed, so the column is
+-- divided by its largest entry first.
+pure func isSafeSumSq(s: float) -> bool = s > 1.0e-200 && s < 1.0e200
 
-pure func applyRDot(rData: Array[float], n: int, v: Array[float], j: int, k: int, i: int, m: int, acc: float) -> float =
-  if i >= m then acc
-  else applyRDot(rData, n, v, j, k, i + 1, m, acc + arrGet(v, i - k) * arrGet(rData, i * n + j))
+pure func leadingZeroWrites(k: int, i: int, acc: [(int, float)]) -> [(int, float)] =
+  if i >= k then acc
+  else leadingZeroWrites(k, i + 1, (i, 0.0) :: acc)
 
-pure func applyRColWrites(rData: Array[float], n: int, v: Array[float], factor: float, j: int, k: int, i: int, m: int, acc: [(int, float)]) -> [(int, float)] =
-  if i >= m then acc
+-- Turn a column whose part from row k down has length 1 into the Householder
+-- vector v = x + sign(x_k) * e_k (zero above row k), with beta = 2 / (v . v).
+pure func reflectorOfUnit(unit: Array[float], k: int) -> (Array[float], float) = {
+  let xk = arrGet(unit, k)
+  let vk = if xk >= 0.0 then xk + 1.0 else xk - 1.0
+  let v = updateMany(unit, leadingZeroWrites(k, 0, [(k, vk)]))
+  (v, 2.0 / dot(v, v))
+}
+
+-- Householder reflection (v, beta) that clears column `col` below row k.
+-- beta == 0.0 means the column is already zero from row k down: nothing to do.
+pure func reflector(col: Array[float], k: int, m: int) -> (Array[float], float) = {
+  let tail = slice(col, k, m)
+  let s = dot(tail, tail)
+  if isSafeSumSq(s) then reflectorOfUnit(scale(1.0 / sqrt(s), col), k)
   else {
-    let idx = i * n + j
-    let updated = arrGet(rData, idx) - factor * arrGet(v, i - k)
-    applyRColWrites(rData, n, v, factor, j, k, i + 1, m, (idx, updated) :: acc)
-  }
-
-pure func applyRCols(rData: Array[float], m: int, n: int, v: Array[float], beta: float, k: int, j: int, acc: [(int, float)]) -> [(int, float)] =
-  if j >= n then acc
-  else {
-    let dp = applyRDot(rData, n, v, j, k, k, m, 0.0)
-    let acc1 = applyRColWrites(rData, n, v, beta * dp, j, k, k, m, acc)
-    applyRCols(rData, m, n, v, beta, k, j + 1, acc1)
-  }
-
-pure func applyQDot(qData: Array[float], m: int, v: Array[float], row: int, k: int, j: int, acc: float) -> float =
-  if j >= m then acc
-  else applyQDot(qData, m, v, row, k, j + 1, acc + arrGet(qData, row * m + j) * arrGet(v, j - k))
-
-pure func applyQRowWrites(qData: Array[float], m: int, v: Array[float], factor: float, row: int, k: int, j: int, acc: [(int, float)]) -> [(int, float)] =
-  if j >= m then acc
-  else {
-    let idx = row * m + j
-    let updated = arrGet(qData, idx) - factor * arrGet(v, j - k)
-    applyQRowWrites(qData, m, v, factor, row, k, j + 1, (idx, updated) :: acc)
-  }
-
-pure func applyQRows(qData: Array[float], m: int, v: Array[float], beta: float, k: int, row: int, acc: [(int, float)]) -> [(int, float)] =
-  if row >= m then acc
-  else {
-    let dp = applyQDot(qData, m, v, row, k, k, 0.0)
-    let acc1 = applyQRowWrites(qData, m, v, beta * dp, row, k, k, acc)
-    applyQRows(qData, m, v, beta, k, row + 1, acc1)
-  }
-
-pure func buildVLoop(rData: Array[float], n: int, k: int, x0: float, v0: float, i: int, acc: [float]) -> [float] =
-  if i < k then acc
-  else {
-    let val = if i == k then v0 else arrGet(rData, i * n + k)
-    buildVLoop(rData, n, k, x0, v0, i - 1, val :: acc)
-  }
-
-pure func vNormSqLoop(v: Array[float], i: int, len: int, acc: float) -> float =
-  if i >= len then acc
-  else {
-    let x = arrGet(v, i)
-    vNormSqLoop(v, i + 1, len, acc + x * x)
-  }
-
-pure func identityArrLoop(n: int, idx: int, acc: [float]) -> [float] =
-  if idx < 0 then acc
-  else identityArrLoop(n, idx - 1, (if idx / n == idx % n then 1.0 else 0.0) :: acc)
-
-pure func qrLoop(rData: Array[float], qData: Array[float], m: int, n: int, k: int) -> (Array[float], Array[float]) =
-  if k >= n then (qData, rData)
-  else {
-    let normX = householderNormLoop(rData, n, k, k, m, 0.0)
-    if normX == 0.0 then
-      qrLoop(rData, qData, m, n, k + 1)
+    let mx = maxAbsArrLoop(tail, 0, m - k, 0.0)
+    if mx == 0.0 then (col, 0.0)
     else {
-      let x0 = arrGet(rData, k * n + k)
-      let sign = if x0 >= 0.0 then 1.0 else -1.0
-      let v0 = x0 + sign * normX
-      let v = fromList(buildVLoop(rData, n, k, x0, v0, m - 1, []))
-      let vSq = vNormSqLoop(v, 0, m - k, 0.0)
-      if vSq == 0.0 then
-        qrLoop(rData, qData, m, n, k + 1)
-      else {
-        let beta = 2.0 / vSq
-        let rNew = updateMany(rData, applyRCols(rData, m, n, v, beta, k, k, []))
-        let qNew = updateMany(qData, applyQRows(qData, m, v, beta, k, 0, []))
-        qrLoop(rNew, qNew, m, n, k + 1)
-      }
+      let scaled = map(\x. x / mx, col)
+      let t = slice(scaled, k, m)
+      reflectorOfUnit(scale(1.0 / sqrt(dot(t, t)), scaled), k)
+    }
+  }
+}
+
+pure func columnLoop(data: Array[float], n: int, j: int, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else columnLoop(data, n, j, i - 1, arrGet(data, i * n + j) :: acc)
+
+-- Columns j, j-1, ..., 0 of a row-major m x n array, put in front of `acc`.
+pure func columnsLoop(data: Array[float], m: int, n: int, j: int, acc: [Array[float]]) -> [Array[float]] =
+  if j < 0 then acc
+  else columnsLoop(data, m, n, j - 1, fromList(columnLoop(data, n, j, m - 1, [])) :: acc)
+
+-- (I - beta * v * v^T) * x
+pure func reflect(v: Array[float], beta: float, x: Array[float]) -> Array[float] =
+  axpy(0.0 - beta * dot(v, x), v, x)
+
+pure func reflectAll(v: Array[float], beta: float, xs: [Array[float]]) -> [Array[float]] =
+  listMap(\x. reflect(v, beta, x), xs)
+
+-- Reduce the first n of `cols` to upper-triangular form. Each reflection is
+-- applied only to the columns not yet finished, so the work is about m * n^2.
+-- Columns after the first n (a right-hand side) are transformed as well.
+-- Returns the finished columns, last first; the columns after the first n; and
+-- the reflections, last first.
+pure func reduceLoop(
+  cols: [Array[float]],
+  m: int,
+  n: int,
+  k: int,
+  done: [Array[float]],
+  refs: [(int, Array[float], float)]
+) -> ([Array[float]], [Array[float]], [(int, Array[float], float)]) =
+  if k >= n then (done, cols, refs)
+  else match cols {
+    [] => (done, cols, refs),
+    col :: rest => {
+      let (v, beta) = reflector(col, k, m)
+      if beta == 0.0 then reduceLoop(rest, m, n, k + 1, col :: done, refs)
+      else reduceLoop(reflectAll(v, beta, rest), m, n, k + 1, reflect(v, beta, col) :: done, (k, v, beta) :: refs)
     }
   }
 
-pure func sliceThinQLoop(qFull: Array[float], m: int, n: int, r: int, c: int, acc: [float]) -> [float] =
-  if r < 0 then acc
-  else if c < 0 then sliceThinQLoop(qFull, m, n, r - 1, n - 1, acc)
-  else sliceThinQLoop(qFull, m, n, r, c - 1, arrGet(qFull, r * m + c) :: acc)
+pure func unitColumn(m: int, j: int) -> Array[float] = arrSet(arrMake(m, 0.0), j, 1.0)
 
-pure func sliceThinRLoop(rFull: Array[float], n: int, r: int, c: int, acc: [float]) -> [float] =
-  if r < 0 then acc
-  else if c < 0 then sliceThinRLoop(rFull, n, r - 1, n - 1, acc)
-  else {
-    let val = if r <= c then arrGet(rFull, r * n + c) else 0.0
-    sliceThinRLoop(rFull, n, r, c - 1, val :: acc)
+-- Columns of the thin Q = H_0 * H_1 * ... * H_(n-1) * I. The last reflection goes
+-- first, and H_k leaves unit column j alone while j < k, so column k joins at step k.
+-- `refs` holds only the reflections that did something; j is the next column to add.
+pure func thinQLoop(refs: [(int, Array[float], float)], m: int, j: int, qCols: [Array[float]]) -> [Array[float]] =
+  match refs {
+    [] => if j < 0 then qCols else thinQLoop(refs, m, j - 1, unitColumn(m, j) :: qCols),
+    (k, v, beta) :: rest =>
+      if j >= k then thinQLoop(refs, m, j - 1, unitColumn(m, j) :: qCols)
+      else thinQLoop(rest, m, j, reflectAll(v, beta, qCols))
   }
+
+-- Row-major entries of a matrix given by its columns.
+pure func rowMajorLoop(cols: Array[Array[float]], n: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then rowMajorLoop(cols, n, r - 1, n - 1, acc)
+  else rowMajorLoop(cols, n, r, c - 1, arrGet(arrGet(cols, c), r) :: acc)
+
+-- R from the finished columns; entries below the diagonal are rounding residue and become 0.
+pure func upperLoop(cols: Array[Array[float]], n: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then upperLoop(cols, n, r - 1, n - 1, acc)
+  else {
+    let val = if r <= c then arrGet(arrGet(cols, c), r) else 0.0
+    upperLoop(cols, n, r, c - 1, val :: acc)
+  }
+
+pure func upperFrom(done: [Array[float]], n: int) -> Array[float] =
+  fromList(upperLoop(fromList(reverse(done)), n, n - 1, n - 1, []))
 
 -- Thin Householder QR decomposition for m >= n: A = Q * R with Q (m x n) orthonormal and R (n x n) upper triangular.
 export pure func qr(a: Matrix) -> Result[QrResult, LinalgError]
@@ -439,22 +447,14 @@ export pure func qr(a: Matrix) -> Result[QrResult, LinalgError]
   else {
     let m = a.rows
     let n = a.cols
-    let q0 = fromList(identityArrLoop(m, m * m - 1, []))
-    let (qFull, rFull) = qrLoop(a.data, q0, m, n, 0)
+    let (done, _, refs) = reduceLoop(columnsLoop(a.data, m, n, n - 1, []), m, n, 0, [], [])
+    let qCols = fromList(thinQLoop(refs, m, n - 1, []))
     Ok({
-      q: { rows: m, cols: n, data: fromList(sliceThinQLoop(qFull, m, n, m - 1, n - 1, [])) },
-      r: { rows: n, cols: n, data: fromList(sliceThinRLoop(rFull, n, n - 1, n - 1, [])) }
+      q: { rows: m, cols: n, data: fromList(rowMajorLoop(qCols, n, m - 1, n - 1, [])) },
+      r: { rows: n, cols: n, data: upperFrom(done, n) }
     })
   }
 }
-
-pure func qtVecDot(qData: Array[float], m: int, n: int, b: Array[float], c: int, r: int, acc: float) -> float =
-  if r >= m then acc
-  else qtVecDot(qData, m, n, b, c, r + 1, acc + arrGet(qData, r * n + c) * arrGet(b, r))
-
-pure func qtVecLoop(qData: Array[float], m: int, n: int, b: Array[float], c: int, acc: [float]) -> [float] =
-  if c < 0 then acc
-  else qtVecLoop(qData, m, n, b, c - 1, qtVecDot(qData, m, n, b, c, 0, 0.0) :: acc)
 
 pure func checkRDiag(rData: Array[float], n: int, i: int, tol: float) -> bool =
   if i >= n then true
@@ -474,20 +474,18 @@ export pure func leastSquares(a: Matrix, b: Array[float]) -> Result[Array[float]
     Err(DimensionMismatch("leastSquares requires a non-empty matrix with rows >= cols"))
   else if arrLen(b) != a.rows then
     Err(DimensionMismatch("rhs vector length must match matrix row count"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(SingularMatrix("matrix contains non-finite entries"))
   else {
-    match qr(a) {
-      Err(e) => Err(e),
-      Ok(res) => {
-        let n = a.cols
-        let mx = maxAbsArrLoop(res.r.data, 0, arrLen(res.r.data), 0.0)
-        let tol = 1.0e-13 * (if mx > 0.0 then mx else 1.0)
-        if !checkRDiag(res.r.data, n, 0, tol) then
-          Err(SingularMatrix("design matrix is rank deficient"))
-        else {
-          let c = fromList(qtVecLoop(res.q.data, a.rows, n, b, n - 1, []))
-          Ok(backSubLoop(res.r.data, c, arrMake(n, 0.0), n, n - 1))
-        }
-      }
-    }
+    -- Q is never formed: the reflections turn b into Q^T * b directly.
+    let n = a.cols
+    let (done, rhs, _) = reduceLoop(columnsLoop(a.data, a.rows, n, n - 1, [b]), a.rows, n, 0, [], [])
+    let r = upperFrom(done, n)
+    let mx = maxAbsArrLoop(r, 0, n * n, 0.0)
+    let tol = 1.0e-13 * (if mx > 0.0 then mx else 1.0)
+    if !checkRDiag(r, n, 0, tol) then
+      Err(SingularMatrix("design matrix is rank deficient"))
+    else
+      Ok(backSubLoop(r, nthOr(rhs, 0, b), arrMake(n, 0.0), n, n - 1))
   }
 }

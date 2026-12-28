@@ -1,10 +1,11 @@
 -- Tests and frozen Python reference oracles for sunholo/glm.
 module sunholo/glm/glm_test
 
-import std/array (get as arrGet, length as arrLen)
+import std/array (fromList, get as arrGet, length as arrLen)
+import std/list (map, range)
 import std/math (absFloat, intToFloat)
 import std/result (Err, Ok)
-import pkg/sunholo/ndarray/matrix (fromRows)
+import pkg/sunholo/ndarray/matrix (Matrix, fromRows, matvec, transpose)
 import ./types (
   Binomial, Gaussian, InvalidHyperparam, Poisson, ShapeError,
   isPositiveMaxIter, isValidGlmTol, isValidPenalty,
@@ -149,5 +150,67 @@ property "OLS recovers exact linear coefficients b0 + b1*x1 + b2*x2 with R^2 == 
       },
       Err(_) => false
     }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Optimality conditions on random data: true of the exact answer by definition,
+-- so they need no reference values.
+-- ---------------------------------------------------------------------------
+
+pure func hash(x: int, rounds: int) -> int =
+  if rounds == 0 then x
+  else hash((x * x % 2147483647 + x * 48271 + 12345) % 2147483647, rounds - 1)
+
+pure func rnd(seed: int) -> float =
+  intToFloat(hash(seed + 17, 5)) / 2147483647.0 * 2.0 - 1.0
+
+pure func randomDesign(n: int, p: int) -> Matrix =
+  { rows: n, cols: p, data: fromList(map(\k. if k % p == 0 then 1.0 else rnd(k), range(0, n * p))) }
+
+pure func signal(x: Matrix, i: int) -> float =
+  0.4 + 1.5 * arrGet(x.data, i * x.cols + 1) - 0.8 * arrGet(x.data, i * x.cols + 2)
+
+-- X^T * r / n
+pure func meanScore(x: Matrix, r: Array[float]) -> Array[float] =
+  match matvec(transpose(x), r) {
+    Ok(g) => fromList(map(\j. arrGet(g, j) / intToFloat(x.rows), range(0, x.cols))),
+    Err(_) => fromList([])
+  }
+
+-- Lasso: the score equals alpha * sign(b) where b != 0 and stays within alpha where b == 0.
+pure func lassoOptimal(g: Array[float], b: Array[float], alpha: float, j: int) -> bool =
+  if j >= arrLen(b) then arrLen(g) == arrLen(b)
+  else {
+    let bj = arrGet(b, j)
+    let ok = if bj > 0.0 then approx(arrGet(g, j), alpha, 1e-9)
+      else if bj < 0.0 then approx(arrGet(g, j), 0.0 - alpha, 1e-9)
+      else absFloat(arrGet(g, j)) <= alpha + 1e-9
+    if ok then lassoOptimal(g, b, alpha, j + 1) else false
+  }
+
+test "Lasso satisfies its optimality conditions, with some coefficients exactly zero" {
+  let x = randomDesign(80, 8)
+  let y = fromList(map(\i. signal(x, i) + 0.1 * rnd(500000 + i), range(0, 80)))
+  match fitLasso(x, y, 0.05, 1000, 1e-12) {
+    Ok(s) => s.converged && arrGet(s.coefs, 1) > 1.0 && arrGet(s.coefs, 2) < -0.4 && arrGet(s.coefs, 7) == 0.0 &&
+      lassoOptimal(meanScore(x, s.residuals), s.coefs, 0.05, 0),
+    Err(_) => false
+  }
+}
+
+test "OLS, Logistic and Poisson residuals are orthogonal to the design" {
+  let x = randomDesign(80, 5)
+  let zero = #[0.0, 0.0, 0.0, 0.0, 0.0]
+  let y = fromList(map(\i. signal(x, i) + rnd(600000 + i), range(0, 80)))
+  let bin = fromList(map(\i. if signal(x, i) + 2.0 * rnd(700000 + i) > 0.0 then 1.0 else 0.0, range(0, 80)))
+  let cnt = fromList(map(\i. intToFloat(i % 5), range(0, 80)))
+  match (fitOls(x, y), fitLogistic(x, bin, 50, 1e-10), fitPoisson(x, cnt, 50, 1e-10)) {
+    (Ok(a), Ok(b), Ok(c)) =>
+      b.converged && c.converged &&
+      arrApprox(meanScore(x, a.residuals), zero, 0, 5, 1e-13) &&
+      arrApprox(meanScore(x, b.residuals), zero, 0, 5, 1e-12) &&
+      arrApprox(meanScore(x, c.residuals), zero, 0, 5, 1e-12),
+    _ => false
   }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- `qr` and `leastSquares` take O(m n^2) time and O(m n) memory instead of O(m^2 n) and O(m^2). `qr` builds the thin `Q` directly rather than cutting it out of an m x m matrix, and `leastSquares` applies the reflections to `b` without forming `Q`. Signatures, error cases and the sign of `R`'s diagonal are unchanged; results can differ in the last digits.
+- Fix: `qr` and `leastSquares` returned NaN or wrong finite values, as `Ok`, when squaring a column's entries overflowed or underflowed (entries around 1e200 or 1e-200).
+- Requires AILANG >= 1.7.0, now declared in the manifest.
+
 ## 0.1.0
 
 Initial release of `sunholo/linalg`:

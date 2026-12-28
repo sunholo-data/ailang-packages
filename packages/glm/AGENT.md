@@ -2,7 +2,7 @@
 
 Layer 2 pure linear and generalized linear models package built on `sunholo/ndarray`, `sunholo/linalg`, and `sunholo/special_math` (`[effects] max = []`).
 
-> Requires AILANG >= 1.7.0 (Core-1 `std/math.{isFinite, lgamma}` and `sunholo/special_math`). During local dev `ailang.toml` pins `ailang = ">=1.6.4"`, so `ailang pkg quality --no-run --strict .` emits `PUB027` solely for Core-1 `std/math` symbols. Also note `PUB015` for unpublished local path deps (run `_smoke.ail` directly via `ailang run --entry main _smoke.ail`).
+> Requires AILANG >= 1.7.0 (`std/array` bulk operations and Core-1 `std/math`), declared in `ailang.toml`. Note `PUB015` when staging smoke checks with unpublished local path deps (run `_smoke.ail` directly via `ailang run --entry main _smoke.ail`).
 
 ## Import Paths
 
