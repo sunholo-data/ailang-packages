@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Going back to an earlier message, in a new session: `turn` notes each message, `turns` lists them, `rewind` makes the new session.
+- `changesAt` says how many file changes to keep, for `backTo` of `sunholo/undo`. `turnRows`, `pickTurn` and `rewindNews` are the words
+  for the person and the model.
+- `typed` has a meaning now, so don't use it for lines of your own. Older sessions can still be read, and older versions can read new ones.
+
 ## 0.1.1
 
 - Uses `sunholo/compaction` 0.2.0, which shortens new results that don't fit. Session files stay the same.
