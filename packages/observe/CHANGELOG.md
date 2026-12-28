@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.0
+
+New code for the Bessel functions and the normal tail. Names, arguments and import paths stay the same.
+
+- `cephes` (new): `besselJ0`, `besselJ1` and `lnErfc`, ported from the Cephes Math Library as kept
+  in SciPy 1.18.1 (BSD-3-Clause). The licence notices are in `AGENT.md`.
+- `lens.besselJ0` and `lens.besselJ1`, and with them `averagedGain`, use it. The absolute error falls
+  from about 1e-8 to about 1e-16.
+- `seti.logGaussTail` and `seti.gaussTail`, and with them the false alarm, detection and likelihood
+  functions and `belief`, use `lnErfc`. The relative error falls from about 1e-7 to about 1e-15.
+- **Results change in the digits beyond those errors.** Update any stored exact values.
+- `cephes_test.ail` holds results printed by SciPy 1.18.1; `tools/compare_scipy.py` in the repository
+  produces them.
+
 ## 0.12.0
 
 Feature, additive: two pure optical-beam functions in `sunholo/observe/link`
@@ -254,7 +268,7 @@ modules; nothing existing changes. Check values: proposed rows OB-168..OB-196 (s
   `schwarzschildRadiusM`, `focalDistanceM` / `focalDistanceAu` (R / `relativity.schwarzschild.weakDeflection`,
   so F = R²c²/4GM: the Sun 547.8 AU, a K dwarf 357.9, an M dwarf 109.6, Proxima 106.7, Sirius A 777.3; the
   §4.4 table reproduces), `focusAtImpactM`, `onAxisGain` (4π² r_g/λ / (1 − e^(−4π² r_g/λ)): 1.166e11 for the
-  Sun at 1 µm, 2.332e10 for 0.2 M☉, 2.405e11 for Sirius A), `besselJ0` / `besselJ1` (Numerical Recipes §6.5),
+  Sun at 1 µm, 2.332e10 for 0.2 M☉, 2.405e11 for Sirius A), `besselJ0` / `besselJ1`,
   `averagedGain` (the gain a telescope of aperture d collects, μ0 [J0²(x) + J1²(x)], Turyshev & Toth 2017
   Eq. 143 as Hippke 2017 Eq. 8 quotes it: 2.869e9 for 1 m at 1 µm and 600 AU, the paper's 2.87e9),
   `equivalentApertureM` (53.56 km; Hippke prints 75.75 km, which is d√(5.74e9), twice his own Eq. 8),
@@ -316,7 +330,7 @@ different beliefs. Nothing is removed; every other signal is weighed exactly as 
   `typicalRadarOnS()` (217.6 s on signal for a tracked asteroid, OB-127) and
   `areciboRandomLitShare()` (OB-150 per 30 days: 6.795e-6 crossings).
 - `seti` (new): what a narrowband detection is worth. `gaussTail` and `logGaussTail` (the unit
-  normal's tail, log form, Numerical Recipes erfcc); `searchTrials` (channels x drift steps);
+  normal's tail, log form); `searchTrials` (channels x drift steps);
   `thermalFalseAlarm` (1 - exp(-N Q(x))); `falseAlarm` (noise or a false signal of interest);
   `detectionProb`; the reference search, Breakthrough Listen's GBT L band (`referenceTrials`,
   2.469e11); `soiRatePerLook` = 1 / 2,769, the one false signal of interest (blc1, Sheikh et
