@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.0
+
+- `/rewind` lists your messages, and `/rewind N` goes back to before one of them, in a new session, with the file changes made since taken
+  back. With `sunholo/sessions` 0.2.0 and `sunholo/undo` 0.2.0.
+
 ## 0.13.0
 
 - Web pages, with `sunholo/web_pages`: `web_fetch` reads one, or a PDF or Office file, as Markdown. `web_search` is there if you have a key for Ollama, Brave, Exa or Tavily;

@@ -39,3 +39,16 @@ def test_an_old_session_is_never_overwritten(tmp_path):
 def test_a_folder_that_cannot_be_made_is_an_error(tmp_path):
     (tmp_path / "file").write_text("")
     assert do("at", tmp_path / "file/s.jsonl").startswith("error could not")
+
+
+def test_going_back_makes_a_new_session_and_leaves_the_old_one(tmp_path):
+    p, new = tmp_path / "s.jsonl", tmp_path / "s.jsonl.new"
+    do("talk", p)
+    old = p.read_text()
+    assert do("back", p, id=1) == f"ok {new}" and p.read_text() == old
+    assert new.read_text() == "".join(old.splitlines(True)[:3]) and '"two"' not in new.read_text()
+    assert "already a session" in do("back", p, id=2)
+    new.unlink()
+    do("back", p, id=2)
+    assert len(new.read_text().splitlines()) == 1 and "no message 3" in do("back", p, id=3)
+    assert do("back", tmp_path / "none").startswith("error could not read")

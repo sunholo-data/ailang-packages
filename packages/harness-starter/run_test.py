@@ -422,3 +422,19 @@ def test_the_web_is_read_and_searched_and_its_key_kept_from_commands(run):
     assert page.endswith("\n\n# Hi") and found.endswith("[1] T\nhttps://a.b\nwords") and "key:." in key
     seen, _ = run([{"say": "ok"}], "go", env={"EXA_API_KEY": "fake", "WEB_SEARCH": "off"})
     assert "web_fetch" in seen[0][1] and "web_search" not in seen[0][1]
+
+
+def test_rewind_goes_back_with_the_files_in_a_new_session(run, tmp_path):
+    def model(messages, tools):
+        said, done = [t for k, t in messages if k == "user"], messages[-1][0] == "result"
+        if said[-1] == "which?":
+            return {"say": "seen: " + "|".join(said)}
+        return {"say": "ok"} if done else {"tools": [("write", {"path": "f", "content": said[-1]})]}
+    _, lines = run(model, stdin="one\ntwo\nthree\n/rewind\n/rewind 9\n/rewind 2\nwhich?\n")
+    out = text(lines)
+    assert "3  one" in out and "there is no message 9" in out and "Went back to before: two" in out
+    seen = out[out.index("seen: "):].replace("\n", " ")
+    assert "seen: one|<harness>The person went back" in seen and "were taken back" in seen and "two" not in seen
+    assert (tmp_path / "f").read_text() == "one"
+    run([], "--resume", "/redo")
+    assert (tmp_path / "f").read_text() == "two"

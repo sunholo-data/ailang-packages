@@ -3,12 +3,12 @@ module sunholo/sessions/file
 -- What a session file holds, as text. Pure: store.ail reads and writes it.
 -- One JSON line each: first about the session, then what happened, oldest first.
 import std/ai (Message)
-import std/json (Json, decode as parseJson, encode as print, getString, getArray, get, jo, ja, kv, js)
-import std/list (filter, filterMap, head, last, length as listLength, map)
+import std/json (Json, decode as parseJson, encode as print, getString, getArray, getInt, get, jo, ja, jint, kv, js)
+import std/list (filter, filterMap, foldl, head, last, length as listLength, map, nth, reverse)
 import std/option (Option, Some, None, getOrElse)
-import std/result (Ok, Err)
-import std/string (contains, split, trim)
-import pkg/sunholo/compaction/log (Entry, sent, decode as entry)
+import std/result (Result, Ok, Err)
+import std/string (contains, length, split, stringToInt, substring, trim)
+import pkg/sunholo/compaction/log (Entry, Said, isPerson, sent, decode as entry)
 
 -- What the person was using. A later line with a new model replaces the first one's.
 export type About = { model: string, effort: string, cwd: string } deriving (Eq)
@@ -76,3 +76,76 @@ ensures { listLength(result) <= listLength(s.kept) }
 export pure func own(key: string, s: Session) -> [Json] ! {}
 ensures { listLength(result) <= listLength(s.rows) }
 = filterMap(\j. get(j, key), s.rows)
+
+-- ---- Going back ----
+
+-- A message from the person, to go back to. `line` counts the lines before it, `typed` is what they wrote, and
+-- `changes` is how many file changes could be undone when they sent it, or None if that was not noted.
+export type Turn = { line: int, typed: string, changes: Option[int] } deriving (Eq)
+
+-- Written just before the person's message.
+export pure func turnLine(typed: string, changes: int) -> string ! {}
+ensures { not contains(result, "\n") }
+= print(jo([kv("typed", js(typed)), kv("changes", jint(changes))]))
+
+pure func turnOf(at: int, l: string) -> Option[Turn] = match json(l) {
+  Some(j) => match getString(j, "typed") { Some(t) => Some({ line: at, typed: t, changes: getInt(j, "changes") }), None => None },
+  None => None
+}
+
+pure func isTurn(l: string) -> bool = match entry(l) { Some(Said(m)) => isPerson(m), _ => false }
+
+pure func said(l: string) -> string = match entry(l) { Some(Said(m)) => m.content, _ => "" }
+
+pure func scan(lines: [string], at: int, noted: Option[Turn], done: [Turn]) -> [Turn] = match lines {
+  [] => reverse(done),
+  l :: rest => match turnOf(at, l) {
+    Some(t) => scan(rest, at + 1, Some(t), done),
+    None => if isTurn(l) then scan(rest, at + 1, None, getOrElse(noted, { line: at, typed: said(l), changes: None }) :: done) else scan(rest, at + 1, noted, done)
+  }
+}
+
+-- The person's messages in a session file, oldest first.
+export pure func turns(text: string) -> [Turn] ! {}
+ensures { text != "" || listLength(result) == 0 }
+= scan(split(text, "\n"), 0, None, [])
+
+-- How many file changes to keep when going back to `t`. Later turns count too, because undoing something and then changing
+-- something else gives a lower number again.
+export pure func changesAt(t: Turn, all: [Turn]) -> Option[int] ! {}
+ensures { match result { Some(_) => t.changes != None, None => t.changes == None } }
+= match t.changes {
+  None => None,
+  Some(n) => Some(foldl(\least u. match u.changes { Some(m) => if u.line > t.line && m < least then m else least, None => least }, n, all))
+}
+
+-- For the person: the newest message is number 1.
+export pure func turnRows(all: [Turn], most: int) -> [string] ! {}
+ensures { listLength(result) <= listLength(all) }
+= reverse(numbered(reverse(all), 1, most))
+
+pure func numbered(newest: [Turn], n: int, most: int) -> [string] = match newest {
+  t :: rest => if n > most then [] else "${show(n)}  ${short(t.typed)}" :: numbered(rest, n + 1, most),
+  [] => []
+}
+
+pure func short(typed: string) -> string tests [("fix it\nplease", "fix it ..."), ("ok", "ok")] {
+  let l = getOrElse(head(split(trim(typed), "\n")), "")
+  if length(l) > 70 then "${substring(l, 0, 70)}..." else if l == trim(typed) then l else "${l} ..."
+}
+
+-- The message with that number, as the person wrote it.
+export pure func pickTurn(all: [Turn], n: string) -> Result[Turn, string] ! {}
+ensures { match result { Ok(_) => listLength(all) > 0, Err(why) => why != "" } }
+= match stringToInt(trim(n)) {
+  None => Err("give the number of a message"),
+  Some(i) => if i < 1 then Err("the last message is number 1") else match nth(reverse(all), i - 1) {
+    Some(t) => Ok(t),
+    None => Err("there is no message ${show(i)}")
+  }
+}
+
+-- For the model, at the end of the new session. `files` says whether the file changes were taken back too.
+export pure func rewindNews(files: bool) -> string ! {}
+ensures { result != "" }
+= "The person went back to this point in the conversation, and what came after it is gone. ${if files then "The file changes your tools made after it were taken back, but anything done by commands was left as it is." else "The files were left as they are, so changes made after it still stand."} Read files again before you rely on them."

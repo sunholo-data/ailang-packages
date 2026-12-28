@@ -33,8 +33,8 @@ import pkg/sunholo/model_choice/list (Choice, entry, pick, rows)
 import pkg/sunholo/model_choice/store (Harness, available, named, usual)
 import pkg/sunholo/openai_responses/client as OpenAI
 import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
-import pkg/sunholo/sessions/file (Session, stepsBy)
-import pkg/sunholo/sessions/store as Store (add, folder, keepStep, latest, useModel)
+import pkg/sunholo/sessions/file (Session, changesAt, pickTurn, rewindNews, stepsBy, turnRows)
+import pkg/sunholo/sessions/store as Store (add, folder, keepStep, latest, rewind, turn, turns, useModel)
 import pkg/sunholo/questions/ask as Ask (Question, shown, take, tool, waiting)
 import pkg/sunholo/todo/list as Todo (current, take, tool)
 import pkg/sunholo/mcp_servers/config (Server)
@@ -48,7 +48,7 @@ import pkg/sunholo/subagents/task as Helpers (Rules, brief, parse, report, tool 
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
 import pkg/sunholo/undo/journal (Report, news as undoNews, rows as undoRows)
-import pkg/sunholo/undo/store as Undo (Place, saving, undo, redo)
+import pkg/sunholo/undo/store as Undo (Place, backTo, copyTo, depth, saving, undo, redo)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
 type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found], search: Option[Search] }
@@ -228,7 +228,7 @@ func showQuestions(qs: [Question]) -> () ! {IO} = forEachE(println, whole(standa
 
 pure func lastWords(c: Chat) -> string = match last(sent(c.log)) { Some(m) => if m.role == "assistant" then m.content else "It ended without an answer.", None => "" }
 
--- One line from the person: /undo, /redo, /todo, a /skill with what to do, or a message for the model.
+-- One line from the person, except /rewind: /undo, /redo, /todo, a /skill with what to do, or a message for the model.
 func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match trim(line) {
   "/undo" => turnedBack(s, chat, undo(s.undo)),
   "/redo" => turnedBack(s, chat, redo(s.undo)),
@@ -238,6 +238,7 @@ func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Env, Process
   },
   _ => {
     let _ = Undo.begin(s.undo, line)
+    let _ = turn(s.session, line, depth(s.undo))
     let called = match commandOf(line) { Some((name, words)) => SkillFolder.asked(s.skills, name, words), None => None }
     match called {
       Some(Err(e)) => {
@@ -262,12 +263,50 @@ func turnedBack(s: Setup, chat: Chat, r: Result[Report, string]) -> Chat ! {IO, 
   }
 }
 
+-- /rewind N: the conversation as it was before that message, in a new session, and the files too. The old session stays.
+func goBack(s: Setup, chat: Chat, n: string) -> (Setup, Chat) ! {IO, FS, Env, Clock} {
+  let all = match turns(s.session) { Ok(ts) => ts, Err(_) => [] }
+  match pickTurn(all, n) {
+    Err(e) => {
+      forEachE(\l. println(plain(l)), if n == "" then turnRows(all, 20) ++ ["/rewind N goes back to before that message."] else [e])
+      (s, chat)
+    },
+    Ok(t) => {
+      let keep = changesAt(t, all)
+      let files = match keep { Some(k) => backTo(s.undo, k), None => { done: [], problem: "" } }
+      let told = foldlE(\c r. turnedBack(s, c, Ok(r)), chat, files.done)
+      let to = "${sessions()}/${show(now())}-${show(getPid())}.jsonl"
+      match if files.problem == "" then rewind(s.session, to, t) else Err(files.problem) {
+        Err(e) => {
+          println(plain("The conversation stays where it was: ${e}"))
+          (s, told)
+        },
+        Ok(_) => {
+          let _ = copyTo(s.undo, "${to}.undo")
+          let s2 = { s | session: to, undo: { s.undo | dir: "${to}.undo" } }
+          println(plain("Went back to before: ${t.typed}"))
+          match Store.load(to) {
+            Ok(f) => (s2, save(s2, say({ log: f.log, native: stepsBy(maker(s.model), f), saved: listLength(f.log), exts: chat.exts }, Said(fromHarness(rewindNews(keep != None)))))),
+            Err(e) => {
+              println(e)
+              (s, told)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   print("> ")
   flush()
   match readLineOpt() {
     None => println(""),
-    Some(line) => if trim(line) == "" then talk(s, chat) else talk(s, respond(s, chat, line))
+    Some(line) => if trim(line) == "" then talk(s, chat) else match commandOf(line) {
+      Some(("rewind", n)) => { let (s2, chat2) = goBack(s, chat, trim(n)); talk(s2, chat2) },
+      _ => talk(s, respond(s, chat, line))
+    }
   }
 }
 

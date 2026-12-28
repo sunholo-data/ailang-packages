@@ -75,11 +75,11 @@ Parts for building a coding agent or any other chat program. Start from `harness
 | [sunholo/mcp_servers](packages/mcp-servers/) | MCP servers for agents: reads `mcp.json`, starts local servers, calls remote ones | FS, Env, Process, Stream, SharedMem, Clock, Net | [Guide](packages/mcp-servers/AGENT.md) |
 | [sunholo/model_choice](packages/model-choice/) | Short names for models, a list of your own, and keys fetched by a command | FS, Env, Process | [Guide](packages/model-choice/AGENT.md) |
 | [sunholo/questions](packages/questions/) | An agent asks the person to choose; their next message is the answer | none | [Guide](packages/questions/AGENT.md) |
-| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, and goes on with it later | FS | [Guide](packages/sessions/AGENT.md) |
+| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, goes on with it later, and goes back to an earlier message | FS | [Guide](packages/sessions/AGENT.md) |
 | [sunholo/skills](packages/skills/) | Folders of instructions (`SKILL.md`) an agent opens only when a job needs them | FS | [Guide](packages/skills/AGENT.md) |
 | [sunholo/subagents](packages/subagents/) | Hands parts of a job to helpers that work at once | FS, IO, Process, Stream | [Guide](packages/subagents/AGENT.md) |
 | [sunholo/todo](packages/todo/) | A to-do list an agent keeps while it works, read back from its conversation | none | [Guide](packages/todo/AGENT.md) |
-| [sunholo/undo](packages/undo/) | Takes back the file changes an agent made for the last message, and redoes them | FS | [Guide](packages/undo/AGENT.md) |
+| [sunholo/undo](packages/undo/) | Takes back the file changes an agent made for the last message or several, and redoes them | FS | [Guide](packages/undo/AGENT.md) |
 | [sunholo/web_pages](packages/web-pages/) | Reads a web page, a PDF or an Office file as Markdown, and searches with the service you have a key for | Net, Env, FS, Process | [Guide](packages/web-pages/AGENT.md) |
 | [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
 | [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal | Pure | [Guide](packages/tern-surface/AGENT.md) |

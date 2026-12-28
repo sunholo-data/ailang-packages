@@ -97,3 +97,27 @@ def test_a_run_stopped_in_the_middle_of_a_change_can_be_undone(do, tmp_path):
     j = tmp_path / "kept/undo/journal.jsonl"
     j.write_text("".join(l for l in j.read_text().splitlines(True) if '"mark"' not in l) + '{"kee')
     assert "since" not in do("undo") and (do.w / "f").read_text() == "v0"
+
+
+def test_going_back_several_messages_at_once(do, tmp_path):
+    (do.w / "f").write_text("v0")
+    assert do("say a", "write f v1", "say b", "nothing f", "say c", "write f v2", "write g x", "depth").splitlines()[-1] == "2"
+    copy = str(tmp_path / "copy")
+    assert do("copy " + copy) == "copied\n" and "already there" in do("copy " + copy)
+    out = do("back 1", "depth")
+    assert (do.w / "f").read_text() == "v1" and not (do.w / "g").exists() and out.endswith("problem: \n1\n") and 'changes for "c"' in out
+    assert do("back 1") == "problem: \n"
+    do("back 0")
+    assert (do.w / "f").read_text() == "v0"
+    do("redo", "redo")
+    assert (do.w / "f").read_text() == "v2" and (do.w / "g").exists()
+    do("undo", dir=copy)
+    assert (do.w / "f").read_text() == "v1" and not (do.w / "g").exists()
+
+
+def test_going_back_stops_where_it_can_not_go_on(do):
+    do("say a", "write f 1", "say b", "write g 1", "say c", "write h 1")
+    (do.w / "g").chmod(0)
+    out = do("back 0", "depth")
+    (do.w / "g").chmod(0o600)
+    assert "problem: could not keep" in out and out.endswith("\n2\n") and (do.w / "f").exists() and not (do.w / "h").exists()
