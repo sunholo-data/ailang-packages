@@ -432,3 +432,31 @@ in the game workspace at `tools/view_bank_imaging_ref.py --check`.
 `_smoke.ail` exposes the pure `imagingProbe(n)` with 24 fixed values and
 four values per sample for byte-identical interpreter and strict VM output.
 Domain contracts are checked under `--verify-contracts`.
+
+**Astrometric microlensing (`microlens`, 0.11.0, OB-236..OB-242):** angles in mas,
+proper motions in mas/yr, distances in pc, masses in M_sun.
+
+```ailang
+import pkg/sunholo/observe/microlens (einsteinAngleMas, parallaxMas, properMotionMasYr,
+  astrometricPassages, passagesAt, passageDepthPc, expectedFindsWithin, gaiaBands, sharperBands, lensMassSun, shellNewShare)
+
+einsteinAngleMas(7.0, parallaxMas(15.0))                     -- 61.65 mas
+passagesAt(7.0, 50.0, 15.0, 5.0, 5.0, gaiaBands())          -- 0.2037 stars shifted past 5 sigma in 5 years
+passagesAt(7.0, 50.0, 15.0, 5.0, 5.0, sharperBands(gaiaBands(), 10.0))  -- 1.862
+expectedFindsWithin(1.6e-4, 30.66, 7.0, 50.0, 5.0, 5.0, gaiaBands(), 200)  -- 2.156 holes within 100 ly
+lensMassSun(31.53, 180.45)                                  -- 0.6765 (Stein 2051 B, Sahu et al. 2017: 0.675 +- 0.051)
+shellNewShare(300.0, 50.0)                                  -- 0.1247 of a second 300-ly sphere is new
+```
+
+`astrometricPassages` is a first estimate: a star counts when its shift, or the shift's
+change over the watch once the track is shorter than the static reach, exceeds kSigma
+times its band's precision; the lens's track sweeps pi r^2 + 2 r mu T of each band's sky.
+The star's own motion is not fitted jointly and the sky is uniform (use `denserBands`
+toward the plane). In the static limit it is Dominik & Sahu 2000's astrometric rate,
+the photometric one times theta_E / threshold (checked), and reproduces the per-lens rate
+of Cushing et al. 2014 (AJ 147, 113, Appendix: about 0.05 a year; 0.04886 here). The dynamic
+branch uses end-of-mission precision, which may flatter short watches (Belokurov & Evans 2002
+use single-epoch precision). `gaiaBands` are Gaia DR3's
+counts with Lindegren et al. 2021's end-of-mission precisions, rounded per band.
+Tests are `microlens_test.ail` (OB-236..OB-244; interpreter and `--strict-bytecode`);
+`_smoke.ail` exposes `microlensProbe(n)` (11 fixed values, 11 per sample) for byte parity.

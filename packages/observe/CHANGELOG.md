@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.11.0
+
+Feature: a new module, `sunholo/observe/microlens`, for finding a lone black hole by the
+way it moves the stars behind it (stapledons-godot R3-LOOP-SEARCH §A3, §A5, ledger D-217;
+check rows OB-236..OB-242, and OB-243/OB-244 as check rows on the existing lens and survey
+functions for a white dwarf). Pure, zero effects, strict VM and interpreter byte parity
+(`_smoke.microlensProbe`). Nothing existing changes; relativity stays at 0.15.0.
+
+- `kappaMasPerSun()` = 4 G M_sun / (c^2 AU) = 8.144 mas; `einsteinAngleMas(M, piRel)`
+  (OB-236: 7.1 M_sun, pi_rel 0.4634 mas gives 5.176, against Sahu et al. 2022's 5.18 +- 0.51
+  for OGLE-2011-BLG-0462); `lensMassSun(thetaE, piRel)`, its inverse (OB-241: Stein 2051 B,
+  31.53 mas and 180.45 mas give 0.6765 M_sun, against Sahu et al. 2017's 0.675 +- 0.051).
+- `astrometricShiftMas(thetaE, u)` = theta_E u / (u^2 + 2) and `farShiftMas` (OB-237: the
+  peak 1.831 mas for 5.18 mas; Proxima Centauri at 1.6" and 0.5", 0.477 and 1.53 mas, against
+  Sahu et al. 2014's predicted 0.5 and 1.5).
+- `photometricRatePerYr` = 2 theta_E mu Sigma (OB-238: 2.919e-4 a year for 7 M_sun at 15 pc,
+  50 km/s, over Gaia's 1.8e9 stars).
+- `StarBand`, `gaiaBands()` (Gaia DR3 counts by G band, Lindegren et al. 2021's precisions),
+  `sharperBands`, `denserBands`; `astrometricPassages(thetaE, mu, years, kSigma, bands)`, a first
+  estimate of the stars a lens shifts past kSigma during a watch (OB-239: 0.2037 in 5 years
+  for the same lens, 1.862 at ten times Gaia's precision). Its static limit equals Dominik &
+  Sahu 2000's astrometric rate (the photometric rate times theta_E / threshold), checked,
+  and its per-lens rate reproduces Cushing et al. 2014's (AJ 147, 113, Appendix, Gould): 0.04886
+  against about 0.05 stars a year for a lens at 10 pc, 0.5"/yr, 0.12 stars per arcsec^2, 0.2 mas.
+  `passagesAt`, `passageDepthPc` (the distance to one expected passage) and
+  `expectedFindsWithin` (a population integral: 0.9434 and 2.156 holes within 100 ly in 5
+  years at 7e-5 and 1.6e-4 per pc^3).
+- `nearestMedianPc(n)` = (3 ln 2 / 4 pi n)^(1/3) and `chanceWithin` (OB-240: 13.32 and 10.11 pc).
+- `shellNewShare(r, d)` (OB-242: 0.6875 at d = r, 0.1247 at 50 of 300).
+
 ## 0.10.0
 
 Feature: additive pure imaging and survey APIs for OB-218..OB-232

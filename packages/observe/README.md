@@ -31,6 +31,11 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
 - `wasteheat`: `wasteHeatFactor`, `wasteHeatExcess`, `wasteHeatFractionFor`.
 - `imaging` (0.10.0): continuous disc and lens resolution, reconstructed S/N,
   light-curve photometry, kernel, ground resolution and pixel scale (OB-218..OB-227).
+- `microlens` (0.11.0): finding a dark lens by the stars it shifts:
+  `einsteinAngleMas`, `astrometricShiftMas`, `photometricRatePerYr`,
+  `astrometricPassages` over magnitude bands (`gaiaBands`), `passageDepthPc`,
+  `expectedFindsWithin`, `nearestMedianPc`, `lensMassSun`, `shellNewShare`
+  (OB-236..OB-242).
 - `flash` (0.9.0): `solarLuminosityW`, `apparentMagnitude`, `fluxOverHost`,
   `fluxOverSun`: Sun-referenced apparent magnitude and physical host-star flux
   ratio of a transient strike flash (OB-233..OB-235).
