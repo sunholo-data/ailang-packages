@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0
+
+Feature: **births can follow trust in the captain** (opt-in; Mark, attended
+2026-12-14: "births I guess should match the mood of the people").
+
+- `cohorts.yearsToTrusting(p, year, short)`: the yearly step with births
+  weighted by the share of adults who trust the captain (high or fair) as
+  well as by the calm share. Adults who have lost faith in the ship's
+  leadership defer children as the strained and breaking already do; the
+  policy's rate stays the ceiling. Deaths, ageing, splits and tension are as
+  in `yearsTo`, which is unchanged byte for byte.
+- `cohorts.birthOdds(p, trustWeighted) -> BirthOdds`: what sets this year's
+  births, for a host to show: fertile adults, the policy's rate per mille,
+  the calm and (weighted) trusting shares per mille.
+- Grounding (direction, not numbers): fertility falls with insecurity and
+  stress and is lower where trust in institutions is low (Sobotka, Skirbekk
+  & Philipov 2011; Comolli 2017; Aassve, Billari & Pessin 2016; Aassve,
+  Le Moglie & Mencarini 2021).
+
 ## 0.6.1
 
 Use social_dynamics 0.4.1 for canonical JSON sorting. Read cohort list
