@@ -1,0 +1,88 @@
+-- sunholo/sqlite_worker/client — Thin std/process adapter for sqlite3 -json execution.
+module sunholo/sqlite_worker/client
+
+import std/bytes (toString)
+import std/list (length as listLength)
+import std/process (execWith)
+import std/result (Result, Ok, Err)
+import std/string (length, trim)
+import pkg/sunholo/sql_builder/sql (SelectQuery, InsertQuery, UpdateQuery, DeleteQuery)
+import ./query (
+  DbConfig, QueryResult, SqliteError, ProcessErr, SqlErr, InvalidConfig,
+  buildArgs, buildSelectScript, buildInsertScript, buildUpdateScript, buildDeleteScript,
+  decodeJsonRows, formatSqliteError, wrapTransaction
+)
+
+-- Execute a raw SQL script against SQLite in JSON mode with configured timeout.
+export func execScript(cfg: DbConfig, sqlScript: string) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 && sqlScript != "" }
+ensures { match result { Ok(qr) => qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  let opts = {
+    cmd: "sqlite3",
+    args: buildArgs(cfg, sqlScript),
+    env: [],
+    clearEnv: false,
+    cwd: "",
+    timeoutMs: cfg.timeoutMs
+  } in
+  match execWith(opts) {
+    Err(pe) => Err(ProcessErr(show(pe))),
+    Ok(out) =>
+      if out.exitCode != 0 then
+        Err(SqlErr("sqlite3 exited ${show(out.exitCode)}: ${trim(toString(out.stderr))}"))
+      else
+        decodeJsonRows(toString(out.stdout))
+  }
+
+-- Render and execute a parameterized sql_builder SelectQuery.
+export func querySelect(cfg: DbConfig, q: SelectQuery) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 && q.fromTable != "" }
+ensures { match result { Ok(qr) => qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  match buildSelectScript(q) {
+    Err(e) => Err(e),
+    Ok(script) => execScript(cfg, script)
+  }
+
+-- Render and execute a parameterized sql_builder InsertQuery.
+export func execInsert(cfg: DbConfig, q: InsertQuery) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 && q.table != "" && q.assignments != [] }
+ensures { match result { Ok(qr) => (not cfg.readonly) && qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  if cfg.readonly then Err(InvalidConfig("cannot execute INSERT on a readonly DbConfig"))
+  else
+    match buildInsertScript(q) {
+      Err(e) => Err(e),
+      Ok(script) => execScript(cfg, script)
+    }
+
+-- Render and execute a parameterized sql_builder UpdateQuery.
+export func execUpdate(cfg: DbConfig, q: UpdateQuery) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 && q.table != "" && q.assignments != [] }
+ensures { match result { Ok(qr) => (not cfg.readonly) && qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  if cfg.readonly then Err(InvalidConfig("cannot execute UPDATE on a readonly DbConfig"))
+  else
+    match buildUpdateScript(q) {
+      Err(e) => Err(e),
+      Ok(script) => execScript(cfg, script)
+    }
+
+-- Render and execute a parameterized sql_builder DeleteQuery.
+export func execDelete(cfg: DbConfig, q: DeleteQuery) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 && q.table != "" }
+ensures { match result { Ok(qr) => (not cfg.readonly) && qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  if cfg.readonly then Err(InvalidConfig("cannot execute DELETE on a readonly DbConfig"))
+  else
+    match buildDeleteScript(q) {
+      Err(e) => Err(e),
+      Ok(script) => execScript(cfg, script)
+    }
+
+-- Execute a list of SQL statements inside a single BEGIN IMMEDIATE / COMMIT transaction.
+export func execTransaction(cfg: DbConfig, stmts: [string]) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 }
+ensures { match result { Ok(qr) => (not cfg.readonly) && qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  if cfg.readonly then Err(InvalidConfig("cannot execute transaction on a readonly DbConfig"))
+  else
+    match wrapTransaction(stmts) {
+      Err(e) => Err(e),
+      Ok(script) => execScript(cfg, script)
+    }

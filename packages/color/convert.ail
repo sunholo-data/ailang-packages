@@ -1,7 +1,7 @@
 -- sunholo/color/convert — Pure hex, HSL, CIE L*a*b*, interpolation, and WCAG 2.1 contrast.
 module sunholo/color/convert
 
-import std/math (absFloat, floor, intToFloat, floatToInt, pow, sqrt)
+import std/math (absFloat, cbrt, floor, intToFloat, floatToInt, pow, sqrt)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
 import std/string (charAt, charCode, concat, length, stripPrefix, substring, toLower, trim)
@@ -188,10 +188,16 @@ pure func linearToSrgb(u: float) -> float {
   else 1.055 * pow(c, 1.0 / 2.4) - 0.055
 }
 
+-- Linearized sRGB channels in [0.0, 1.0] (IEC 61966-2-1 transfer applied).
+export type LinearRgb = { r: float, g: float, b: float } deriving (Eq)
+
+-- Combined CIE L*a*b* and WCAG 2.1 relative luminance computed from one linearization pass.
+export type LabWithLuminance = { lab: Lab, luminance: float } deriving (Eq)
+
 pure func labF(t: float) -> float {
   let delta = 6.0 / 29.0;
   let cube = delta * delta * delta;
-  if t > cube then pow(t, 1.0 / 3.0)
+  if t > cube then cbrt(t)
   else t / (3.0 * delta * delta) + 4.0 / 29.0
 }
 
@@ -201,13 +207,23 @@ pure func labFInv(t: float) -> float {
   else 3.0 * delta * delta * (t - 4.0 / 29.0)
 }
 
--- Convert 8-bit sRGB to CIE L*a*b* (D65 white point).
-export pure func rgbToLab(c: Rgb) -> Lab
+-- Linearize an 8-bit sRGB color into [0.0, 1.0] linear channels (at most 3 pow calls).
+export pure func linearizeRgb(c: Rgb) -> LinearRgb
+ensures { result.r >= 0.0 && result.r <= 1.0 && result.g >= 0.0 && result.g <= 1.0 && result.b >= 0.0 && result.b <= 1.0 }
+{
+  let rl = clampUnit(srgbToLinear(intToFloat(clampByte(c.r)) / 255.0));
+  let gl = clampUnit(srgbToLinear(intToFloat(clampByte(c.g)) / 255.0));
+  let bl = clampUnit(srgbToLinear(intToFloat(clampByte(c.b)) / 255.0));
+  { r: rl, g: gl, b: bl }
+}
+
+-- Compute CIE L*a*b* (D65 white point) from pre-linearized sRGB (0 pow calls; uses Core-1 cbrt).
+export pure func rgbToLabFromLinear(lin: LinearRgb) -> Lab
 ensures { result.l >= 0.0 && result.l <= 100.0 }
 {
-  let rl = srgbToLinear(intToFloat(clampByte(c.r)) / 255.0);
-  let gl = srgbToLinear(intToFloat(clampByte(c.g)) / 255.0);
-  let bl = srgbToLinear(intToFloat(clampByte(c.b)) / 255.0);
+  let rl = clampUnit(lin.r);
+  let gl = clampUnit(lin.g);
+  let bl = clampUnit(lin.b);
   let x = 0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl;
   let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
   let z = 0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl;
@@ -215,6 +231,32 @@ ensures { result.l >= 0.0 && result.l <= 100.0 }
   let fy = labF(y / 1.0);
   let fz = labF(z / 1.08883);
   lab(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+-- Compute WCAG 2.1 relative luminance from pre-linearized sRGB (0 pow calls).
+export pure func relativeLuminanceFromLinear(lin: LinearRgb) -> float
+ensures { result >= 0.0 && result <= 1.0 }
+{
+  let rl = clampUnit(lin.r);
+  let gl = clampUnit(lin.g);
+  let bl = clampUnit(lin.b);
+  clampUnit(0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+}
+
+-- Convert 8-bit sRGB to both CIE L*a*b* and WCAG 2.1 relative luminance in a single
+-- linearization pass (3 pow calls total instead of 9 when paired with cbrt).
+export pure func rgbToLabWithLum(c: Rgb) -> LabWithLuminance
+ensures { result.lab.l >= 0.0 && result.lab.l <= 100.0 && result.luminance >= 0.0 && result.luminance <= 1.0 }
+{
+  let lin = linearizeRgb(c);
+  { lab: rgbToLabFromLinear(lin), luminance: relativeLuminanceFromLinear(lin) }
+}
+
+-- Convert 8-bit sRGB to CIE L*a*b* (D65 white point).
+export pure func rgbToLab(c: Rgb) -> Lab
+ensures { result.l >= 0.0 && result.l <= 100.0 }
+{
+  rgbToLabFromLinear(linearizeRgb(c))
 }
 
 -- Convert CIE L*a*b* (D65 white point) to 8-bit sRGB, clamping out-of-gamut channels.
@@ -277,21 +319,25 @@ ensures { result >= 0.0 }
 export pure func relativeLuminance(c: Rgb) -> float
 ensures { result >= 0.0 && result <= 1.0 }
 {
-  let rl = srgbToLinear(intToFloat(clampByte(c.r)) / 255.0);
-  let gl = srgbToLinear(intToFloat(clampByte(c.g)) / 255.0);
-  let bl = srgbToLinear(intToFloat(clampByte(c.b)) / 255.0);
-  clampUnit(0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+  relativeLuminanceFromLinear(linearizeRgb(c))
+}
+
+-- WCAG 2.1 contrast ratio from two precomputed relative luminances (0 pow calls).
+export pure func contrastRatioFromLuminance(l1: float, l2: float) -> float
+ensures { result >= 1.0 && result <= 21.0 }
+{
+  let u1 = clampUnit(l1);
+  let u2 = clampUnit(l2);
+  let hi = maxF(u1, u2);
+  let lo = minF(u1, u2);
+  (hi + 0.05) / (lo + 0.05)
 }
 
 -- WCAG 2.1 contrast ratio in [1.0, 21.0].
 export pure func contrastRatio(a: Rgb, b: Rgb) -> float
 ensures { result >= 1.0 && result <= 21.0 }
 {
-  let l1 = relativeLuminance(a);
-  let l2 = relativeLuminance(b);
-  let hi = maxF(l1, l2);
-  let lo = minF(l1, l2);
-  (hi + 0.05) / (lo + 0.05)
+  contrastRatioFromLuminance(relativeLuminance(a), relativeLuminance(b))
 }
 
 -- True iff contrastRatio(fg, bg) >= 4.5 (WCAG 2.1 AA normal text).

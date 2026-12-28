@@ -2,11 +2,13 @@
 
 Layer 1 pure color package (`[effects] max = []`, zero external package dependencies).
 
+Requires AILANG >= 1.7.0 (Core-1 `std/math.cbrt`). Local development keeps `ailang = ">=1.6.4"` in `ailang.toml`.
+
 ## Import Paths
 
 ```ailang
 import pkg/sunholo/color/types (Rgb, Rgba, Hsl, Lab, clampByte, clampUnit, normalizeHue, rgb, rgba, hsl, lab, toRgba, toRgb)
-import pkg/sunholo/color/convert (fromHex, toHex, fromHexRgba, toHexRgba, rgbToHsl, hslToRgb, rgbToLab, labToRgb, lerpRgb, lerpLab, deltaE76, relativeLuminance, contrastRatio, meetsWcagAA, meetsWcagAALarge, meetsWcagAAA, meetsWcagAAALarge)
+import pkg/sunholo/color/convert (LinearRgb, LabWithLuminance, fromHex, toHex, fromHexRgba, toHexRgba, rgbToHsl, hslToRgb, linearizeRgb, rgbToLabFromLinear, relativeLuminanceFromLinear, rgbToLabWithLum, rgbToLab, labToRgb, lerpRgb, lerpLab, deltaE76, relativeLuminance, contrastRatioFromLuminance, contrastRatio, meetsWcagAA, meetsWcagAALarge, meetsWcagAAA, meetsWcagAAALarge)
 import pkg/sunholo/color/palette (okabeIto, brewerSet2, brewerBlues, viridis, plasma, cividis, samplePalette, samplePaletteLab)
 ```
 
@@ -35,11 +37,18 @@ import pkg/sunholo/color/palette (okabeIto, brewerSet2, brewerBlues, viridis, pl
 - `fromHexRgba(s: string) -> Result[Rgba, string]` — parses `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA` (optional `#`).
 - `toHexRgba(c: Rgba) -> string` — lowercase `#rrggbbaa`.
 - `rgbToHsl(c: Rgb) -> Hsl` / `hslToRgb(c: Hsl) -> Rgb`
+- `type LinearRgb = { r: float, g: float, b: float }` — linearized sRGB channels in `[0.0, 1.0]`.
+- `type LabWithLuminance = { lab: Lab, luminance: float }` — combined Lab + relative luminance from one linearization pass.
+- `linearizeRgb(c: Rgb) -> LinearRgb` — applies sRGB transfer once (at most 3 `pow` calls).
+- `rgbToLabFromLinear(lin: LinearRgb) -> Lab` — Lab conversion from linear RGB (0 `pow` calls; uses Core-1 `cbrt`).
+- `relativeLuminanceFromLinear(lin: LinearRgb) -> float` — WCAG luminance from linear RGB (0 `pow` calls).
+- `rgbToLabWithLum(c: Rgb) -> LabWithLuminance` — computes both Lab and luminance in 1 linearization pass (3 `pow` calls instead of 9).
 - `rgbToLab(c: Rgb) -> Lab` / `labToRgb(c: Lab) -> Rgb` — standard IEC 61966-2-1 sRGB ↔ XYZ (D65 `0.95047, 1.0, 1.08883`) ↔ CIE L\*a\*b\* with gamut clamping.
 - `lerpRgb(c1: Rgb, c2: Rgb, t: float) -> Rgb` — clamps `t` to `[0.0, 1.0]`.
 - `lerpLab(c1: Rgb, c2: Rgb, t: float) -> Rgb` — clamps `t` to `[0.0, 1.0]`, interpolates in CIE L\*a\*b\* and converts back to sRGB.
 - `deltaE76(a: Lab, b: Lab) -> float` — Euclidean CIE76 distance.
 - `relativeLuminance(c: Rgb) -> float` — WCAG 2.1 formula (`0.04045` threshold, `0.2126 R + 0.7152 G + 0.0722 B`).
+- `contrastRatioFromLuminance(l1: float, l2: float) -> float` — `(L_hi + 0.05) / (L_lo + 0.05)` from precomputed luminances (0 `pow` calls).
 - `contrastRatio(a: Rgb, b: Rgb) -> float` — `(L_hi + 0.05) / (L_lo + 0.05)` in `[1.0, 21.0]`.
 - `meetsWcagAA(fg: Rgb, bg: Rgb) -> bool` (`>= 4.5`)
 - `meetsWcagAALarge(fg: Rgb, bg: Rgb) -> bool` (`>= 3.0`)

@@ -1,0 +1,342 @@
+-- sunholo/sqlite_worker/query — Pure SQLite JSON-mode builders, RPC framing, and typed row decoders.
+module sunholo/sqlite_worker/query
+
+import std/json (
+  Json, JBool, JInt, JNull, JNumber, JString,
+  asArray, asObject, get, getString, jint, jo, js, kv, decode
+)
+import std/list (length as listLength, map)
+import std/math (intToFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAt, concat, intToStr, join as strJoin, length, trim)
+import pkg/sunholo/sql_builder/sql (
+  Sqlite, BuiltSql, SelectQuery, InsertQuery, UpdateQuery, DeleteQuery, SqlParam,
+  buildSelect, buildInsert, buildUpdate, buildDelete, renderLiteral
+)
+import pkg/sunholo/worker_rpc/protocol (
+  RpcRequest, decodeResponse, extractResult, formatFrameError, makeRequest
+)
+
+-- Connection and timeout configuration for sqlite3 JSON-mode execution.
+export type DbConfig = {
+  path: string,
+  readonly: bool,
+  timeoutMs: int,
+  busyTimeoutMs: int
+} deriving (Eq)
+
+-- Typed SQLite column value decoded from sqlite3 -json output.
+export type CellValue =
+  | CNull
+  | CBool(bool)
+  | CInt(int)
+  | CFloat(float)
+  | CText(string)
+  deriving (Eq)
+
+-- Single result row preserving column order.
+export type Row = {
+  columns: [string],
+  values: [CellValue]
+} deriving (Eq)
+
+-- Complete decoded query result.
+export type QueryResult = {
+  columns: [string],
+  rows: [Row],
+  rowCount: int
+} deriving (Eq)
+
+-- Structured error type for SQLite worker operations.
+export type SqliteError =
+  | ProcessErr(string)
+  | SqlErr(string)
+  | DecodeErr(string)
+  | InvalidConfig(string)
+  deriving (Eq)
+
+-- ── Configuration Constructors ──────────────────────────────────────────────
+
+-- Create a read-write SQLite configuration with 10s process timeout and 5s busy timeout.
+export pure func defaultConfig(path: string) -> DbConfig ! {}
+requires { path != "" }
+ensures { result.path == path && (not result.readonly) && result.timeoutMs == 10000 && result.busyTimeoutMs == 5000 } =
+  { path: path, readonly: false, timeoutMs: 10000, busyTimeoutMs: 5000 }
+
+-- Create a read-only SQLite configuration with 10s process timeout and 5s busy timeout.
+export pure func readonlyConfig(path: string) -> DbConfig ! {}
+requires { path != "" }
+ensures { result.path == path && result.readonly && result.timeoutMs == 10000 && result.busyTimeoutMs == 5000 } =
+  { path: path, readonly: true, timeoutMs: 10000, busyTimeoutMs: 5000 }
+
+-- Build CLI arguments for sqlite3 -json execution.
+export pure func buildArgs(cfg: DbConfig, sqlScript: string) -> [string] ! {}
+requires { cfg.path != "" && sqlScript != "" }
+ensures { listLength(result) >= 4 } =
+  let timeoutCmd = ".timeout ${intToStr(if cfg.busyTimeoutMs < 0 then 0 else cfg.busyTimeoutMs)}" in
+  let base = ["-json", "-cmd", timeoutCmd] in
+  let modeArgs = if cfg.readonly && cfg.path != ":memory:" then base ++ ["-readonly"] else base in
+  modeArgs ++ [cfg.path, sqlScript]
+
+-- ── Quote-Aware Parameter Rendering & Script Builders ───────────────────────
+
+pure func substLoop(sql: string, len: int, idx: int, mode: int, params: [SqlParam], acc: [string]) -> Result[string, SqliteError] =
+  -- mode: 0 = normal, 1 = inside '...', 2 = inside "..."
+  if idx >= len then
+    match params {
+      [] => Ok(concat(reverseList(acc, []))),
+      _ => Err(SqlErr("too many SQL parameters supplied for placeholders"))
+    }
+  else
+    let ch = charAt(sql, idx) in
+    if mode == 1 then
+      if ch == "'" then
+        if idx + 1 < len && charAt(sql, idx + 1) == "'"
+        then substLoop(sql, len, idx + 2, 1, params, "''" :: acc)
+        else substLoop(sql, len, idx + 1, 0, params, "'" :: acc)
+      else substLoop(sql, len, idx + 1, 1, params, ch :: acc)
+    else if mode == 2 then
+      if ch == "\"" then
+        if idx + 1 < len && charAt(sql, idx + 1) == "\""
+        then substLoop(sql, len, idx + 2, 2, params, "\"\"" :: acc)
+        else substLoop(sql, len, idx + 1, 0, params, "\"" :: acc)
+      else substLoop(sql, len, idx + 1, 2, params, ch :: acc)
+    else if ch == "'" then
+      substLoop(sql, len, idx + 1, 1, params, "'" :: acc)
+    else if ch == "\"" then
+      substLoop(sql, len, idx + 1, 2, params, "\"" :: acc)
+    else if ch == "?" then
+      match params {
+        [] => Err(SqlErr("missing SQL parameter for '?' placeholder")),
+        p :: rest => substLoop(sql, len, idx + 1, 0, rest, renderLiteral(p) :: acc)
+      }
+    else
+      substLoop(sql, len, idx + 1, 0, params, ch :: acc)
+
+pure func reverseList(xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseList(rest, x :: acc)
+  }
+
+-- Render a BuiltSql (SQLite dialect) into a self-contained SQL string by replacing '?'
+-- placeholders outside single/double quotes with safely escaped sql_builder literals.
+export pure func inlineParams(built: BuiltSql) -> Result[string, SqliteError] ! {}
+requires { built.sql != "" }
+ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =
+  substLoop(built.sql, length(built.sql), 0, 0, built.params, [])
+
+-- Build a safe SQLite SELECT script from a sql_builder SelectQuery.
+export pure func buildSelectScript(q: SelectQuery) -> Result[string, SqliteError] ! {}
+requires { q.fromTable != "" }
+ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =
+  match inlineParams(buildSelect(Sqlite, q)) {
+    Ok(s) => Ok("${s};"),
+    Err(e) => Err(e)
+  }
+
+-- Build a safe SQLite INSERT script from a sql_builder InsertQuery.
+export pure func buildInsertScript(q: InsertQuery) -> Result[string, SqliteError] ! {}
+requires { q.table != "" && q.assignments != [] }
+ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =
+  match inlineParams(buildInsert(Sqlite, q)) {
+    Ok(s) => Ok("${s};"),
+    Err(e) => Err(e)
+  }
+
+-- Build a safe SQLite UPDATE script from a sql_builder UpdateQuery.
+export pure func buildUpdateScript(q: UpdateQuery) -> Result[string, SqliteError] ! {}
+requires { q.table != "" && q.assignments != [] }
+ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =
+  match inlineParams(buildUpdate(Sqlite, q)) {
+    Ok(s) => Ok("${s};"),
+    Err(e) => Err(e)
+  }
+
+-- Build a safe SQLite DELETE script from a sql_builder DeleteQuery.
+export pure func buildDeleteScript(q: DeleteQuery) -> Result[string, SqliteError] ! {}
+requires { q.table != "" }
+ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =
+  match inlineParams(buildDelete(Sqlite, q)) {
+    Ok(s) => Ok("${s};"),
+    Err(e) => Err(e)
+  }
+
+-- Wrap a non-empty list of SQL statements in a BEGIN IMMEDIATE / COMMIT transaction block.
+export pure func wrapTransaction(stmts: [string]) -> Result[string, SqliteError] ! {}
+ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =
+  match stmts {
+    [] => Err(InvalidConfig("transaction requires at least one SQL statement")),
+    _ => Ok(concat(["BEGIN IMMEDIATE;\n", strJoin("\n", stmts), "\nCOMMIT;"]))
+  }
+
+-- ── worker_rpc Framing Helpers ──────────────────────────────────────────────
+
+-- Encode a SQLite query script as a worker_rpc JSON-RPC 2.0 request.
+export pure func encodeQueryRpc(id: int, cfg: DbConfig, sqlScript: string) -> RpcRequest ! {}
+requires { cfg.path != "" && sqlScript != "" }
+ensures { result.jsonrpc == "2.0" && result.id == Some(id) && result.method == "sqlite.query" } =
+  makeRequest(id, "sqlite.query", jo([
+    kv("path", js(cfg.path)),
+    kv("readonly", JBool(cfg.readonly)),
+    kv("busyTimeoutMs", jint(cfg.busyTimeoutMs)),
+    kv("sql", js(sqlScript))
+  ]))
+
+-- Encode a SQLite transaction batch as a worker_rpc JSON-RPC 2.0 request.
+export pure func encodeTxRpc(id: int, cfg: DbConfig, stmts: [string]) -> Result[RpcRequest, SqliteError] ! {}
+requires { cfg.path != "" }
+ensures { match result { Ok(r) => r.method == "sqlite.transaction" && r.id == Some(id), Err(_) => true } } =
+  match wrapTransaction(stmts) {
+    Err(e) => Err(e),
+    Ok(script) =>
+      Ok(makeRequest(id, "sqlite.transaction", jo([
+        kv("path", js(cfg.path)),
+        kv("readonly", JBool(cfg.readonly)),
+        kv("busyTimeoutMs", jint(cfg.busyTimeoutMs)),
+        kv("sql", js(script))
+      ])))
+  }
+
+-- ── JSON Row & Cell Decoders ────────────────────────────────────────────────
+
+pure func jsonToCell(j: Json) -> CellValue =
+  match j {
+    JNull => CNull,
+    JBool(b) => CBool(b),
+    JInt(n) => CInt(n),
+    JNumber(f) => CFloat(f),
+    JString(s) => CText(s),
+    _ => CText(show(j))
+  }
+
+pure func decodeRowObject(j: Json) -> Result[Row, SqliteError] =
+  match asObject(j) {
+    None => Err(DecodeErr("expected JSON object for SQLite row")),
+    Some(entries) =>
+      let cols = map(\kvPair. kvPair.key, entries) in
+      let vals = map(\kvPair. jsonToCell(kvPair.value), entries) in
+      Ok({ columns: cols, values: vals })
+  }
+
+pure func decodeRowList(items: [Json], acc: [Row]) -> Result[[Row], SqliteError] =
+  match items {
+    [] => Ok(reverseRows(acc, [])),
+    item :: rest =>
+      match decodeRowObject(item) {
+        Err(e) => Err(e),
+        Ok(row) => decodeRowList(rest, row :: acc)
+      }
+  }
+
+pure func reverseRows(xs: [Row], acc: [Row]) -> [Row] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseRows(rest, x :: acc)
+  }
+
+-- Decode a sqlite3 -json stdout array into a typed QueryResult (empty string -> 0 rows).
+@allow_empty_ok("sqlite3 -json emits empty stdout when a query returns zero rows or executes DDL/DML")
+export pure func decodeJsonRows(jsonText: string) -> Result[QueryResult, SqliteError] ! {}
+ensures { match result { Ok(qr) => qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  let trimmed = trim(jsonText) in
+  if trimmed == "" then Ok({ columns: [], rows: [], rowCount: 0 })
+  else
+    match decode(trimmed) {
+      Err(e) => Err(DecodeErr("invalid SQLite JSON output: ${e}")),
+      Ok(j) =>
+        match asArray(j) {
+          None => Err(DecodeErr("expected JSON array from sqlite3 -json")),
+          Some(items) =>
+            match decodeRowList(items, []) {
+              Err(e) => Err(e),
+              Ok(rows) =>
+                let cols = match rows {
+                  [] => [],
+                  first :: _ => first.columns
+                } in
+                Ok({ columns: cols, rows: rows, rowCount: listLength(rows) })
+            }
+        }
+    }
+
+-- Decode a worker_rpc NDJSON response line whose result carries a {"rows": [...]} object.
+export pure func decodeRpcRows(line: string) -> Result[QueryResult, SqliteError] ! {}
+ensures { match result { Ok(qr) => qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  match decodeResponse(line) {
+    Err(fe) => Err(DecodeErr(formatFrameError(fe))),
+    Ok(resp) =>
+      match extractResult(resp) {
+        Err(rpcErr) => Err(SqlErr("RPC error ${show(rpcErr.code)}: ${rpcErr.message}")),
+        Ok(val) =>
+          match get(val, "rows") {
+            Some(rowsJson) =>
+              match asArray(rowsJson) {
+                None => Err(DecodeErr("RPC response 'rows' field must be an array")),
+                Some(items) =>
+                  match decodeRowList(items, []) {
+                    Err(e) => Err(e),
+                    Ok(rows) =>
+                      let cols = match rows {
+                        [] => [],
+                        first :: _ => first.columns
+                      } in
+                      Ok({ columns: cols, rows: rows, rowCount: listLength(rows) })
+                  }
+              },
+            None =>
+              match getString(val, "error") {
+                Some(msg) => Err(SqlErr(msg)),
+                None => Err(DecodeErr("RPC response missing 'rows' array"))
+              }
+          }
+      }
+  }
+
+-- ── Typed Cell & Row Accessors ──────────────────────────────────────────────
+
+pure func lookupColumn(cols: [string], vals: [CellValue], target: string) -> Option[CellValue] =
+  match (cols, vals) {
+    (c :: cs, v :: vs) => if c == target then Some(v) else lookupColumn(cs, vs, target),
+    _ => None
+  }
+
+-- Look up a cell by column name in a decoded Row.
+export pure func rowGet(r: Row, col: string) -> Option[CellValue] ! {}
+ensures { match r.columns { [] => result == None, _ => true } } =
+  lookupColumn(r.columns, r.values, col)
+
+-- Extract a string value from a CellValue (None for non-text cells).
+export pure func cellAsString(c: CellValue) -> Option[string] ! {}
+ensures { match c { CText(s) => result == Some(s), _ => result == None } } =
+  match c { CText(s) => Some(s), _ => None }
+
+-- Extract an int value from a CellValue (None for non-int cells).
+export pure func cellAsInt(c: CellValue) -> Option[int] ! {}
+ensures { match c { CInt(n) => result == Some(n), _ => result == None } } =
+  match c { CInt(n) => Some(n), _ => None }
+
+-- Extract a float value from a CellValue (widens CInt to float).
+export pure func cellAsFloat(c: CellValue) -> Option[float] ! {}
+ensures { match c { CFloat(f) => result == Some(f), CInt(_) => result != None, _ => result == None } } =
+  match c {
+    CFloat(f) => Some(f),
+    CInt(n) => Some(intToFloat(n)),
+    _ => None
+  }
+
+-- Extract a bool value from a CellValue (None for non-bool cells).
+export pure func cellAsBool(c: CellValue) -> Option[bool] ! {}
+ensures { match c { CBool(b) => result == Some(b), _ => result == None } } =
+  match c { CBool(b) => Some(b), _ => None }
+
+-- Format a SqliteError as a human-readable message.
+export pure func formatSqliteError(err: SqliteError) -> string ! {}
+ensures { length(result) > 0 } =
+  match err {
+    ProcessErr(m) => "SQLite process error: ${m}",
+    SqlErr(m) => "SQLite SQL error: ${m}",
+    DecodeErr(m) => "SQLite decode error: ${m}",
+    InvalidConfig(m) => "SQLite invalid config: ${m}"
+  }

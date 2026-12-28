@@ -1,0 +1,246 @@
+-- Frozen RFC 7515 §A.1.1, RFC 8037 §A.1/§A.4, alg-confusion, duplicate-claim & expiry tests for sunholo/jwt_sign.
+module sunholo/jwt_sign/jwt_sign_test
+
+import std/bytes (fromHex, fromInts, fromString, toHex)
+import std/crypto (ed25519FromSeed, ed25519Verify)
+import std/json (getInt, getString, jint, jo, js, kv)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (contains)
+import ./jwt_sign (
+  HS256, HS512, EdDSA,
+  InvalidFormat, InvalidHeader, InvalidClaims, UnsupportedAlg, BadSignature, Expired, NotYetValid,
+  algName, parseAlg, formatJwtError,
+  base64UrlEncode, base64UrlDecode, base64UrlEncodeString, base64UrlDecodeString,
+  signHs256, signHs512, signEdDsa,
+  verifyHs256, verifyHs512, verifyEdDsa
+)
+
+pure func mustHex(h: string) -> bytes =
+  match fromHex(h) {
+    Ok(b) => b,
+    Err(_) => fromInts([])
+  }
+
+pure func rfc7515Key() -> bytes =
+  mustHex("0323354b2b0fa5bc837e0665777ba68f5ab328e6f054c928a90f84b2d2502ebfd3fb5a92d20647ef968ab4c377623d223d2e2172052e4f08c0cd9af567d080a3")
+
+pure func testKey32() -> bytes =
+  mustHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+
+pure func rfc8037Seed() -> bytes =
+  mustHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+
+pure func rfc8037Pub() -> bytes =
+  mustHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+
+test "algorithm helpers and formatJwtError" {
+  algName(HS256) == "HS256" &&
+  algName(HS512) == "HS512" &&
+  algName(EdDSA) == "EdDSA" &&
+  parseAlg("HS256") == Ok(HS256) &&
+  parseAlg("HS512") == Ok(HS512) &&
+  parseAlg("EdDSA") == Ok(EdDSA) &&
+  parseAlg("none") == Err(UnsupportedAlg("none")) &&
+  parseAlg("RS256") == Err(UnsupportedAlg("RS256")) &&
+  formatJwtError(BadSignature) != "" &&
+  formatJwtError(Expired(10)) != "" &&
+  formatJwtError(NotYetValid(20)) != ""
+}
+
+pure func bytesEq(a: bytes, b: bytes) -> bool =
+  toHex(a) == toHex(b)
+
+test "canonical unpadded base64url rejects padding and invalid chars" {
+  let enc = base64UrlEncodeString("Hello?world>1") in
+  let decOk = base64UrlDecodeString(enc) == Ok("Hello?world>1") in
+  let emptyOk = match base64UrlDecode("") { Ok(b) => bytesEq(b, fromString("")), Err(_) => false } in
+  let rejectPad = match base64UrlDecode("SGVsbG8=") { Err(InvalidFormat(_)) => true, _ => false } in
+  let rejectStdAlpha = match base64UrlDecode("ab+cd/ef") { Err(InvalidFormat(_)) => true, _ => false } in
+  enc == base64UrlEncode(fromString("Hello?world>1")) &&
+  not contains(enc, "=") &&
+  decOk && emptyOk && rejectPad && rejectStdAlpha
+}
+
+test "RFC 7515 Appendix A.1.1 HS256 JWT vector (valid before exp, Expired at exp)" {
+  let tok = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" in
+  let valid = match verifyHs256(rfc7515Key(), tok, 1300819379) {
+    Ok(v) =>
+      v.alg == HS256 &&
+      getString(v.claims, "iss") == Some("joe") &&
+      getInt(v.claims, "exp") == Some(1300819380),
+    Err(_) => false
+  } in
+  let expiredExact = verifyHs256(rfc7515Key(), tok, 1300819380) == Err(Expired(1300819380)) in
+  let expiredAfter = verifyHs256(rfc7515Key(), tok, 1300819400) == Err(Expired(1300819380)) in
+  let wrongAlgPin = match verifyHs512(rfc7515Key(), tok, 1300819379) {
+    Err(UnsupportedAlg(_)) => true, _ => false
+  } in
+  valid && expiredExact && expiredAfter && wrongAlgPin
+}
+
+test "RFC 8037 Appendix A.1 & A.4 Ed25519 key derivation and JWS signature vector" {
+  let jwsHdr = "eyJhbGciOiJFZERTQSJ9" in
+  let jwsPay = "RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc" in
+  let jwsSig = "hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg" in
+  match ed25519FromSeed(rfc8037Seed()) {
+    Err(_) => false,
+    Ok(kp) =>
+      let pubOk = bytesEq(kp.publicKey, rfc8037Pub()) && base64UrlEncode(kp.publicKey) == "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" in
+      let sigOk = match base64UrlDecode(jwsSig) {
+        Ok(sigBytes) => ed25519Verify(kp.publicKey, fromString("${jwsHdr}.${jwsPay}"), sigBytes),
+        Err(_) => false
+      } in
+      let jwtTok = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJleHAiOjE4OTM0NTYwMDAsIm5iZiI6MTcwMDAwMDAwMCwic3ViIjoiYWxpY2UifQ.qiD6D711O06KS9LEqS6dD-uTTrmAGk2zFkIwWg64r0s9AmS2z7YtW9Dp-OySCPUhreA__B4iYLTlzjdAISekDA" in
+      let jwtOk = match verifyEdDsa(kp.publicKey, jwtTok, 1800000000) {
+        Ok(v) => v.alg == EdDSA && getString(v.claims, "sub") == Some("alice"),
+        Err(_) => false
+      } in
+      let nbfFail = verifyEdDsa(kp.publicKey, jwtTok, 1699999999) == Err(NotYetValid(1700000000)) in
+      let expFail = verifyEdDsa(kp.publicKey, jwtTok, 1893456000) == Err(Expired(1893456000)) in
+      pubOk && sigOk && jwtOk && nbfFail && expFail
+  }
+}
+
+test "frozen Python 3.14 HS256 and HS512 JWT vectors match sign and verify" {
+  let claims = jo([
+    kv("exp", jint(1893456000)),
+    kv("nbf", jint(1700000000)),
+    kv("sub", js("alice"))
+  ]) in
+  let want256 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE4OTM0NTYwMDAsIm5iZiI6MTcwMDAwMDAwMCwic3ViIjoiYWxpY2UifQ._UErqwVsYZJ3VQ-Fqkbfb8RiT_QpDXgwJcpzn41Br8Q" in
+  let want512 = "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE4OTM0NTYwMDAsIm5iZiI6MTcwMDAwMDAwMCwic3ViIjoiYWxpY2UifQ.c5JvPBZTF3ydbyQEGm2gBzNt1wCwybbFzWuz_OjivjofYu0tZ7cpQk_l0BubeFDhOGU6cT1i5VNj0Ocl1WdyoA" in
+  let s256 = signHs256(testKey32(), claims) == Ok(want256) in
+  let s512 = signHs512(testKey32(), claims) == Ok(want512) in
+  let v256 = match verifyHs256(testKey32(), want256, 1750000000) {
+    Ok(v) => v.alg == HS256 && getString(v.claims, "sub") == Some("alice"),
+    Err(_) => false
+  } in
+  let v512 = match verifyHs512(testKey32(), want512, 1750000000) {
+    Ok(v) => v.alg == HS512 && getString(v.claims, "sub") == Some("alice"),
+    Err(_) => false
+  } in
+  s256 && s512 && v256 && v512
+}
+
+test "rejects alg: none, algorithm confusion (HS256 signed with Ed25519 pubkey), and crit header" {
+  let claims = jo([kv("sub", js("admin")), kv("exp", jint(2000000000))]) in
+  let noneHdr = base64UrlEncodeString("{\"alg\":\"none\",\"typ\":\"JWT\"}") in
+  let pay = base64UrlEncodeString("{\"sub\":\"admin\"}") in
+  let noneTok = "${noneHdr}.${pay}.sig" in
+  let rejectNone256 = match verifyHs256(testKey32(), noneTok, 100) { Err(UnsupportedAlg(_)) => true, _ => false } in
+  let rejectNoneEd = match verifyEdDsa(rfc8037Pub(), noneTok, 100) { Err(UnsupportedAlg(_)) => true, _ => false } in
+  let confusedOk = match signHs256(rfc8037Pub(), claims) {
+    Err(_) => false,
+    Ok(confusedTok) =>
+      match verifyEdDsa(rfc8037Pub(), confusedTok, 1000) {
+        Err(UnsupportedAlg(_)) => true, _ => false
+      }
+  } in
+  let critHdr = base64UrlEncodeString("{\"alg\":\"HS256\",\"crit\":[\"exp\"]}") in
+  let critTok = "${critHdr}.${pay}.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" in
+  let rejectCrit = match verifyHs256(testKey32(), critTok, 100) { Err(InvalidHeader(_)) => true, _ => false } in
+  rejectNone256 && rejectNoneEd && confusedOk && rejectCrit
+}
+
+test "Core-5 decodeStrict rejects duplicate JWT claims and duplicate header keys" {
+  -- Validly signed HS256 token with duplicate top-level "sub" claim (must fail InvalidClaims after sig check!).
+  let dupClaimTok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0.21fIsUMEloOHimUs1bC5ho3Y9SoeBa4jUnY2JA24YlI" in
+  let rejectDupClaim = match verifyHs256(testKey32(), dupClaimTok, 100) {
+    Err(InvalidClaims(_)) => true, _ => false
+  } in
+  -- Validly signed HS256 token with nested duplicate "role" key inside "meta".
+  let nestedDupTok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsIm1ldGEiOnsicm9sZSI6InVzZXIiLCJyb2xlIjoiYWRtaW4ifX0.AW38hpUAzs25BUlJcEuQge9DbSDfsegndXIjG5XF6wk" in
+  let rejectNestedDup = match verifyHs256(testKey32(), nestedDupTok, 100) {
+    Err(InvalidClaims(_)) => true, _ => false
+  } in
+  -- Validly signed HS256 token whose payload is a JSON array instead of an object.
+  let arrayClaimTok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.WyJub3QiLCJhbiIsIm9iamVjdCJd.5FdfT6IT7hIF5IC7lyUmNOLjVl-4a-8G4wZFXtZCTRQ" in
+  let rejectArrayClaim = match verifyHs256(testKey32(), arrayClaimTok, 100) {
+    Err(InvalidClaims(_)) => true, _ => false
+  } in
+  -- Duplicate key in header JSON.
+  let badHdr = base64UrlEncodeString("{\"alg\":\"HS256\",\"alg\":\"HS256\"}") in
+  let okPay = base64UrlEncodeString("{\"sub\":\"alice\"}") in
+  let dupHdrTok = "${badHdr}.${okPay}.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" in
+  let rejectDupHdr = match verifyHs256(testKey32(), dupHdrTok, 100) {
+    Err(InvalidHeader(_)) => true, _ => false
+  } in
+  let rejectBadFormat = match verifyHs256(testKey32(), "only.two", 100) {
+    Err(InvalidFormat(_)) => true, _ => false
+  } in
+  let rawHdr = base64UrlEncodeString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") in
+  let rejectEmptySeg = match verifyHs256(testKey32(), "${rawHdr}..${okPay}", 100) {
+    Err(InvalidFormat(_)) => true, _ => false
+  } in
+  rejectDupClaim && rejectNestedDup && rejectArrayClaim && rejectDupHdr && rejectBadFormat && rejectEmptySeg
+}
+
+test "rejects non-object claims and invalid key lengths" {
+  let nonObj = match signHs256(testKey32(), js("not-an-object")) { Err(InvalidClaims(_)) => true, _ => false } in
+  let emptyKeySign = match signHs256(fromInts([]), jo([kv("sub", js("a"))])) { Err(InvalidFormat(_)) => true, _ => false } in
+  let badEdPriv = match signEdDsa(testKey32(), jo([kv("sub", js("a"))])) { Err(InvalidFormat(_)) => true, _ => false } in
+  let badEdPub = match verifyEdDsa(fromInts([1, 2, 3]), "a.b.c", 100) { Err(InvalidFormat(_)) => true, _ => false } in
+  nonObj && emptyKeySign && badEdPriv && badEdPub
+}
+
+test "rejects tampered signature bytes for HS256, HS512, and EdDSA" {
+  let claims = jo([kv("sub", js("bob")), kv("exp", jint(2000000000))]) in
+  let hs256Fail = match signHs256(testKey32(), claims) {
+    Ok(tok) => verifyHs256(testKey32(), "${tok}A", 1000) == Err(BadSignature) || match verifyHs256(testKey32(), "${tok}A", 1000) { Err(InvalidFormat(_)) => true, Err(BadSignature) => true, _ => false },
+    Err(_) => false
+  } in
+  let hs512WrongKey = match signHs512(testKey32(), claims) {
+    Ok(tok) => verifyHs512(fromString("different-key"), tok, 1000) == Err(BadSignature),
+    Err(_) => false
+  } in
+  let edWrongKey = match ed25519FromSeed(rfc8037Seed()) {
+    Ok(kp) =>
+      match signEdDsa(kp.privateKey, claims) {
+        Ok(tok) => verifyEdDsa(testKey32(), tok, 1000) == Err(BadSignature),
+        Err(_) => false
+      },
+    Err(_) => false
+  } in
+  hs256Fail && hs512WrongKey && edWrongKey
+}
+
+property "HS256 sign/verify round-trip preserves sub claim and rejects wrong key" {
+  forall(sub: string) =>
+    let claims = jo([kv("sub", js(sub)), kv("nbf", jint(100)), kv("exp", jint(200))]) in
+    match signHs256(testKey32(), claims) {
+      Err(_) => false,
+      Ok(tok) =>
+        match verifyHs256(testKey32(), tok, 150) {
+          Ok(v) =>
+            v.alg == HS256 &&
+            getString(v.claims, "sub") == Some(sub) &&
+            verifyHs256(rfc7515Key(), tok, 150) == Err(BadSignature) &&
+            verifyHs256(testKey32(), tok, 99) == Err(NotYetValid(100)) &&
+            verifyHs256(testKey32(), tok, 200) == Err(Expired(200)),
+          Err(_) => false
+        }
+    }
+}
+
+property "EdDSA sign/verify round-trip preserves sub claim and rejects HS256 pin" {
+  forall(sub: string) =>
+    match ed25519FromSeed(rfc8037Seed()) {
+      Err(_) => false,
+      Ok(kp) =>
+        let claims = jo([kv("sub", js(sub)), kv("exp", jint(500))]) in
+        match signEdDsa(kp.privateKey, claims) {
+          Err(_) => false,
+          Ok(tok) =>
+            match verifyEdDsa(kp.publicKey, tok, 250) {
+              Ok(v) =>
+                v.alg == EdDSA &&
+                getString(v.claims, "sub") == Some(sub) &&
+                match verifyHs256(kp.publicKey, tok, 250) {
+                  Err(UnsupportedAlg(_)) => true, _ => false
+                },
+              Err(_) => false
+            }
+        }
+    }
+}

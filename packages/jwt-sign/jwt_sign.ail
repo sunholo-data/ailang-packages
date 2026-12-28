@@ -1,0 +1,386 @@
+-- sunholo/jwt_sign/jwt_sign — Pure RFC 7515/7519/8037 JWT signing & strict verification.
+-- 100% pure (! {}): callers pass explicit keys and nowSec timestamps.
+module sunholo/jwt_sign/jwt_sign
+
+import std/bytes (fromBase64URL, fromString, length as bytesLength, toBase64URL, toString)
+import std/crypto (constantTimeEqual, ed25519Sign, ed25519Verify, hmacSha256Bytes, hmacSha512Bytes)
+import std/json (Json, JInt, JNumber, JObject, JString, decodeStrict, encode, get, has)
+import std/math (floatToInt, intToFloat)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains, intToStr, split)
+
+-- Supported JWS/JWT signing algorithms.
+export type JwtAlg = HS256 | HS512 | EdDSA deriving (Eq)
+
+-- Typed error ADT for JWT encoding, parsing, signature verification, and claim validation.
+export type JwtError =
+  | InvalidFormat(string)
+  | InvalidHeader(string)
+  | InvalidClaims(string)
+  | UnsupportedAlg(string)
+  | BadSignature
+  | Expired(int)
+  | NotYetValid(int)
+  deriving (Eq)
+
+-- Result of strictly verifying a compact JWT.
+export type VerifiedJwt = {
+  alg: JwtAlg,
+  headerJson: Json,
+  claims: Json,
+  rawHeader: string,
+  rawPayload: string
+} deriving (Eq)
+
+-- ── Algorithm & Error Helpers ───────────────────────────────────────────────
+
+-- Return the canonical RFC 7518 / RFC 8037 algorithm identifier string.
+export pure func algName(alg: JwtAlg) -> string ! {}
+ensures { result == "HS256" || result == "HS512" || result == "EdDSA" } =
+  match alg {
+    HS256 => "HS256",
+    HS512 => "HS512",
+    EdDSA => "EdDSA"
+  }
+
+-- Strictly parse a supported algorithm identifier ("HS256", "HS512", "EdDSA").
+-- Rejects "none" and all unsupported/unknown algorithm names.
+export pure func parseAlg(s: string) -> Result[JwtAlg, JwtError] ! {}
+ensures {
+  match result {
+    Ok(a) => algName(a) == s,
+    Err(UnsupportedAlg(got)) => got == s,
+    Err(_) => false
+  }
+} =
+  if s == "HS256" then Ok(HS256)
+  else if s == "HS512" then Ok(HS512)
+  else if s == "EdDSA" then Ok(EdDSA)
+  else Err(UnsupportedAlg(s))
+
+-- Format a JwtError into a human-readable diagnostic string.
+export pure func formatJwtError(err: JwtError) -> string ! {}
+ensures { result != "" } =
+  match err {
+    InvalidFormat(msg) => "invalid JWT format: ${msg}",
+    InvalidHeader(msg) => "invalid JWT header: ${msg}",
+    InvalidClaims(msg) => "invalid JWT claims: ${msg}",
+    UnsupportedAlg(alg) => "unsupported or mismatched JWT alg: ${alg}",
+    BadSignature => "invalid JWT signature",
+    Expired(exp) => "JWT expired at ${intToStr(exp)}",
+    NotYetValid(nbf) => "JWT not yet valid until ${intToStr(nbf)}"
+  }
+
+-- ── Canonical Unpadded Base64URL (RFC 4648 §5) ──────────────────────────────
+
+-- Encode raw bytes as canonical unpadded base64url (RFC 4648 §5).
+export pure func base64UrlEncode(data: bytes) -> string ! {}
+ensures { not contains(result, "=") } =
+  toBase64URL(data)
+
+-- Strictly decode canonical unpadded base64url (RFC 4648 §5).
+-- Rejects padding ('='), whitespace, invalid alphabet characters, and non-canonical trailing bits.
+export pure func base64UrlDecode(s: string) -> Result[bytes, JwtError] ! {}
+ensures {
+  match result {
+    Ok(b) => toBase64URL(b) == s,
+    Err(_) => true
+  }
+} =
+  if contains(s, "=") then Err(InvalidFormat("base64url padding '=' is not allowed"))
+  else if s == "" then Ok(fromString(""))
+  else
+    match fromBase64URL(s) {
+      None => Err(InvalidFormat("invalid base64url encoding")),
+      Some(raw) =>
+        if toBase64URL(raw) != s
+        then Err(InvalidFormat("non-canonical base64url encoding"))
+        else Ok(raw)
+    }
+
+-- Encode a UTF-8 string as canonical unpadded base64url.
+export pure func base64UrlEncodeString(s: string) -> string ! {}
+ensures { not contains(result, "=") } =
+  toBase64URL(fromString(s))
+
+-- Decode canonical unpadded base64url to a UTF-8 string.
+export pure func base64UrlDecodeString(s: string) -> Result[string, JwtError] ! {}
+ensures {
+  match result {
+    Ok(_) => not contains(s, "="),
+    Err(_) => true
+  }
+} =
+  match base64UrlDecode(s) {
+    Ok(b) => Ok(toString(b)),
+    Err(e) => Err(e)
+  }
+
+-- ── Signing ─────────────────────────────────────────────────────────────────
+
+pure func canonicalHeaderB64(alg: JwtAlg) -> string =
+  base64UrlEncodeString("{\"alg\":\"${algName(alg)}\",\"typ\":\"JWT\"}")
+
+pure func encodeClaimsObject(claims: Json) -> Result[string, JwtError] =
+  match claims {
+    JObject(_) => Ok(base64UrlEncodeString(encode(claims))),
+    _ => Err(InvalidClaims("JWT claims must be a JSON object"))
+  }
+
+pure func signHmacToken(alg: JwtAlg, key: bytes, claims: Json) -> Result[string, JwtError] =
+  if bytesLength(key) == 0 then Err(InvalidFormat("HMAC signing key must be non-empty"))
+  else
+    match encodeClaimsObject(claims) {
+      Err(e) => Err(e),
+      Ok(rawPayload) =>
+        let rawHeader = canonicalHeaderB64(alg) in
+        let signingInput = "${rawHeader}.${rawPayload}" in
+        let sigBytes = match alg {
+          HS256 => hmacSha256Bytes(fromString(signingInput), key),
+          HS512 => hmacSha512Bytes(fromString(signingInput), key),
+          EdDSA => fromString("")
+        } in
+        Ok("${signingInput}.${base64UrlEncode(sigBytes)}")
+    }
+
+-- Sign a JSON claims object as a compact HS256 JWT ({"alg":"HS256","typ":"JWT"}).
+export pure func signHs256(key: bytes, claims: Json) -> Result[string, JwtError] ! {}
+ensures {
+  match result {
+    Ok(tok) => bytesLength(key) > 0 && tok != "" && contains(tok, "."),
+    Err(_) => true
+  }
+} =
+  signHmacToken(HS256, key, claims)
+
+-- Sign a JSON claims object as a compact HS512 JWT ({"alg":"HS512","typ":"JWT"}).
+export pure func signHs512(key: bytes, claims: Json) -> Result[string, JwtError] ! {}
+ensures {
+  match result {
+    Ok(tok) => bytesLength(key) > 0 && tok != "" && contains(tok, "."),
+    Err(_) => true
+  }
+} =
+  signHmacToken(HS512, key, claims)
+
+-- Sign a JSON claims object as a compact EdDSA (Ed25519) JWT using a 64-byte private key.
+export pure func signEdDsa(privateKey64: bytes, claims: Json) -> Result[string, JwtError] ! {}
+ensures {
+  match result {
+    Ok(tok) => bytesLength(privateKey64) == 64 && tok != "" && contains(tok, "."),
+    Err(_) => true
+  }
+} =
+  if bytesLength(privateKey64) != 64
+  then Err(InvalidFormat("Ed25519 private key must be 64 bytes, got ${intToStr(bytesLength(privateKey64))}"))
+  else
+    match encodeClaimsObject(claims) {
+      Err(e) => Err(e),
+      Ok(rawPayload) =>
+        let rawHeader = canonicalHeaderB64(EdDSA) in
+        let signingInput = "${rawHeader}.${rawPayload}" in
+        match ed25519Sign(privateKey64, fromString(signingInput)) {
+          Err(msg) => Err(InvalidFormat(msg)),
+          Ok(sigBytes) => Ok("${signingInput}.${base64UrlEncode(sigBytes)}")
+        }
+    }
+
+-- ── Strict Header, Claims & Timestamp Validation ────────────────────────────
+
+pure func splitCompactJwt(token: string) -> Result[(string, string, string), JwtError] =
+  match split(token, ".") {
+    [h, p, s] =>
+      if h == "" || p == "" || s == ""
+      then Err(InvalidFormat("JWT segments must be non-empty"))
+      else Ok((h, p, s)),
+    _ => Err(InvalidFormat("JWT must have exactly 3 dot-separated segments"))
+  }
+
+pure func parseStrictHeader(rawHeader: string, expectedAlg: JwtAlg) -> Result[Json, JwtError] =
+  match base64UrlDecodeString(rawHeader) {
+    Err(InvalidFormat(msg)) => Err(InvalidHeader(msg)),
+    Err(e) => Err(e),
+    Ok(headerText) =>
+      match decodeStrict(headerText) {
+        Err(msg) => Err(InvalidHeader("invalid header JSON: ${msg}")),
+        Ok(hdr) =>
+          match hdr {
+            JObject(_) =>
+              if has(hdr, "crit")
+              then Err(InvalidHeader("unsupported critical header parameter 'crit'"))
+              else
+                match get(hdr, "alg") {
+                  None => Err(InvalidHeader("missing required 'alg' header parameter")),
+                  Some(JString(algStr)) =>
+                    match parseAlg(algStr) {
+                      Err(e) => Err(e),
+                      Ok(parsedAlg) =>
+                        if parsedAlg != expectedAlg
+                        then Err(UnsupportedAlg("expected ${algName(expectedAlg)}, got ${algStr}"))
+                        else Ok(hdr)
+                    },
+                  Some(_) => Err(InvalidHeader("'alg' header parameter must be a string"))
+                },
+            _ => Err(InvalidHeader("JWT header must be a JSON object"))
+          }
+      }
+  }
+
+pure func checkExpClaim(claims: Json, nowSec: int) -> Result[bool, JwtError] =
+  match get(claims, "exp") {
+    None => Ok(true),
+    Some(JInt(exp)) =>
+      if nowSec >= exp then Err(Expired(exp)) else Ok(true),
+    Some(JNumber(expF)) =>
+      if intToFloat(nowSec) >= expF then Err(Expired(floatToInt(expF))) else Ok(true),
+    Some(_) => Err(InvalidClaims("claim 'exp' must be a numeric timestamp"))
+  }
+
+pure func checkNbfClaim(claims: Json, nowSec: int) -> Result[bool, JwtError] =
+  match get(claims, "nbf") {
+    None => Ok(true),
+    Some(JInt(nbf)) =>
+      if nowSec < nbf then Err(NotYetValid(nbf)) else Ok(true),
+    Some(JNumber(nbfF)) =>
+      if intToFloat(nowSec) < nbfF then Err(NotYetValid(floatToInt(nbfF))) else Ok(true),
+    Some(_) => Err(InvalidClaims("claim 'nbf' must be a numeric timestamp"))
+  }
+
+pure func checkIatClaim(claims: Json) -> Result[bool, JwtError] =
+  match get(claims, "iat") {
+    None => Ok(true),
+    Some(JInt(_)) => Ok(true),
+    Some(JNumber(_)) => Ok(true),
+    Some(_) => Err(InvalidClaims("claim 'iat' must be a numeric timestamp"))
+  }
+
+pure func parseAndValidateClaims(rawPayload: string, nowSec: int) -> Result[Json, JwtError] =
+  match base64UrlDecodeString(rawPayload) {
+    Err(InvalidFormat(msg)) => Err(InvalidClaims(msg)),
+    Err(e) => Err(e),
+    Ok(payloadText) =>
+      match decodeStrict(payloadText) {
+        Err(msg) => Err(InvalidClaims("invalid claims JSON: ${msg}")),
+        Ok(claims) =>
+          match claims {
+            JObject(_) =>
+              match checkExpClaim(claims, nowSec) {
+                Err(e) => Err(e),
+                Ok(_) =>
+                  match checkNbfClaim(claims, nowSec) {
+                    Err(e) => Err(e),
+                    Ok(_) =>
+                      match checkIatClaim(claims) {
+                        Err(e) => Err(e),
+                        Ok(_) => Ok(claims)
+                      }
+                  }
+              },
+            _ => Err(InvalidClaims("JWT claims must be a JSON object"))
+          }
+      }
+  }
+
+-- ── Verification (Strict Alg Pinning + Constant-Time MAC + decodeStrict) ────
+
+pure func verifyHmacToken(expectedAlg: JwtAlg, expectedSigLen: int, key: bytes, token: string, nowSec: int) -> Result[VerifiedJwt, JwtError] =
+  if bytesLength(key) == 0 then Err(InvalidFormat("HMAC verification key must be non-empty"))
+  else
+    match splitCompactJwt(token) {
+      Err(e) => Err(e),
+      Ok((rawHeader, rawPayload, rawSig)) =>
+        match parseStrictHeader(rawHeader, expectedAlg) {
+          Err(e) => Err(e),
+          Ok(hdr) =>
+            match base64UrlDecode(rawSig) {
+              Err(e) => Err(e),
+              Ok(sigBytes) =>
+                if bytesLength(sigBytes) != expectedSigLen then Err(BadSignature)
+                else
+                  let signingInput = "${rawHeader}.${rawPayload}" in
+                  let expectedMac = match expectedAlg {
+                    HS256 => hmacSha256Bytes(fromString(signingInput), key),
+                    HS512 => hmacSha512Bytes(fromString(signingInput), key),
+                    EdDSA => fromString("")
+                  } in
+                  let expectedB64 = base64UrlEncode(expectedMac) in
+                  if not constantTimeEqual(expectedB64, rawSig) then Err(BadSignature)
+                  else
+                    match parseAndValidateClaims(rawPayload, nowSec) {
+                      Err(e) => Err(e),
+                      Ok(claims) => Ok({
+                        alg: expectedAlg,
+                        headerJson: hdr,
+                        claims: claims,
+                        rawHeader: rawHeader,
+                        rawPayload: rawPayload
+                      })
+                    }
+            }
+        }
+    }
+
+-- Strictly verify an HS256 JWT: pins alg=="HS256", verifies HMAC-SHA256 in constant time,
+-- decodes header and claims with decodeStrict (rejecting duplicates), and checks exp/nbf against nowSec.
+export pure func verifyHs256(key: bytes, token: string, nowSec: int) -> Result[VerifiedJwt, JwtError] ! {}
+ensures {
+  match result {
+    Ok(v) => v.alg == HS256 && bytesLength(key) > 0 && v.rawHeader != "" && v.rawPayload != "",
+    Err(_) => true
+  }
+} =
+  verifyHmacToken(HS256, 32, key, token, nowSec)
+
+-- Strictly verify an HS512 JWT: pins alg=="HS512", verifies HMAC-SHA512 in constant time,
+-- decodes header and claims with decodeStrict (rejecting duplicates), and checks exp/nbf against nowSec.
+export pure func verifyHs512(key: bytes, token: string, nowSec: int) -> Result[VerifiedJwt, JwtError] ! {}
+ensures {
+  match result {
+    Ok(v) => v.alg == HS512 && bytesLength(key) > 0 && v.rawHeader != "" && v.rawPayload != "",
+    Err(_) => true
+  }
+} =
+  verifyHmacToken(HS512, 64, key, token, nowSec)
+
+-- Strictly verify an EdDSA (Ed25519) JWT using a 32-byte public key:
+-- pins alg=="EdDSA", verifies Ed25519 signature before parsing claims,
+-- decodes header and claims with decodeStrict (rejecting duplicates), and checks exp/nbf against nowSec.
+export pure func verifyEdDsa(publicKey32: bytes, token: string, nowSec: int) -> Result[VerifiedJwt, JwtError] ! {}
+ensures {
+  match result {
+    Ok(v) => v.alg == EdDSA && bytesLength(publicKey32) == 32 && v.rawHeader != "" && v.rawPayload != "",
+    Err(_) => true
+  }
+} =
+  if bytesLength(publicKey32) != 32
+  then Err(InvalidFormat("Ed25519 public key must be 32 bytes, got ${intToStr(bytesLength(publicKey32))}"))
+  else
+    match splitCompactJwt(token) {
+      Err(e) => Err(e),
+      Ok((rawHeader, rawPayload, rawSig)) =>
+        match parseStrictHeader(rawHeader, EdDSA) {
+          Err(e) => Err(e),
+          Ok(hdr) =>
+            match base64UrlDecode(rawSig) {
+              Err(e) => Err(e),
+              Ok(sigBytes) =>
+                if bytesLength(sigBytes) != 64 then Err(BadSignature)
+                else
+                  let signingInput = "${rawHeader}.${rawPayload}" in
+                  if not ed25519Verify(publicKey32, fromString(signingInput), sigBytes)
+                  then Err(BadSignature)
+                  else
+                    match parseAndValidateClaims(rawPayload, nowSec) {
+                      Err(e) => Err(e),
+                      Ok(claims) => Ok({
+                        alg: EdDSA,
+                        headerJson: hdr,
+                        claims: claims,
+                        rawHeader: rawHeader,
+                        rawPayload: rawPayload
+                      })
+                    }
+            }
+        }
+    }

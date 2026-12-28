@@ -1,0 +1,263 @@
+-- sunholo/worker_rpc/protocol — Pure JSON-RPC 2.0 / NDJSON worker framing protocol.
+module sunholo/worker_rpc/protocol
+
+import std/json (Json, JNull, decode, encode, get, getInt, getString, ja, jint, jo, js, kv)
+import std/list (concat as listConcat, filter, map)
+import std/option (Option, Some, None, isNone, isSome)
+import std/result (Result, Ok, Err)
+import std/string (concat, endsWith, length, split, trim)
+
+-- JSON-RPC 2.0 error object.
+export type RpcError = {
+  code: int,
+  message: string,
+  data: Option[Json]
+} deriving (Eq)
+
+-- JSON-RPC 2.0 request (or notification when id is None).
+export type RpcRequest = {
+  jsonrpc: string,
+  id: Option[int],
+  method: string,
+  params: Json
+} deriving (Eq)
+
+-- JSON-RPC 2.0 response carrying either a result or an error.
+export type RpcResponse = {
+  jsonrpc: string,
+  id: Option[int],
+  result: Option[Json],
+  error: Option[RpcError]
+} deriving (Eq)
+
+-- Transport or framing error distinct from application-level RpcError.
+export type FrameError =
+  | EmptyFrame
+  | InvalidJson(string)
+  | InvalidEnvelope(string)
+  | UnexpectedId(int, int)
+  | WorkerExited(int, string)
+  | WorkerTimeout(string)
+  | TransportError(string)
+  deriving (Eq)
+
+-- ── Constructors ────────────────────────────────────────────────────────────
+
+-- Construct a JSON-RPC 2.0 request with integer ID.
+export pure func makeRequest(id: int, method: string, params: Json) -> RpcRequest ! {}
+requires { method != "" }
+ensures { result.jsonrpc == "2.0" && result.id == Some(id) && result.method == method } =
+  { jsonrpc: "2.0", id: Some(id), method: method, params: params }
+
+-- Construct a JSON-RPC 2.0 notification (no ID, no response expected).
+export pure func makeNotification(method: string, params: Json) -> RpcRequest ! {}
+requires { method != "" }
+ensures { result.jsonrpc == "2.0" && result.id == None && result.method == method } =
+  { jsonrpc: "2.0", id: None, method: method, params: params }
+
+-- Construct a JSON-RPC 2.0 success response.
+export pure func makeSuccess(id: int, value: Json) -> RpcResponse ! {}
+ensures { result.jsonrpc == "2.0" && result.id == Some(id) && isSome(result.result) && isNone(result.error) } =
+  { jsonrpc: "2.0", id: Some(id), result: Some(value), error: None }
+
+-- Construct a JSON-RPC 2.0 error response.
+export pure func makeErrorResponse(id: Option[int], code: int, message: string, data: Option[Json]) -> RpcResponse ! {}
+requires { message != "" }
+ensures { result.jsonrpc == "2.0" && result.id == id && isNone(result.result) && isSome(result.error) } =
+  { jsonrpc: "2.0", id: id, result: None, error: Some({ code: code, message: message, data: data }) }
+
+-- True when a request is a fire-and-forget notification (id == None).
+export pure func isNotification(req: RpcRequest) -> bool ! {}
+ensures { result == isNone(req.id) } =
+  isNone(req.id)
+
+-- True when a response carries a JSON-RPC error payload.
+export pure func isErrorResponse(resp: RpcResponse) -> bool ! {}
+ensures { result == isSome(resp.error) } =
+  isSome(resp.error)
+
+-- ── Encoders (NDJSON single-line framing) ───────────────────────────────────
+
+pure func idToJson(id: Option[int]) -> Json =
+  match id {
+    Some(n) => jint(n),
+    None => JNull
+  }
+
+pure func requestToJson(req: RpcRequest) -> Json =
+  let base = [
+    kv("jsonrpc", js(req.jsonrpc)),
+    kv("method", js(req.method)),
+    kv("params", req.params)
+  ] in
+  let fields = match req.id {
+    Some(n) => kv("id", jint(n)) :: base,
+    None => base
+  } in
+  jo(fields)
+
+pure func errorToJson(err: RpcError) -> Json =
+  let base = [kv("code", jint(err.code)), kv("message", js(err.message))] in
+  let fields = match err.data {
+    Some(d) => base ++ [kv("data", d)],
+    None => base
+  } in
+  jo(fields)
+
+pure func responseToJson(resp: RpcResponse) -> Json =
+  let head = [kv("jsonrpc", js(resp.jsonrpc)), kv("id", idToJson(resp.id))] in
+  let body = match (resp.result, resp.error) {
+    (Some(v), _) => [kv("result", v)],
+    (None, Some(err)) => [kv("error", errorToJson(err))],
+    (None, None) => [kv("result", JNull)]
+  } in
+  jo(head ++ body)
+
+-- Encode a single request as a newline-terminated NDJSON frame.
+export pure func encodeRequest(req: RpcRequest) -> string ! {}
+requires { req.method != "" }
+ensures { endsWith(result, "\n") && length(result) > 2 } =
+  "${encode(requestToJson(req))}\n"
+
+-- Encode a single response as a newline-terminated NDJSON frame.
+export pure func encodeResponse(resp: RpcResponse) -> string ! {}
+ensures { endsWith(result, "\n") && length(result) > 2 } =
+  "${encode(responseToJson(resp))}\n"
+
+-- Encode a batch of requests as concatenated newline-terminated NDJSON frames.
+export pure func encodeBatch(reqs: [RpcRequest]) -> string ! {}
+ensures { match reqs { [] => result == "", _ => endsWith(result, "\n") && length(result) > 2 } } =
+  concat(map(encodeRequest, reqs))
+
+-- Encode a JSON-RPC 2.0 error response frame terminated with a newline.
+export pure func frameError(id: Option[int], code: int, message: string) -> string ! {}
+requires { message != "" }
+ensures { endsWith(result, "\n") && length(result) > 2 } =
+  encodeResponse(makeErrorResponse(id, code, message, None))
+
+-- ── Decoders & Validators ───────────────────────────────────────────────────
+
+pure func decodeRpcError(j: Json) -> Result[RpcError, FrameError] =
+  match (getInt(j, "code"), getString(j, "message")) {
+    (Some(code), Some(msg)) => Ok({ code: code, message: msg, data: get(j, "data") }),
+    (None, _) => Err(InvalidEnvelope("error object missing integer 'code'")),
+    (_, None) => Err(InvalidEnvelope("error object missing string 'message'"))
+  }
+
+pure func decodeIdField(j: Json) -> Result[Option[int], FrameError] =
+  match get(j, "id") {
+    None => Ok(None),
+    Some(JNull) => Ok(None),
+    Some(_) =>
+      match getInt(j, "id") {
+        Some(n) => Ok(Some(n)),
+        None => Err(InvalidEnvelope("field 'id' must be an integer or null"))
+      }
+  }
+
+-- Decode a single NDJSON line into a typed JSON-RPC 2.0 RpcResponse.
+export pure func decodeResponse(line: string) -> Result[RpcResponse, FrameError] ! {}
+ensures { match result { Ok(r) => r.jsonrpc == "2.0", Err(_) => true } } =
+  let trimmed = trim(line) in
+  if trimmed == "" then Err(EmptyFrame)
+  else
+    match decode(trimmed) {
+      Err(e) => Err(InvalidJson(e)),
+      Ok(j) =>
+        match getString(j, "jsonrpc") {
+          Some("2.0") =>
+            match decodeIdField(j) {
+              Err(fe) => Err(fe),
+              Ok(idOpt) =>
+                match (get(j, "result"), get(j, "error")) {
+                  (Some(res), None) =>
+                    Ok({ jsonrpc: "2.0", id: idOpt, result: Some(res), error: None }),
+                  (None, Some(errJson)) =>
+                    match decodeRpcError(errJson) {
+                      Ok(rpcErr) => Ok({ jsonrpc: "2.0", id: idOpt, result: None, error: Some(rpcErr) }),
+                      Err(fe) => Err(fe)
+                    },
+                  (Some(_), Some(_)) =>
+                    Err(InvalidEnvelope("response must not contain both 'result' and 'error'")),
+                  (None, None) =>
+                    Err(InvalidEnvelope("response must contain either 'result' or 'error'"))
+                }
+            },
+          Some(other) => Err(InvalidEnvelope("unsupported jsonrpc version '${other}'")),
+          None => Err(InvalidEnvelope("missing 'jsonrpc' field"))
+        }
+    }
+
+-- Decode a single NDJSON line into a typed JSON-RPC 2.0 RpcRequest.
+export pure func decodeRequest(line: string) -> Result[RpcRequest, FrameError] ! {}
+ensures { match result { Ok(r) => r.jsonrpc == "2.0" && r.method != "", Err(_) => true } } =
+  let trimmed = trim(line) in
+  if trimmed == "" then Err(EmptyFrame)
+  else
+    match decode(trimmed) {
+      Err(e) => Err(InvalidJson(e)),
+      Ok(j) =>
+        match getString(j, "jsonrpc") {
+          Some("2.0") =>
+            match getString(j, "method") {
+              Some(m) =>
+                if m == "" then Err(InvalidEnvelope("field 'method' must not be empty"))
+                else
+                  match decodeIdField(j) {
+                    Err(fe) => Err(fe),
+                    Ok(idOpt) =>
+                      let paramsVal = match get(j, "params") {
+                        Some(p) => p,
+                        None => ja([])
+                      } in
+                      Ok({ jsonrpc: "2.0", id: idOpt, method: m, params: paramsVal })
+                  },
+              None => Err(InvalidEnvelope("missing string 'method' field"))
+            },
+          Some(other) => Err(InvalidEnvelope("unsupported jsonrpc version '${other}'")),
+          None => Err(InvalidEnvelope("missing 'jsonrpc' field"))
+        }
+    }
+
+-- Split an NDJSON payload into non-empty lines and decode each as an RpcResponse.
+export pure func decodeLines(payload: string) -> [Result[RpcResponse, FrameError]] ! {}
+ensures { match payload { "" => result == [], _ => true } } =
+  let rawLines = split(payload, "\n") in
+  let nonEmpty = filter(\l. trim(l) != "", rawLines) in
+  map(decodeResponse, nonEmpty)
+
+-- Extract the result payload or structured RpcError from a decoded response.
+export pure func extractResult(resp: RpcResponse) -> Result[Json, RpcError] ! {}
+ensures { match result { Ok(_) => isSome(resp.result) || isNone(resp.error), Err(_) => isSome(resp.error) || isNone(resp.result) } } =
+  match (resp.result, resp.error) {
+    (_, Some(err)) => Err(err),
+    (Some(v), None) => Ok(v),
+    (None, None) => Err({ code: -32603, message: "response contained neither result nor error", data: None })
+  }
+
+-- Verify that a response matches an expected request ID and return its result JSON.
+export pure func matchResponseId(expectedId: int, resp: RpcResponse) -> Result[Json, FrameError] ! {}
+ensures { match result { Ok(_) => resp.id == Some(expectedId) && isNone(resp.error), Err(_) => true } } =
+  match resp.id {
+    Some(actualId) =>
+      if actualId != expectedId then Err(UnexpectedId(expectedId, actualId))
+      else
+        match extractResult(resp) {
+          Ok(v) => Ok(v),
+          Err(err) => Err(InvalidEnvelope("RPC error ${show(err.code)}: ${err.message}"))
+        },
+    None => Err(UnexpectedId(expectedId, -1))
+  }
+
+-- Format a FrameError as a human-readable diagnostic string.
+export pure func formatFrameError(err: FrameError) -> string ! {}
+ensures { length(result) > 0 } =
+  match err {
+    EmptyFrame => "empty frame",
+    InvalidJson(msg) => "invalid JSON frame: ${msg}",
+    InvalidEnvelope(msg) => "invalid JSON-RPC envelope: ${msg}",
+    UnexpectedId(exp, got) => "unexpected response id: expected ${show(exp)}, got ${show(got)}",
+    WorkerExited(code, msg) => "worker exited (${show(code)}): ${msg}",
+    WorkerTimeout(msg) => "worker timeout: ${msg}",
+    TransportError(msg) => "transport error: ${msg}"
+  }

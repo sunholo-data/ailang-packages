@@ -1,0 +1,257 @@
+-- sunholo/csv_stream/stream — Streaming CSV & strict NDJSON file processor over Core-4 std/fs.
+module sunholo/csv_stream/stream
+
+import std/fs (foldLinesStep, stat)
+import std/iter (FoldStep, Continue, Stop)
+import std/json (Json, decodeStrict)
+import std/list (length as listLength, reverse)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (length, trim)
+import pkg/sunholo/csv/types (CsvOptions, CsvError, formatError, validateOptions)
+import pkg/sunholo/csv/parser (parseWith)
+
+-- Structured error type for streaming CSV and NDJSON operations.
+export type CsvStreamError =
+  | IoError(string)
+  | CsvParseError(CsvError)
+  | JsonError(string)
+  | InvalidLimit(string)
+  deriving (Eq)
+
+-- Row-count summary produced by countCsvDataRows.
+export type CsvRowCount = {
+  header: Option[[string]],
+  dataRows: int,
+  skippedEmpty: int
+} deriving (Eq)
+
+-- Bounded filtered row collection produced by filterCsvToRows.
+export type CsvFilterResult = {
+  header: Option[[string]],
+  rows: [[string]],
+  matched: int,
+  truncated: bool
+} deriving (Eq)
+
+-- ── Pure Line Helpers ───────────────────────────────────────────────────────
+
+-- Parse a single CSV/TSV line using sunholo/csv options (returns Ok([]) for skipped empty lines).
+@allow_empty_ok("Empty line yields an empty field list when opts.skipEmptyLines is true")
+export pure func parseCsvLine(opts: CsvOptions, line: string) -> Result[[string], CsvStreamError] ! {}
+ensures { match result { Ok(_) => true, Err(e) => length(formatStreamError(e)) > 0 } } =
+  match validateOptions(opts) {
+    Err(ce) => Err(CsvParseError(ce)),
+    Ok(valid) =>
+      if trim(line) == "" && valid.skipEmptyLines then Ok([])
+      else
+        match parseWith(valid, line) {
+          Err(ce) => Err(CsvParseError(ce)),
+          Ok([]) => Ok([]),
+          Ok(row :: []) => Ok(row),
+          Ok(_ :: _ :: _) => Err(InvalidLimit("expected a single CSV line, got multiple records"))
+        }
+  }
+
+-- Strictly decode a single NDJSON line, rejecting duplicate JSON object keys (Core-5).
+export pure func decodeNdjsonLine(line: string) -> Result[Json, CsvStreamError] ! {}
+requires { trim(line) != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(formatStreamError(e)) > 0 } } =
+  match decodeStrict(trim(line)) {
+    Ok(j) => Ok(j),
+    Err(msg) => Err(JsonError(msg))
+  }
+
+-- Format a CsvStreamError as a human-readable diagnostic message.
+export pure func formatStreamError(err: CsvStreamError) -> string ! {}
+ensures { length(result) > 0 } =
+  match err {
+    IoError(m) => "CSV stream I/O error: ${m}",
+    CsvParseError(ce) => "CSV parse error: ${formatError(ce)}",
+    JsonError(m) => "NDJSON strict decode error: ${m}",
+    InvalidLimit(m) => "CSV stream invalid argument: ${m}"
+  }
+
+-- ── Streaming FS Operations (Core-4 std/fs) ─────────────────────────────────
+
+-- Return the size in bytes of a file via Core-4 std/fs.stat.
+export func fileSizeBytes(path: string) -> Result[int, CsvStreamError] ! {FS}
+requires { path != "" }
+ensures { match result { Ok(n) => n >= 0, Err(e) => length(formatStreamError(e)) > 0 } } =
+  match stat(path) {
+    Ok(info) => Ok(info.size),
+    Err(msg) => Err(IoError(msg))
+  }
+
+type FoldState[a] = {
+  acc: a,
+  err: Option[CsvStreamError],
+  sawHeader: bool
+}
+
+-- Stream a CSV/TSV file line-by-line via Core-4 std/fs.foldLinesStep with early Stop(acc).
+-- When opts.hasHeader is true, the first non-skipped row is consumed as header rather than
+-- passed to step.
+export func foldCsvLines[a](
+  path: string,
+  opts: CsvOptions,
+  init: a,
+  step: (a, [string]) -> FoldStep[a]
+) -> Result[a, CsvStreamError] ! {FS}
+requires { path != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(formatStreamError(e)) > 0 } } =
+  match validateOptions(opts) {
+    Err(ce) => Err(CsvParseError(ce)),
+    Ok(valid) =>
+      let initState = { acc: init, err: None, sawHeader: false } in
+      let lineStep = \st line.
+        if trim(line) == "" && valid.skipEmptyLines then Continue(st)
+        else
+          match parseCsvLine(valid, line) {
+            Err(e) => Stop({ st | err: Some(e) }),
+            Ok([]) => Continue(st),
+            Ok(row) =>
+              if valid.hasHeader && (not st.sawHeader)
+              then Continue({ st | sawHeader: true })
+              else
+                match step(st.acc, row) {
+                  Continue(nextAcc) => Continue({ st | acc: nextAcc }),
+                  Stop(finalAcc) => Stop({ st | acc: finalAcc })
+                }
+          } in
+      match foldLinesStep(path, initState, lineStep) {
+        Err(ioMsg) => Err(IoError(ioMsg)),
+        Ok(finalState) =>
+          match finalState.err {
+            Some(e) => Err(e),
+            None => Ok(finalState.acc)
+          }
+      }
+  }
+
+type CountState = {
+  header: Option[[string]],
+  dataRows: int,
+  skippedEmpty: int,
+  err: Option[CsvStreamError]
+}
+
+-- Stream a CSV/TSV file and count data rows and skipped empty lines without loading the file.
+export func countCsvDataRows(path: string, opts: CsvOptions) -> Result[CsvRowCount, CsvStreamError] ! {FS}
+requires { path != "" }
+ensures { match result { Ok(rc) => rc.dataRows >= 0 && rc.skippedEmpty >= 0, Err(e) => length(formatStreamError(e)) > 0 } } =
+  match validateOptions(opts) {
+    Err(ce) => Err(CsvParseError(ce)),
+    Ok(valid) =>
+      let initState = { header: None, dataRows: 0, skippedEmpty: 0, err: None } in
+      let lineStep = \st line.
+        if trim(line) == "" && valid.skipEmptyLines then
+          Continue({ st | skippedEmpty: st.skippedEmpty + 1 })
+        else
+          match parseCsvLine(valid, line) {
+            Err(e) => Stop({ st | err: Some(e) }),
+            Ok([]) => Continue({ st | skippedEmpty: st.skippedEmpty + 1 }),
+            Ok(row) =>
+              if valid.hasHeader && st.header == None
+              then Continue({ st | header: Some(row) })
+              else Continue({ st | dataRows: st.dataRows + 1 })
+          } in
+      match foldLinesStep(path, initState, lineStep) {
+        Err(ioMsg) => Err(IoError(ioMsg)),
+        Ok(finalState) =>
+          match finalState.err {
+            Some(e) => Err(e),
+            None => Ok({
+              header: finalState.header,
+              dataRows: finalState.dataRows,
+              skippedEmpty: finalState.skippedEmpty
+            })
+          }
+      }
+  }
+
+type FilterState = {
+  header: Option[[string]],
+  rowsRev: [[string]],
+  matched: int,
+  truncated: bool,
+  err: Option[CsvStreamError]
+}
+
+-- Stream a CSV/TSV file, keeping up to maxRows matching rows and stopping early once exceeded.
+export func filterCsvToRows(
+  path: string,
+  opts: CsvOptions,
+  pred: ([string]) -> bool,
+  maxRows: int
+) -> Result[CsvFilterResult, CsvStreamError] ! {FS}
+requires { path != "" && maxRows >= 0 }
+ensures { match result { Ok(fr) => fr.matched == listLength(fr.rows) && fr.matched <= maxRows, Err(e) => length(formatStreamError(e)) > 0 } } =
+  match validateOptions(opts) {
+    Err(ce) => Err(CsvParseError(ce)),
+    Ok(valid) =>
+      let initState = { header: None, rowsRev: [], matched: 0, truncated: false, err: None } in
+      let lineStep = \st line.
+        if trim(line) == "" && valid.skipEmptyLines then Continue(st)
+        else
+          match parseCsvLine(valid, line) {
+            Err(e) => Stop({ st | err: Some(e) }),
+            Ok([]) => Continue(st),
+            Ok(row) =>
+              if valid.hasHeader && st.header == None then
+                Continue({ st | header: Some(row) })
+              else if pred(row) then
+                if st.matched >= maxRows
+                then Stop({ st | truncated: true })
+                else Continue({ st | rowsRev: row :: st.rowsRev, matched: st.matched + 1 })
+              else Continue(st)
+          } in
+      match foldLinesStep(path, initState, lineStep) {
+        Err(ioMsg) => Err(IoError(ioMsg)),
+        Ok(finalState) =>
+          match finalState.err {
+            Some(e) => Err(e),
+            None => Ok({
+              header: finalState.header,
+              rows: reverse(finalState.rowsRev),
+              matched: finalState.matched,
+              truncated: finalState.truncated
+            })
+          }
+      }
+  }
+
+type NdjsonState[a] = {
+  acc: a,
+  err: Option[CsvStreamError]
+}
+
+-- Stream an NDJSON file line-by-line via Core-4 std/fs.foldLinesStep, decoding each non-blank
+-- line strictly with Core-5 std/json.decodeStrict (rejecting duplicate keys).
+export func foldNdjsonFile[a](
+  path: string,
+  init: a,
+  step: (a, Json) -> FoldStep[a]
+) -> Result[a, CsvStreamError] ! {FS}
+requires { path != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(formatStreamError(e)) > 0 } } =
+  let initState = { acc: init, err: None } in
+  let lineStep = \st line.
+    if trim(line) == "" then Continue(st)
+    else
+      match decodeNdjsonLine(line) {
+        Err(e) => Stop({ st | err: Some(e) }),
+        Ok(j) =>
+          match step(st.acc, j) {
+            Continue(nextAcc) => Continue({ st | acc: nextAcc }),
+            Stop(finalAcc) => Stop({ st | acc: finalAcc })
+          }
+      } in
+  match foldLinesStep(path, initState, lineStep) {
+    Err(ioMsg) => Err(IoError(ioMsg)),
+    Ok(finalState) =>
+      match finalState.err {
+        Some(e) => Err(e),
+        None => Ok(finalState.acc)
+      }
+  }

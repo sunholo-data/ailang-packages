@@ -1,0 +1,322 @@
+-- sunholo/s3_sigv4/sigv4 — Pure AWS Signature Version 4 request signer & presigned URL builder.
+module sunholo/s3_sigv4/sigv4
+
+import std/bytes (fromString, length as bytesLength, toHex, toInts)
+import std/crypto (hmacSha256Bytes, sha256Hex)
+import std/list (any, foldl, map, sortBy)
+import std/option (Option, Some, None)
+import std/string (charAt, compare, concat, fromCharCode, intToStr, join as strJoin, length, startsWith, substring, toLower, toUpper, trim)
+
+-- Name/value pair for HTTP headers or query parameters.
+export type Header = { name: string, value: string } deriving (Eq)
+
+-- AWS credentials with optional STS session token.
+export type Credentials = {
+  accessKeyId: string,
+  secretAccessKey: string,
+  sessionToken: Option[string]
+} deriving (Eq)
+
+-- Input request metadata for AWS SigV4 signing.
+export type SigV4Request = {
+  method: string,
+  host: string,
+  path: string,
+  query: [Header],
+  headers: [Header],
+  payloadHash: string,
+  region: string,
+  service: string,
+  amzDate: string
+} deriving (Eq)
+
+-- Result of header-based AWS SigV4 signing.
+export type SignedRequest = {
+  canonicalRequest: string,
+  canonicalRequestHash: string,
+  stringToSign: string,
+  credentialScope: string,
+  signedHeaders: string,
+  signature: string,
+  authorization: string,
+  amzDate: string,
+  payloadHash: string
+} deriving (Eq)
+
+-- Result of query-string (presigned URL) AWS SigV4 signing.
+export type PresignedUrl = {
+  url: string,
+  canonicalRequest: string,
+  stringToSign: string,
+  signature: string,
+  expiresSeconds: int
+} deriving (Eq)
+
+-- ── Payload Hash Helpers ────────────────────────────────────────────────────
+
+-- SHA-256 hex digest of an empty payload.
+export pure func emptyPayloadHash() -> string ! {}
+ensures { length(result) == 64 } =
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+-- Sentinel value used when signing without hashing the payload body (e.g. S3 presigned URLs).
+export pure func unsignedPayload() -> string ! {}
+ensures { result == "UNSIGNED-PAYLOAD" } =
+  "UNSIGNED-PAYLOAD"
+
+-- Compute lowercase 64-char hex SHA-256 digest of a UTF-8 request body.
+export pure func payloadHash(body: string) -> string ! {}
+ensures { length(result) == 64 } =
+  sha256Hex(body)
+
+-- ── RFC 3986 Percent-Encoding ───────────────────────────────────────────────
+
+pure func hexUpperDigit(n: int) -> string =
+  charAt("0123456789ABCDEF", n)
+
+pure func encodeByteHex(b: int) -> string =
+  concat(["%", hexUpperDigit(b / 16), hexUpperDigit(b % 16)])
+
+pure func isUnreservedByte(b: int) -> bool =
+  (b >= 65 && b <= 90) ||
+  (b >= 97 && b <= 122) ||
+  (b >= 48 && b <= 57) ||
+  b == 45 || b == 95 || b == 46 || b == 126
+
+pure func encodeBytes(bs: [int], encodeSlash: bool) -> [string] =
+  match bs {
+    [] => [],
+    b :: rest =>
+      let piece =
+        if isUnreservedByte(b) || (not encodeSlash && b == 47)
+        then fromCharCode(b)
+        else encodeByteHex(b)
+      in piece :: encodeBytes(rest, encodeSlash)
+  }
+
+-- RFC 3986 percent-encode a UTF-8 string using uppercase hex digits.
+-- Set encodeSlash = false for URI paths, true for query parameters and path segments.
+export pure func uriEncode(s: string, encodeSlash: bool) -> string ! {}
+ensures { length(result) >= length(s) } =
+  concat(encodeBytes(toInts(fromString(s)), encodeSlash))
+
+-- Build the AWS SigV4 CanonicalURI component (leading slash, empty becomes "/", UTF-8 encoded).
+export pure func canonicalUri(path: string) -> string ! {}
+ensures { startsWith(result, "/") && length(result) >= 1 } =
+  let normalized =
+    if path == "" then "/"
+    else if startsWith(path, "/") then path
+    else "/${path}"
+  in uriEncode(normalized, false)
+
+-- ── Canonical Query String ──────────────────────────────────────────────────
+
+pure func compareQueryPair(a: (string, string), b: (string, string)) -> int =
+  let (ka, va) = a in
+  let (kb, vb) = b in
+  let ck = compare(ka, kb) in
+  if ck != 0 then ck else compare(va, vb)
+
+-- Build the AWS SigV4 CanonicalQueryString: URI-encoded, sorted by encoded key then value.
+export pure func canonicalQueryString(params: [Header]) -> string ! {}
+ensures { match params { [] => result == "", _ => length(result) >= 1 } } =
+  let encoded = map(\p. (uriEncode(p.name, true), uriEncode(p.value, true)), params) in
+  let sorted = sortBy(compareQueryPair, encoded) in
+  strJoin("&", map(\(k, v). "${k}=${v}", sorted))
+
+-- ── Canonical Headers & SignedHeaders ───────────────────────────────────────
+
+pure func collapseSpaces(s: string) -> string =
+  collapseBytes(toInts(fromString(trim(s))), false, [])
+
+pure func collapseBytes(bs: [int], inSpace: bool, acc: [string]) -> string =
+  match bs {
+    [] => concat(reverseStrings(acc, [])),
+    b :: rest =>
+      let isWs = b == 32 || b == 9 || b == 13 || b == 10 in
+      if isWs then
+        if inSpace then collapseBytes(rest, true, acc)
+        else collapseBytes(rest, true, " " :: acc)
+      else
+        collapseBytes(rest, false, fromCharCode(b) :: acc)
+  }
+
+pure func reverseStrings(xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseStrings(rest, x :: acc)
+  }
+
+pure func upsertHeader(acc: [Header], key: string, value: string) -> [Header] =
+  match acc {
+    [] => [{ name: key, value: value }],
+    h :: rest =>
+      if h.name == key
+      then { name: h.name, value: "${h.value},${value}" } :: rest
+      else h :: upsertHeader(rest, key, value)
+  }
+
+pure func compareHeaders(a: Header, b: Header) -> int =
+  compare(a.name, b.name)
+
+-- Build AWS SigV4 (canonicalHeaders, signedHeaders).
+-- Lowercases header names, trims and collapses value whitespace, merges duplicate names with ',',
+-- and sorts lexicographically by lowercase header name.
+export pure func canonicalHeaders(headers: [Header]) -> (string, string) ! {}
+ensures {
+  match (headers, result) {
+    ([], (ch, sh)) => ch == "" && sh == "",
+    (_, (ch, sh)) => length(ch) > 0 && length(sh) > 0
+  }
+} =
+  let merged = foldl(\acc h. upsertHeader(acc, toLower(trim(h.name)), collapseSpaces(h.value)), [], headers) in
+  let sorted = sortBy(compareHeaders, merged) in
+  let canonLines = map(\h. "${h.name}:${h.value}\n", sorted) in
+  let signedNames = map(\h. h.name, sorted) in
+  (concat(canonLines), strJoin(";", signedNames))
+
+pure func hasHeaderCI(headers: [Header], lowerName: string) -> bool =
+  any(\h. toLower(trim(h.name)) == lowerName, headers)
+
+pure func ensureHeader(headers: [Header], name: string, value: string) -> [Header] =
+  if hasHeaderCI(headers, toLower(trim(name))) then headers
+  else headers ++ [{ name: name, value: value }]
+
+-- ── Canonical Request, Scope, String-to-Sign & Key Derivation ───────────────
+
+-- Assemble the AWS SigV4 CanonicalRequest and its semicolon-delimited SignedHeaders list.
+export pure func canonicalRequest(
+  method: string,
+  path: string,
+  query: [Header],
+  headers: [Header],
+  pHash: string
+) -> (string, string) ! {}
+requires { method != "" && pHash != "" }
+ensures { match result { (cr, _) => length(cr) > 0 } } =
+  let (canonHdrs, signedHdrs) = canonicalHeaders(headers) in
+  let cr = concat([
+    toUpper(trim(method)), "\n",
+    canonicalUri(path), "\n",
+    canonicalQueryString(query), "\n",
+    canonHdrs, "\n",
+    signedHdrs, "\n",
+    pHash
+  ]) in
+  (cr, signedHdrs)
+
+-- Extract the YYYYMMDD date stamp from an ISO 8601 basic AMZ timestamp (YYYYMMDDTHHMMSSZ).
+export pure func dateStamp(amzDate: string) -> string ! {}
+requires { length(amzDate) >= 8 }
+ensures { length(result) == 8 } =
+  substring(amzDate, 0, 8)
+
+-- Build the AWS SigV4 credential scope: YYYYMMDD/region/service/aws4_request.
+export pure func credentialScope(amzDate: string, region: string, service: string) -> string ! {}
+requires { length(amzDate) >= 8 && region != "" && service != "" }
+ensures { length(result) > 20 } =
+  "${dateStamp(amzDate)}/${region}/${service}/aws4_request"
+
+-- Build the AWS4-HMAC-SHA256 StringToSign.
+export pure func stringToSign(amzDate: string, scope: string, canonicalReqHash: string) -> string ! {}
+requires { amzDate != "" && scope != "" && length(canonicalReqHash) == 64 }
+ensures { startsWith(result, "AWS4-HMAC-SHA256\n") } =
+  concat(["AWS4-HMAC-SHA256\n", amzDate, "\n", scope, "\n", canonicalReqHash])
+
+-- Derive the 32-byte AWS SigV4 signing key using raw-byte HMAC-SHA256 chaining.
+-- Note: std/crypto.hmacSha256Bytes takes (message, key).
+export pure func deriveSigningKey(secretAccessKey: string, date: string, region: string, service: string) -> bytes ! {}
+requires { secretAccessKey != "" && length(date) == 8 && region != "" && service != "" }
+ensures { bytesLength(result) == 32 } =
+  let kDate = hmacSha256Bytes(fromString(date), fromString("AWS4${secretAccessKey}")) in
+  let kRegion = hmacSha256Bytes(fromString(region), kDate) in
+  let kService = hmacSha256Bytes(fromString(service), kRegion) in
+  hmacSha256Bytes(fromString("aws4_request"), kService)
+
+-- Sign a StringToSign with a derived 32-byte signing key, returning 64-char lowercase hex.
+export pure func signString(signingKey: bytes, strToSign: string) -> string ! {}
+requires { bytesLength(signingKey) == 32 && strToSign != "" }
+ensures { length(result) == 64 } =
+  toHex(hmacSha256Bytes(fromString(strToSign), signingKey))
+
+-- ── High-Level Signing & Presigned URL Builders ─────────────────────────────
+
+-- Sign an AWS request using header-based AWS4-HMAC-SHA256 authentication.
+-- Automatically populates host, x-amz-date, x-amz-content-sha256, and x-amz-security-token
+-- (when sessionToken is Some) if not already supplied by the caller.
+export pure func signRequest(creds: Credentials, req: SigV4Request) -> SignedRequest ! {}
+requires {
+  creds.accessKeyId != "" && creds.secretAccessKey != "" &&
+  req.method != "" && req.host != "" && req.region != "" &&
+  req.service != "" && length(req.amzDate) >= 8
+}
+ensures {
+  length(result.signature) == 64 &&
+  length(result.canonicalRequestHash) == 64 &&
+  startsWith(result.authorization, "AWS4-HMAC-SHA256 Credential=")
+} =
+  let pHash = if req.payloadHash == "" then emptyPayloadHash() else req.payloadHash in
+  let h1 = ensureHeader(req.headers, "host", req.host) in
+  let h2 = ensureHeader(h1, "x-amz-date", req.amzDate) in
+  let h3 = ensureHeader(h2, "x-amz-content-sha256", pHash) in
+  let fullHeaders = match creds.sessionToken {
+    Some(tok) => if tok == "" then h3 else ensureHeader(h3, "x-amz-security-token", tok),
+    None => h3
+  } in
+  let (canonReq, signedHdrs) = canonicalRequest(req.method, req.path, req.query, fullHeaders, pHash) in
+  let canonHash = sha256Hex(canonReq) in
+  let scope = credentialScope(req.amzDate, req.region, req.service) in
+  let sts = stringToSign(req.amzDate, scope, canonHash) in
+  let key = deriveSigningKey(creds.secretAccessKey, dateStamp(req.amzDate), req.region, req.service) in
+  let sig = signString(key, sts) in
+  let auth = "AWS4-HMAC-SHA256 Credential=${creds.accessKeyId}/${scope}, SignedHeaders=${signedHdrs}, Signature=${sig}" in
+  {
+    canonicalRequest: canonReq,
+    canonicalRequestHash: canonHash,
+    stringToSign: sts,
+    credentialScope: scope,
+    signedHeaders: signedHdrs,
+    signature: sig,
+    authorization: auth,
+    amzDate: req.amzDate,
+    payloadHash: pHash
+  }
+
+-- Build a SigV4 query-string-authenticated presigned URL (defaulting payload hash to UNSIGNED-PAYLOAD).
+export pure func presignUrl(creds: Credentials, req: SigV4Request, scheme: string, expiresSeconds: int) -> PresignedUrl ! {}
+requires {
+  creds.accessKeyId != "" && creds.secretAccessKey != "" &&
+  req.method != "" && req.host != "" && req.region != "" &&
+  req.service != "" && length(req.amzDate) >= 8 &&
+  scheme != "" && expiresSeconds >= 1 && expiresSeconds <= 604800
+}
+ensures { length(result.signature) == 64 && startsWith(result.url, scheme) && result.expiresSeconds == expiresSeconds } =
+  let pHash = if req.payloadHash == "" then unsignedPayload() else req.payloadHash in
+  let fullHeaders = ensureHeader(req.headers, "host", req.host) in
+  let (_, signedHdrs) = canonicalHeaders(fullHeaders) in
+  let scope = credentialScope(req.amzDate, req.region, req.service) in
+  let baseQuery = req.query ++ [
+    { name: "X-Amz-Algorithm", value: "AWS4-HMAC-SHA256" },
+    { name: "X-Amz-Credential", value: "${creds.accessKeyId}/${scope}" },
+    { name: "X-Amz-Date", value: req.amzDate },
+    { name: "X-Amz-Expires", value: intToStr(expiresSeconds) },
+    { name: "X-Amz-SignedHeaders", value: signedHdrs }
+  ] in
+  let fullQuery = match creds.sessionToken {
+    Some(tok) => if tok == "" then baseQuery else baseQuery ++ [{ name: "X-Amz-Security-Token", value: tok }],
+    None => baseQuery
+  } in
+  let canonQs = canonicalQueryString(fullQuery) in
+  let (canonReq, _) = canonicalRequest(req.method, req.path, fullQuery, fullHeaders, pHash) in
+  let canonHash = sha256Hex(canonReq) in
+  let sts = stringToSign(req.amzDate, scope, canonHash) in
+  let key = deriveSigningKey(creds.secretAccessKey, dateStamp(req.amzDate), req.region, req.service) in
+  let sig = signString(key, sts) in
+  let url = "${scheme}://${req.host}${canonicalUri(req.path)}?${canonQs}&X-Amz-Signature=${sig}" in
+  {
+    url: url,
+    canonicalRequest: canonReq,
+    stringToSign: sts,
+    signature: sig,
+    expiresSeconds: expiresSeconds
+  }

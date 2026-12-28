@@ -1,0 +1,63 @@
+# sunholo/raster — Agent Guide
+
+Layer 3 pure raster image codec & pixel ops package (`[effects] max = []`, zero external package dependencies).
+
+Requires AILANG >=1.8.0 (Core-3 std/bytes + std/deflate). Local development keeps `ailang = ">=1.6.4"` in `ailang.toml`.
+
+## Import Paths
+
+```ailang
+import pkg/sunholo/raster/types (Pixel, Image, RasterError, clampByte, makeImage, getPixel, setPixel, imageEquals, errorMessage)
+import pkg/sunholo/raster/crc (crc32)
+import pkg/sunholo/raster/ppm (encodePpm, decodePpm)
+import pkg/sunholo/raster/png (encodePng, decodePng)
+import pkg/sunholo/raster/ops (grayscale, flipHorizontal, crop, boxBlur)
+```
+
+## Module Signatures
+
+### `sunholo/raster/types`
+
+- `type Pixel = { r: int, g: int, b: int, a: int }` (channels in `0..255`)
+- `type Image = { width: int, height: int, rgba: Array[int] }` (row-major RGBA8, length `width * height * 4`)
+- `type RasterError = InvalidDimensions(int, int) | InvalidSignature | InvalidHeader(string) | CrcMismatch(string) | UnsupportedFormat(string) | CompressionError(string) | TruncatedData(string) | TrailingBytes(int) | InvalidRegion(string)`
+- `clampByte(x: int) -> int`
+- `makeImage(width: int, height: int, fill: Pixel) -> Image` — clamps negative dimensions to `0` and pixel channels to `0..255`.
+- `getPixel(img: Image, x: int, y: int) -> Option[Pixel]` — O(1) bounds-checked access.
+- `setPixel(img: Image, x: int, y: int, p: Pixel) -> Image` — single-copy `Array.updateMany` (no-op if out of bounds).
+- `imageEquals(a: Image, b: Image) -> bool`
+- `errorMessage(e: RasterError) -> string`
+
+### `sunholo/raster/crc`
+
+- `crc32(data: bytes) -> int` — pure IEEE 802.3 CRC-32 (reflected polynomial `0xedb88320`, 256-entry `Array[int]` lookup table), returns unsigned 32-bit value in `[0, 0xffffffff]`.
+
+### `sunholo/raster/ppm`
+
+- `encodePpm(img: Image) -> Result[bytes, RasterError]` — writes binary `P6\n<w> <h>\n255\n` + RGB bytes (drops alpha).
+- `decodePpm(data: bytes) -> Result[Image, RasterError]` — parses `P6` header (allows `#` comment lines), requires `maxval == 255` and exact `width * height * 3` pixel bytes (sets alpha = `255`).
+
+### `sunholo/raster/png`
+
+- `encodePng(img: Image) -> Result[bytes, RasterError]` — writes standard PNG signature, 13-byte `IHDR` (8-bit RGBA, color type 6, non-interlaced), zlib-compressed `IDAT` (filter type 0 None per scanline), and `IEND`, all with pure IEEE CRC-32 checksums.
+- `decodePng(data: bytes) -> Result[Image, RasterError]` — verifies PNG signature, validates chunk CRCs, parses `IHDR` (8-bit non-interlaced RGBA color type 6 or RGB color type 2), concatenates multiple `IDAT` chunks, decompresses via `std/deflate.zlibDecompressBytes`, and unfilters scanlines for PNG filter types `0` (None), `1` (Sub), `2` (Up), `3` (Average), and `4` (Paeth).
+
+### `sunholo/raster/ops`
+
+- `grayscale(img: Image) -> Image` — ITU-R BT.601 `round(0.299*r + 0.587*g + 0.114*b)`, preserving alpha.
+- `flipHorizontal(img: Image) -> Image` — horizontal mirror (involution).
+- `crop(img: Image, x: int, y: int, w: int, h: int) -> Result[Image, RasterError]` — bounds-checked sub-image extraction.
+- `boxBlur(img: Image, radius: int) -> Image` — clamped-border `(2r+1) x (2r+1)` box blur on all 4 RGBA channels (`radius <= 0` returns `img`).
+
+## Validation
+
+```sh
+ailang check --package .
+ailang check --strict-bytecode types.ail
+ailang check --strict-bytecode crc.ail
+ailang check --strict-bytecode ppm.ail
+ailang check --strict-bytecode png.ail
+ailang check --strict-bytecode ops.ail
+ailang test --package .
+HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
+```

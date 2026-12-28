@@ -1,0 +1,262 @@
+-- Pure PNG encoder (RGBA8, filter 0) and decoder (RGBA8/RGB8, filters 0-4) built on Core-3 std/bytes + std/deflate.
+module sunholo/raster/png
+
+import std/array as Array
+import std/bytes as Bytes
+import std/deflate (zlibCompressBytes, zlibDecompressBytes)
+import std/list (reverse)
+import std/math (absInt, shiftRightLogical)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import ./crc (crc32)
+import ./types (Image, RasterError, InvalidDimensions, InvalidSignature, InvalidHeader, CrcMismatch, UnsupportedFormat, CompressionError, TruncatedData, clampByte)
+
+pure func pngSignature() -> bytes ! {} =
+  Bytes.fromInts([137, 80, 78, 71, 13, 10, 26, 10])
+
+pure func makeChunk(chunkType: string, data: bytes) -> bytes ! {} = {
+  let tag = Bytes.fromString(chunkType);
+  let body = Bytes.concat(tag, data);
+  let sum = crc32(body);
+  Bytes.concatList([Bytes.writeU32BE(Bytes.length(data)), body, Bytes.writeU32BE(sum)])
+}
+
+pure func buildScanlineRow(rgba: Array[int], rowStart: int, rowEnd: int, acc: [int]) -> [int] ! {} =
+  if rowStart >= rowEnd then acc
+  else {
+    let r = clampByte(Array.get(rgba, rowStart));
+    let g = clampByte(Array.get(rgba, rowStart + 1));
+    let b = clampByte(Array.get(rgba, rowStart + 2));
+    let a = clampByte(Array.get(rgba, rowStart + 3));
+    buildScanlineRow(rgba, rowStart + 4, rowEnd, a :: b :: g :: r :: acc)
+  }
+
+pure func buildAllScanlines(rgba: Array[int], w: int, h: int, y: int, acc: [int]) -> [int] ! {} =
+  if y >= h then reverse(acc)
+  else {
+    let rowStart = y * w * 4;
+    let rowEnd = rowStart + w * 4;
+    -- Prepend filter byte 0 (None) before each RGBA row (accumulated in reverse)
+    let accWithFilter = 0 :: acc;
+    let accAfterRow = buildScanlineRow(rgba, rowStart, rowEnd, accWithFilter);
+    buildAllScanlines(rgba, w, h, y + 1, accAfterRow)
+  }
+
+export pure func encodePng(img: Image) -> Result[bytes, RasterError] ! {}
+ensures { match result { Ok(b) => Bytes.length(b) >= 57, Err(_) => true } }
+{
+  if img.width <= 0 || img.height <= 0 then Err(InvalidDimensions(img.width, img.height))
+  else if Array.length(img.rgba) != img.width * img.height * 4 then
+    Err(InvalidHeader("rgba buffer length does not match width*height*4"))
+  else {
+    let ihdrData = Bytes.concatList([
+      Bytes.writeU32BE(img.width),
+      Bytes.writeU32BE(img.height),
+      Bytes.fromInts([8, 6, 0, 0, 0])
+    ]);
+    let rawScanlines = Bytes.fromInts(buildAllScanlines(img.rgba, img.width, img.height, 0, []));
+    match zlibCompressBytes(rawScanlines, 6) {
+      Err(msg) => Err(CompressionError(msg)),
+      Ok(zdata) => {
+        let png = Bytes.concatList([
+          pngSignature(),
+          makeChunk("IHDR", ihdrData),
+          makeChunk("IDAT", zdata),
+          makeChunk("IEND", Bytes.fromInts([]))
+        ]);
+        Ok(png)
+      }
+    }
+  }
+}
+
+-- PNG decoding helpers
+
+pure func paethPredictor(a: int, b: int, c: int) -> int ! {} = {
+  let p = a + b - c;
+  let pa = absInt(p - a);
+  let pb = absInt(p - b);
+  let pc = absInt(p - c);
+  if pa <= pb && pa <= pc then a
+  else if pb <= pc then b
+  else c
+}
+
+pure func getBack(revRow: [int], steps: int) -> int ! {} =
+  match revRow {
+    [] => 0,
+    x :: rest => if steps <= 0 then x else getBack(rest, steps - 1)
+  }
+
+pure func unfilterByte(filterType: int, raw: int, a: int, b: int, c: int) -> Result[int, RasterError] ! {} =
+  match filterType {
+    0 => Ok(raw & 0xff),
+    1 => Ok((raw + a) & 0xff),
+    2 => Ok((raw + b) & 0xff),
+    3 => Ok((raw + shiftRightLogical(a + b, 1)) & 0xff),
+    4 => Ok((raw + paethPredictor(a, b, c)) & 0xff),
+    _ => Err(UnsupportedFormat("unsupported PNG scanline filter type ${show(filterType)}"))
+  }
+
+pure func unfilterRow(
+  rawArr: Array[int],
+  rowBase: int,
+  rowBytes: int,
+  bpp: int,
+  filterType: int,
+  prevRow: Array[int],
+  hasPrev: bool,
+  i: int,
+  revAcc: [int]
+) -> Result[list[int], RasterError] ! {} =
+  if i >= rowBytes then Ok(reverse(revAcc))
+  else {
+    let raw = Array.get(rawArr, rowBase + i);
+    let a = if i >= bpp then getBack(revAcc, bpp - 1) else 0;
+    let b = if hasPrev then Array.get(prevRow, i) else 0;
+    let c = if hasPrev && i >= bpp then Array.get(prevRow, i - bpp) else 0;
+    match unfilterByte(filterType, raw, a, b, c) {
+      Ok(val) => unfilterRow(rawArr, rowBase, rowBytes, bpp, filterType, prevRow, hasPrev, i + 1, val :: revAcc),
+      Err(e) => Err(e)
+    }
+  }
+
+pure func appendRowAsRgba(row: [int], colorType: int, acc: [int]) -> [int] ! {} =
+  if colorType == 6 then
+    match row {
+      [] => acc,
+      r :: g :: b :: a :: rest => appendRowAsRgba(rest, colorType, a :: b :: g :: r :: acc),
+      _ => acc
+    }
+  else
+    match row {
+      [] => acc,
+      r :: g :: b :: rest => appendRowAsRgba(rest, colorType, 255 :: b :: g :: r :: acc),
+      _ => acc
+    }
+
+pure func unfilterAllRows(
+  rawArr: Array[int],
+  y: int,
+  h: int,
+  rowBytes: int,
+  bpp: int,
+  colorType: int,
+  prevRow: Array[int],
+  hasPrev: bool,
+  rgbaRevAcc: [int]
+) -> Result[list[int], RasterError] ! {} =
+  if y >= h then Ok(reverse(rgbaRevAcc))
+  else {
+    let stride = 1 + rowBytes;
+    let rowStart = y * stride;
+    let filterType = Array.get(rawArr, rowStart);
+    match unfilterRow(rawArr, rowStart + 1, rowBytes, bpp, filterType, prevRow, hasPrev, 0, []) {
+      Err(e) => Err(e),
+      Ok(unfiltered) => {
+        let nextPrev = Array.fromList(unfiltered);
+        let nextAcc = appendRowAsRgba(unfiltered, colorType, rgbaRevAcc);
+        unfilterAllRows(rawArr, y + 1, h, rowBytes, bpp, colorType, nextPrev, true, nextAcc)
+      }
+    }
+  }
+
+type PngMeta = { width: int, height: int, colorType: int, hasIhdr: bool }
+
+pure func parseIhdr(data: bytes) -> Result[PngMeta, RasterError] ! {} =
+  if Bytes.length(data) != 13 then Err(InvalidHeader("IHDR length must be 13 bytes"))
+  else
+    match (Bytes.readU32BE(data, 0), Bytes.readU32BE(data, 4), Bytes.byteAt(data, 8), Bytes.byteAt(data, 9), Bytes.byteAt(data, 10), Bytes.byteAt(data, 11), Bytes.byteAt(data, 12)) {
+      (Some(w), Some(h), Some(bitDepth), Some(colorType), Some(comp), Some(filt), Some(interlace)) =>
+        if w <= 0 || h <= 0 then Err(InvalidDimensions(w, h))
+        else if bitDepth != 8 then Err(UnsupportedFormat("only 8-bit PNG supported, got ${show(bitDepth)}"))
+        else if colorType != 6 && colorType != 2 then Err(UnsupportedFormat("only PNG color types 2 (RGB) and 6 (RGBA) supported, got ${show(colorType)}"))
+        else if comp != 0 then Err(UnsupportedFormat("unsupported PNG compression method ${show(comp)}"))
+        else if filt != 0 then Err(UnsupportedFormat("unsupported PNG filter method ${show(filt)}"))
+        else if interlace != 0 then Err(UnsupportedFormat("interlaced PNG is not supported"))
+        else Ok({ width: w, height: h, colorType: colorType, hasIhdr: true }),
+      _ => Err(InvalidHeader("incomplete IHDR fields"))
+    }
+
+pure func parseChunks(data: bytes, pos: int, len: int, meta: PngMeta, idatRev: [bytes]) -> Result[(PngMeta, [bytes]), RasterError] ! {} =
+  if pos + 8 > len then Err(TruncatedData("unexpected EOF reading PNG chunk header"))
+  else
+    match Bytes.readU32BE(data, pos) {
+      None => Err(TruncatedData("cannot read PNG chunk length")),
+      Some(chunkLen) => {
+        let dataStart = pos + 8;
+        let crcStart = dataStart + chunkLen;
+        let nextPos = crcStart + 4;
+        if nextPos > len then Err(TruncatedData("PNG chunk extends past end of file"))
+        else
+          match (Bytes.sliceLen(data, pos + 4, 4), Bytes.sliceLen(data, pos + 4, 4 + chunkLen), Bytes.sliceLen(data, dataStart, chunkLen), Bytes.readU32BE(data, crcStart)) {
+            (Some(typeBytes), Some(typeAndData), Some(chunkData), Some(expectedCrc)) => {
+              let chunkName = Bytes.toString(typeBytes);
+              let actualCrc = crc32(typeAndData);
+              if actualCrc != expectedCrc then Err(CrcMismatch(chunkName))
+              else
+                match chunkName {
+                  "IHDR" =>
+                    if meta.hasIhdr then Err(InvalidHeader("duplicate IHDR chunk"))
+                    else
+                      match parseIhdr(chunkData) {
+                        Ok(m) => parseChunks(data, nextPos, len, m, idatRev),
+                        Err(e) => Err(e)
+                      },
+                  "IDAT" =>
+                    if !meta.hasIhdr then Err(InvalidHeader("IDAT encountered before IHDR"))
+                    else parseChunks(data, nextPos, len, meta, chunkData :: idatRev),
+                  "IEND" =>
+                    if !meta.hasIhdr then Err(InvalidHeader("missing IHDR chunk"))
+                    else Ok((meta, reverse(idatRev))),
+                  _ => parseChunks(data, nextPos, len, meta, idatRev)
+                }
+            },
+            _ => Err(TruncatedData("failed to slice PNG chunk"))
+          }
+      }
+    }
+
+export pure func decodePng(data: bytes) -> Result[Image, RasterError] ! {}
+ensures { match result { Ok(img) => img.width > 0 && img.height > 0 && Array.length(img.rgba) == img.width * img.height * 4, Err(_) => true } }
+{
+  let len = Bytes.length(data);
+  if len < 8 then Err(InvalidSignature)
+  else
+    match Bytes.sliceLen(data, 0, 8) {
+      Some(sig) =>
+        if Bytes.toHex(sig) != Bytes.toHex(pngSignature()) then Err(InvalidSignature)
+        else {
+          let initMeta = { width: 0, height: 0, colorType: 6, hasIhdr: false };
+          match parseChunks(data, 8, len, initMeta, []) {
+            Err(e) => Err(e),
+            Ok((meta, idatChunks)) =>
+              match idatChunks {
+                [] => Err(InvalidHeader("PNG missing IDAT chunk")),
+                _ => {
+                  let zbytes = Bytes.concatList(idatChunks);
+                  match zlibDecompressBytes(zbytes) {
+                    Err(msg) => Err(CompressionError(msg)),
+                    Ok(rawBytes) => {
+                      let bpp = if meta.colorType == 6 then 4 else 3;
+                      let rowBytes = meta.width * bpp;
+                      let expectedLen = meta.height * (1 + rowBytes);
+                      if Bytes.length(rawBytes) != expectedLen then
+                        Err(TruncatedData("decompressed scanline size mismatch: expected ${show(expectedLen)}, got ${show(Bytes.length(rawBytes))}"))
+                      else {
+                        let rawArr = Array.fromList(Bytes.toInts(rawBytes));
+                        let emptyPrev = Array.empty();
+                        match unfilterAllRows(rawArr, 0, meta.height, rowBytes, bpp, meta.colorType, emptyPrev, false, []) {
+                          Ok(rgbaList) => Ok({ width: meta.width, height: meta.height, rgba: Array.fromList(rgbaList) }),
+                          Err(e) => Err(e)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+          }
+        },
+      None => Err(InvalidSignature)
+    }
+}

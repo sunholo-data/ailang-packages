@@ -1,0 +1,261 @@
+-- Pure canonical MessagePack binary encoder and strict decoder built on Core-3 std/bytes.
+module sunholo/msgpack/codec
+
+import std/bytes as Bytes
+import std/list (length as listLen, reverse)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (length as strLen)
+import ./types (MsgPackValue, MpNil, MpBool, MpInt, MpFloat, MpStr, MpBin, MpArray, MpMap, MsgPackError, UnexpectedEof, NeverUsedByte, UnsupportedTag, IntegerOverflow, TrailingBytes, InvalidHex, DepthLimitExceeded)
+
+pure func defaultMaxDepth() -> int ! {} = 64
+
+pure func encodeInt(n: int) -> bytes ! {}
+ensures { Bytes.length(result) >= 1 && Bytes.length(result) <= 9 }
+{
+  if n >= 0 then
+    if n <= 127 then Bytes.fromInts([n])
+    else if n <= 255 then Bytes.fromInts([0xcc, n])
+    else if n <= 65535 then Bytes.concat(Bytes.fromInts([0xcd]), Bytes.writeU16BE(n))
+    else if n <= 4294967295 then Bytes.concat(Bytes.fromInts([0xce]), Bytes.writeU32BE(n))
+    else Bytes.concat(Bytes.fromInts([0xcf]), Bytes.writeI64BE(n))
+  else
+    if n >= -32 then Bytes.fromInts([n + 256])
+    else if n >= -128 then Bytes.fromInts([0xd0, n + 256])
+    else if n >= -32768 then Bytes.concat(Bytes.fromInts([0xd1]), Bytes.writeU16BE(n + 65536))
+    else if n >= -2147483648 then Bytes.concat(Bytes.fromInts([0xd2]), Bytes.writeI32BE(n))
+    else Bytes.concat(Bytes.fromInts([0xd3]), Bytes.writeI64BE(n))
+}
+
+pure func encodeStr(s: string) -> bytes ! {}
+ensures { Bytes.length(result) >= 1 }
+{
+  let sb = Bytes.fromString(s);
+  let n = Bytes.length(sb);
+  if n <= 31 then Bytes.concat(Bytes.fromInts([0xa0 + n]), sb)
+  else if n <= 255 then Bytes.concat(Bytes.fromInts([0xd9, n]), sb)
+  else if n <= 65535 then Bytes.concatList([Bytes.fromInts([0xda]), Bytes.writeU16BE(n), sb])
+  else Bytes.concatList([Bytes.fromInts([0xdb]), Bytes.writeU32BE(n), sb])
+}
+
+pure func encodeBin(b: bytes) -> bytes ! {}
+ensures { Bytes.length(result) >= Bytes.length(b) + 2 }
+{
+  let n = Bytes.length(b);
+  if n <= 255 then Bytes.concat(Bytes.fromInts([0xc4, n]), b)
+  else if n <= 65535 then Bytes.concatList([Bytes.fromInts([0xc5]), Bytes.writeU16BE(n), b])
+  else Bytes.concatList([Bytes.fromInts([0xc6]), Bytes.writeU32BE(n), b])
+}
+
+pure func encodeArrayItems(xs: [MsgPackValue], acc: [bytes]) -> [bytes] ! {} =
+  match xs {
+    [] => reverse(acc),
+    x :: rest => encodeArrayItems(rest, encode(x) :: acc)
+  }
+
+pure func encodeMapItems(xs: [(MsgPackValue, MsgPackValue)], acc: [bytes]) -> [bytes] ! {} =
+  match xs {
+    [] => reverse(acc),
+    (k, v) :: rest => encodeMapItems(rest, encode(v) :: encode(k) :: acc)
+  }
+
+export pure func encode(v: MsgPackValue) -> bytes ! {}
+ensures { Bytes.length(result) >= 1 }
+{
+  match v {
+    MpNil => Bytes.fromInts([0xc0]),
+    MpBool(false) => Bytes.fromInts([0xc2]),
+    MpBool(true) => Bytes.fromInts([0xc3]),
+    MpInt(n) => encodeInt(n),
+    MpFloat(x) => Bytes.concat(Bytes.fromInts([0xcb]), Bytes.writeF64BE(x)),
+    MpStr(s) => encodeStr(s),
+    MpBin(b) => encodeBin(b),
+    MpArray(xs) => {
+      let n = listLen(xs);
+      let hdr =
+        if n <= 15 then Bytes.fromInts([0x90 + n])
+        else if n <= 65535 then Bytes.concat(Bytes.fromInts([0xdc]), Bytes.writeU16BE(n))
+        else Bytes.concat(Bytes.fromInts([0xdd]), Bytes.writeU32BE(n));
+      Bytes.concatList(hdr :: encodeArrayItems(xs, []))
+    },
+    MpMap(entries) => {
+      let n = listLen(entries);
+      let hdr =
+        if n <= 15 then Bytes.fromInts([0x80 + n])
+        else if n <= 65535 then Bytes.concat(Bytes.fromInts([0xde]), Bytes.writeU16BE(n))
+        else Bytes.concat(Bytes.fromInts([0xdf]), Bytes.writeU32BE(n));
+      Bytes.concatList(hdr :: encodeMapItems(entries, []))
+    }
+  }
+}
+
+pure func readU8(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.byteAt(b, off) {
+    Some(v) => Ok((v, off + 1)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readI8(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.byteAt(b, off) {
+    Some(v) => Ok((if v >= 128 then v - 256 else v, off + 1)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readU16(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.readU16BE(b, off) {
+    Some(v) => Ok((v, off + 2)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readI16(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.readU16BE(b, off) {
+    Some(v) => Ok((if v >= 32768 then v - 65536 else v, off + 2)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readU32(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.readU32BE(b, off) {
+    Some(v) => Ok((v, off + 4)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readI32(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.readI32BE(b, off) {
+    Some(v) => Ok((v, off + 4)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readI64(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.readI64BE(b, off) {
+    Some(v) => Ok((v, off + 8)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readU64Signed(b: bytes, off: int) -> Result[(int, int), MsgPackError] ! {} =
+  match Bytes.readI64BE(b, off) {
+    Some(v) => if v >= 0 then Ok((v, off + 8)) else Err(IntegerOverflow(off)),
+    None => Err(UnexpectedEof(off))
+  }
+
+pure func readSlice(b: bytes, off: int, len: int) -> Result[(bytes, int), MsgPackError] ! {} =
+  if len < 0 || off < 0 || off + len > Bytes.length(b) then Err(UnexpectedEof(off))
+  else
+    match Bytes.sliceLen(b, off, len) {
+      Some(s) => Ok((s, off + len)),
+      None => Err(UnexpectedEof(off))
+    }
+
+pure func decodeStrBytes(b: bytes, off: int, len: int) -> Result[(MsgPackValue, int), MsgPackError] ! {} =
+  match readSlice(b, off, len) {
+    Ok((s, next)) => Ok((MpStr(Bytes.toString(s)), next)),
+    Err(e) => Err(e)
+  }
+
+pure func decodeBinBytes(b: bytes, off: int, len: int) -> Result[(MsgPackValue, int), MsgPackError] ! {} =
+  match readSlice(b, off, len) {
+    Ok((s, next)) => Ok((MpBin(s), next)),
+    Err(e) => Err(e)
+  }
+
+pure func decodeArrayN(b: bytes, off: int, remaining: int, depth: int, acc: [MsgPackValue]) -> Result[(MsgPackValue, int), MsgPackError] ! {} =
+  if remaining <= 0 then Ok((MpArray(reverse(acc)), off))
+  else
+    match decodeLoop(b, off, depth) {
+      Ok((v, next)) => decodeArrayN(b, next, remaining - 1, depth, v :: acc),
+      Err(e) => Err(e)
+    }
+
+pure func decodeMapN(b: bytes, off: int, remaining: int, depth: int, acc: [(MsgPackValue, MsgPackValue)]) -> Result[(MsgPackValue, int), MsgPackError] ! {} =
+  if remaining <= 0 then Ok((MpMap(reverse(acc)), off))
+  else
+    match decodeLoop(b, off, depth) {
+      Ok((k, nextK)) =>
+        match decodeLoop(b, nextK, depth) {
+          Ok((v, nextV)) => decodeMapN(b, nextV, remaining - 1, depth, (k, v) :: acc),
+          Err(e) => Err(e)
+        },
+      Err(e) => Err(e)
+    }
+
+pure func decodeLoop(b: bytes, off: int, depth: int) -> Result[(MsgPackValue, int), MsgPackError] ! {} =
+  if depth <= 0 then Err(DepthLimitExceeded(off))
+  else
+    match Bytes.byteAt(b, off) {
+      None => Err(UnexpectedEof(off)),
+      Some(tag) => {
+        let p = off + 1;
+        if tag <= 0x7f then Ok((MpInt(tag), p))
+        else if tag >= 0xe0 then Ok((MpInt(tag - 256), p))
+        else if tag >= 0xa0 && tag <= 0xbf then decodeStrBytes(b, p, tag - 0xa0)
+        else if tag >= 0x90 && tag <= 0x9f then decodeArrayN(b, p, tag - 0x90, depth - 1, [])
+        else if tag >= 0x80 && tag <= 0x8f then decodeMapN(b, p, tag - 0x80, depth - 1, [])
+        else
+          match tag {
+            0xc0 => Ok((MpNil, p)),
+            0xc1 => Err(NeverUsedByte(off)),
+            0xc2 => Ok((MpBool(false), p)),
+            0xc3 => Ok((MpBool(true), p)),
+            0xc4 => match readU8(b, p) { Ok((n, p2)) => decodeBinBytes(b, p2, n), Err(e) => Err(e) },
+            0xc5 => match readU16(b, p) { Ok((n, p2)) => decodeBinBytes(b, p2, n), Err(e) => Err(e) },
+            0xc6 => match readU32(b, p) { Ok((n, p2)) => decodeBinBytes(b, p2, n), Err(e) => Err(e) },
+            0xca => match Bytes.readF32BE(b, p) { Some(x) => Ok((MpFloat(x), p + 4)), None => Err(UnexpectedEof(p)) },
+            0xcb => match Bytes.readF64BE(b, p) { Some(x) => Ok((MpFloat(x), p + 8)), None => Err(UnexpectedEof(p)) },
+            0xcc => match readU8(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xcd => match readU16(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xce => match readU32(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xcf => match readU64Signed(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xd0 => match readI8(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xd1 => match readI16(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xd2 => match readI32(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xd3 => match readI64(b, p) { Ok((n, p2)) => Ok((MpInt(n), p2)), Err(e) => Err(e) },
+            0xd9 => match readU8(b, p) { Ok((n, p2)) => decodeStrBytes(b, p2, n), Err(e) => Err(e) },
+            0xda => match readU16(b, p) { Ok((n, p2)) => decodeStrBytes(b, p2, n), Err(e) => Err(e) },
+            0xdb => match readU32(b, p) { Ok((n, p2)) => decodeStrBytes(b, p2, n), Err(e) => Err(e) },
+            0xdc => match readU16(b, p) { Ok((n, p2)) => decodeArrayN(b, p2, n, depth - 1, []), Err(e) => Err(e) },
+            0xdd => match readU32(b, p) { Ok((n, p2)) => decodeArrayN(b, p2, n, depth - 1, []), Err(e) => Err(e) },
+            0xde => match readU16(b, p) { Ok((n, p2)) => decodeMapN(b, p2, n, depth - 1, []), Err(e) => Err(e) },
+            0xdf => match readU32(b, p) { Ok((n, p2)) => decodeMapN(b, p2, n, depth - 1, []), Err(e) => Err(e) },
+            _ => Err(UnsupportedTag(tag))
+          }
+      }
+    }
+
+export pure func decodeWithMaxDepth(b: bytes, offset: int, maxDepth: int) -> Result[(MsgPackValue, int), MsgPackError] ! {}
+requires { offset >= 0 && maxDepth >= 1 }
+ensures { match result { Ok((_, next)) => next > offset && next <= Bytes.length(b), Err(_) => true } }
+{
+  decodeLoop(b, offset, maxDepth)
+}
+
+export pure func decodeAt(b: bytes, offset: int) -> Result[(MsgPackValue, int), MsgPackError] ! {}
+requires { offset >= 0 }
+ensures { match result { Ok((_, next)) => next > offset && next <= Bytes.length(b), Err(_) => true } }
+{
+  decodeLoop(b, offset, defaultMaxDepth())
+}
+
+export pure func decode(b: bytes) -> Result[MsgPackValue, MsgPackError] ! {}
+ensures { Bytes.length(b) > 0 || match result { Err(UnexpectedEof(0)) => true, _ => false } }
+{
+  match decodeLoop(b, 0, defaultMaxDepth()) {
+    Ok((v, next)) =>
+      if next == Bytes.length(b) then Ok(v)
+      else Err(TrailingBytes(Bytes.length(b) - next)),
+    Err(e) => Err(e)
+  }
+}
+
+export pure func toHex(v: MsgPackValue) -> string ! {}
+ensures { strLen(result) >= 2 && strLen(result) % 2 == 0 }
+{
+  Bytes.toHex(encode(v))
+}
+
+export pure func fromHex(s: string) -> Result[MsgPackValue, MsgPackError] ! {}
+ensures { strLen(s) > 0 || match result { Err(_) => true, Ok(_) => false } }
+{
+  match Bytes.fromHex(s) {
+    Ok(b) => decode(b),
+    Err(msg) => Err(InvalidHex(msg))
+  }
+}

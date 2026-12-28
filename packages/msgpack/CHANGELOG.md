@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.1.0
+
+- Initial Layer 2 pure binary codec release (`[effects] max = []`, zero external package dependencies).
+- `sunholo/msgpack/types`: `MsgPackValue` ADT (`MpNil`, `MpBool`, `MpInt`, `MpFloat`, `MpStr`, `MpBin`, `MpArray`, `MpMap`), `MsgPackError` ADT, `errorMessage`, `valueEquals`, `typeTag`.
+- `sunholo/msgpack/codec`: canonical shortest-form `encode(v: MsgPackValue) -> bytes`, strict `decode(b: bytes) -> Result[MsgPackValue, MsgPackError]`, offset-based `decodeAt`, and hex convenience helpers `toHex`/`fromHex`.
+- Supports positive/negative fixint, `uint8`/`uint16`/`uint32`/`uint64` (within signed 64-bit range), `int8`/`int16`/`int32`/`int64`, `float64` (plus `float32` decode), `fixstr`/`str8`/`str16`/`str32`, `bin8`/`bin16`/`bin32`, `fixarray`/`array16`/`array32`, `fixmap`/`map16`/`map32`, `nil`, and `bool`.
+- Frozen official MessagePack hex oracle vectors and round-trip property tests.

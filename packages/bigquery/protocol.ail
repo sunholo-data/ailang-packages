@@ -1,0 +1,561 @@
+-- sunholo/bigquery/protocol — Pure BigQuery REST v2 request builders and typed JSON decoders.
+module sunholo/bigquery/protocol
+
+import std/json (
+  Json, JBool, JNull,
+  asArray, get, getArray, getBool, getInt, getObject, getString,
+  ja, jint, jo, js, kv
+)
+import std/list (all, enumerate, length as listLength, map)
+import std/net (urlEncode)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAt, concat, floatToStr, intToStr, length, startsWith, stringToInt)
+import pkg/sunholo/http_helpers/request (HttpRequestOptions, defaultRequest, withBearer, withJsonBody, withQuery)
+import pkg/sunholo/http_helpers/response (HttpError, formatHttpError)
+import pkg/sunholo/sql_builder/sql (
+  Postgres, SelectQuery, SqlParam, PNull, PBool, PInt, PFloat, PText, buildSelect
+)
+
+-- BigQuery REST v2 connection configuration.
+export type BqConfig = {
+  projectId: string,
+  accessToken: string,
+  baseUrl: string,
+  timeoutMs: int
+} deriving (Eq)
+
+-- Single field entry in a BigQuery TableSchema.
+export type BqField = {
+  name: string,
+  fieldType: string,
+  mode: string
+} deriving (Eq)
+
+-- BigQuery TableSchema wrapper.
+export type BqSchema = {
+  fields: [BqField]
+} deriving (Eq)
+
+-- Single cell value inside a BigQuery TableRow.
+export type BqCell =
+  | BqNull
+  | BqString(string)
+  | BqNested(Json)
+  deriving (Eq)
+
+-- BigQuery TableRow (`{ f: [{ v: ... }] }`).
+export type BqRow = {
+  cells: [BqCell]
+} deriving (Eq)
+
+-- Named BigQuery Standard SQL query parameter.
+export type QueryParameter = {
+  name: string,
+  paramType: string,
+  value: SqlParam
+} deriving (Eq)
+
+-- Payload model for bigquery.jobs.query.
+export type QueryRequest = {
+  query: string,
+  useLegacySql: bool,
+  maxResults: Option[int],
+  timeoutMs: Option[int],
+  location: Option[string],
+  params: [QueryParameter]
+} deriving (Eq)
+
+-- BigQuery job reference metadata.
+export type JobReference = {
+  projectId: string,
+  jobId: string,
+  location: Option[string]
+} deriving (Eq)
+
+-- Decoded response for jobs.query and jobs.getQueryResults.
+export type QueryResponse = {
+  jobReference: Option[JobReference],
+  jobComplete: bool,
+  schema: BqSchema,
+  rows: [BqRow],
+  totalRows: Option[int],
+  pageToken: Option[string],
+  totalBytesProcessed: Option[string]
+} deriving (Eq)
+
+-- Summary entry from datasets.list.
+export type DatasetSummary = {
+  id: string,
+  projectId: string,
+  datasetId: string,
+  location: Option[string]
+} deriving (Eq)
+
+-- Decoded response for datasets.list.
+export type DatasetListResponse = {
+  datasets: [DatasetSummary],
+  nextPageToken: Option[string]
+} deriving (Eq)
+
+-- Decoded metadata from tables.get.
+export type TableInfo = {
+  id: string,
+  projectId: string,
+  datasetId: string,
+  tableId: string,
+  numRows: Option[string],
+  numBytes: Option[string],
+  schema: BqSchema
+} deriving (Eq)
+
+-- Structured error type for BigQuery operations.
+export type BqError =
+  | BqHttp(HttpError)
+  | BqDecodeError(string)
+  | BqInvalidInput(string)
+  | BqApiError(string, string)
+  deriving (Eq)
+
+-- ── Config & Query Constructors ─────────────────────────────────────────────
+
+-- Create default BigQuery REST v2 config pointing at bigquery.googleapis.com.
+export pure func defaultConfig(projectId: string, accessToken: string) -> BqConfig ! {}
+requires { projectId != "" }
+ensures { result.projectId == projectId && result.baseUrl == "https://bigquery.googleapis.com/bigquery/v2" && result.timeoutMs == 30000 } =
+  {
+    projectId: projectId,
+    accessToken: accessToken,
+    baseUrl: "https://bigquery.googleapis.com/bigquery/v2",
+    timeoutMs: 30000
+  }
+
+-- Create a Standard SQL QueryRequest with no parameters or limits.
+export pure func defaultQueryRequest(sql: string) -> QueryRequest ! {}
+requires { sql != "" }
+ensures { result.query == sql && (not result.useLegacySql) && result.params == [] } =
+  {
+    query: sql,
+    useLegacySql: false,
+    maxResults: None,
+    timeoutMs: None,
+    location: None,
+    params: []
+  }
+
+pure func bqTypeOf(p: SqlParam) -> string =
+  match p {
+    PNull => "STRING",
+    PBool(_) => "BOOL",
+    PInt(_) => "INT64",
+    PFloat(_) => "FLOAT64",
+    PText(_) => "STRING"
+  }
+
+pure func paramValueJson(p: SqlParam) -> Json =
+  match p {
+    PNull => JNull,
+    PBool(b) => js(if b then "true" else "false"),
+    PInt(n) => js(intToStr(n)),
+    PFloat(f) => js(floatToStr(f)),
+    PText(s) => js(s)
+  }
+
+pure func isDigitChar(ch: string) -> bool =
+  ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" ||
+  ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+
+pure func takeDigitsEnd(s: string, len: int, idx: int) -> int =
+  if idx < len && isDigitChar(charAt(s, idx))
+  then takeDigitsEnd(s, len, idx + 1)
+  else idx
+
+pure func collectDigits(s: string, idx: int, endIdx: int, acc: [string]) -> string =
+  if idx >= endIdx then concat(reverseStrings(acc, []))
+  else collectDigits(s, idx + 1, endIdx, charAt(s, idx) :: acc)
+
+pure func reverseStrings(xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseStrings(rest, x :: acc)
+  }
+
+-- Rewrite Postgres-style $1, $2 placeholders outside quotes into BigQuery named @p1, @p2 params.
+pure func rewriteDollarParams(sql: string, len: int, idx: int, mode: int, acc: [string]) -> string =
+  if idx >= len then concat(reverseStrings(acc, []))
+  else
+    let ch = charAt(sql, idx) in
+    if mode == 1 then
+      if ch == "'" then
+        if idx + 1 < len && charAt(sql, idx + 1) == "'"
+        then rewriteDollarParams(sql, len, idx + 2, 1, "''" :: acc)
+        else rewriteDollarParams(sql, len, idx + 1, 0, "'" :: acc)
+      else rewriteDollarParams(sql, len, idx + 1, 1, ch :: acc)
+    else if mode == 2 then
+      if ch == "\"" then
+        if idx + 1 < len && charAt(sql, idx + 1) == "\""
+        then rewriteDollarParams(sql, len, idx + 2, 2, "\"\"" :: acc)
+        else rewriteDollarParams(sql, len, idx + 1, 0, "\"" :: acc)
+      else rewriteDollarParams(sql, len, idx + 1, 2, ch :: acc)
+    else if ch == "'" then
+      rewriteDollarParams(sql, len, idx + 1, 1, "'" :: acc)
+    else if ch == "\"" then
+      rewriteDollarParams(sql, len, idx + 1, 2, "\"" :: acc)
+    else if ch == "$" && idx + 1 < len && isDigitChar(charAt(sql, idx + 1)) then
+      let endIdx = takeDigitsEnd(sql, len, idx + 1) in
+      let numStr = collectDigits(sql, idx + 1, endIdx, []) in
+      rewriteDollarParams(sql, len, endIdx, 0, "@p${numStr}" :: acc)
+    else
+      rewriteDollarParams(sql, len, idx + 1, 0, ch :: acc)
+
+-- Convert a sql_builder SelectQuery into a BigQuery Standard SQL QueryRequest with named parameters.
+export pure func buildSqlQueryRequest(q: SelectQuery) -> Result[QueryRequest, BqError] ! {}
+requires { q.fromTable != "" }
+ensures { match result { Ok(qr) => (not qr.useLegacySql) && length(qr.query) > 0, Err(_) => true } } =
+  let built = buildSelect(Postgres, q) in
+  let rewritten = rewriteDollarParams(built.sql, length(built.sql), 0, 0, []) in
+  let namedParams = map(\(idx, p). {
+    name: "p${intToStr(idx + 1)}",
+    paramType: bqTypeOf(p),
+    value: p
+  }, enumerate(built.params)) in
+  Ok({
+    query: rewritten,
+    useLegacySql: false,
+    maxResults: None,
+    timeoutMs: None,
+    location: None,
+    params: namedParams
+  })
+
+-- ── Pure HTTP Request Builders ──────────────────────────────────────────────
+
+pure func encodeQueryParam(qp: QueryParameter) -> Json =
+  jo([
+    kv("name", js(qp.name)),
+    kv("parameterType", jo([kv("type", js(qp.paramType))])),
+    kv("parameterValue", jo([kv("value", paramValueJson(qp.value))]))
+  ])
+
+pure func encodeQueryRequestBody(qreq: QueryRequest) -> Json =
+  let base = [
+    kv("query", js(qreq.query)),
+    kv("useLegacySql", JBool(qreq.useLegacySql))
+  ] in
+  let withMax = match qreq.maxResults { Some(n) => base ++ [kv("maxResults", jint(n))], None => base } in
+  let withTimeout = match qreq.timeoutMs { Some(n) => withMax ++ [kv("timeoutMs", jint(n))], None => withMax } in
+  let withLoc = match qreq.location { Some(loc) => withTimeout ++ [kv("location", js(loc))], None => withTimeout } in
+  let full = match qreq.params {
+    [] => withLoc,
+    ps => withLoc ++ [
+      kv("parameterMode", js("NAMED")),
+      kv("queryParameters", ja(map(encodeQueryParam, ps)))
+    ]
+  } in
+  jo(full)
+
+pure func optQuery(req: HttpRequestOptions, name: string, opt: Option[string]) -> HttpRequestOptions =
+  match opt {
+    Some(v) => if v == "" then req else withQuery(req, name, v),
+    None => req
+  }
+
+pure func optIntQuery(req: HttpRequestOptions, name: string, opt: Option[int]) -> HttpRequestOptions =
+  match opt {
+    Some(n) => withQuery(req, name, intToStr(n)),
+    None => req
+  }
+
+-- Build HttpRequestOptions for BigQuery REST v2 jobs.query.
+export pure func buildJobsQueryHttp(cfg: BqConfig, qreq: QueryRequest) -> HttpRequestOptions ! {}
+requires { cfg.projectId != "" && cfg.baseUrl != "" && cfg.timeoutMs >= 0 && qreq.query != "" }
+ensures { result.method == "POST" && startsWith(result.url, cfg.baseUrl) } =
+  let url = "${cfg.baseUrl}/projects/${urlEncode(cfg.projectId)}/queries" in
+  let base = { defaultRequest() | method: "POST", url: url, timeoutMs: cfg.timeoutMs } in
+  withJsonBody(withBearer(base, cfg.accessToken), encodeQueryRequestBody(qreq))
+
+-- Build HttpRequestOptions for BigQuery REST v2 jobs.getQueryResults.
+export pure func buildGetQueryResultsHttp(
+  cfg: BqConfig,
+  jobId: string,
+  location: Option[string],
+  maxResults: Option[int],
+  pageToken: Option[string]
+) -> HttpRequestOptions ! {}
+requires { cfg.projectId != "" && cfg.baseUrl != "" && cfg.timeoutMs >= 0 && jobId != "" }
+ensures { result.method == "GET" && startsWith(result.url, cfg.baseUrl) } =
+  let url = "${cfg.baseUrl}/projects/${urlEncode(cfg.projectId)}/queries/${urlEncode(jobId)}" in
+  let r0 = withBearer({ defaultRequest() | method: "GET", url: url, timeoutMs: cfg.timeoutMs }, cfg.accessToken) in
+  let r1 = optQuery(r0, "location", location) in
+  let r2 = optIntQuery(r1, "maxResults", maxResults) in
+  optQuery(r2, "pageToken", pageToken)
+
+-- Build HttpRequestOptions for BigQuery REST v2 datasets.list.
+export pure func buildDatasetsListHttp(
+  cfg: BqConfig,
+  maxResults: Option[int],
+  pageToken: Option[string]
+) -> HttpRequestOptions ! {}
+requires { cfg.projectId != "" && cfg.baseUrl != "" && cfg.timeoutMs >= 0 }
+ensures { result.method == "GET" && startsWith(result.url, cfg.baseUrl) } =
+  let url = "${cfg.baseUrl}/projects/${urlEncode(cfg.projectId)}/datasets" in
+  let r0 = withBearer({ defaultRequest() | method: "GET", url: url, timeoutMs: cfg.timeoutMs }, cfg.accessToken) in
+  let r1 = optIntQuery(r0, "maxResults", maxResults) in
+  optQuery(r1, "pageToken", pageToken)
+
+-- Build HttpRequestOptions for BigQuery REST v2 tables.get.
+export pure func buildTablesGetHttp(cfg: BqConfig, datasetId: string, tableId: string) -> HttpRequestOptions ! {}
+requires { cfg.projectId != "" && cfg.baseUrl != "" && cfg.timeoutMs >= 0 && datasetId != "" && tableId != "" }
+ensures { result.method == "GET" && startsWith(result.url, cfg.baseUrl) } =
+  let url = "${cfg.baseUrl}/projects/${urlEncode(cfg.projectId)}/datasets/${urlEncode(datasetId)}/tables/${urlEncode(tableId)}" in
+  withBearer({ defaultRequest() | method: "GET", url: url, timeoutMs: cfg.timeoutMs }, cfg.accessToken)
+
+-- ── Pure JSON Response Decoders ─────────────────────────────────────────────
+
+pure func parseApiError(j: Json) -> Option[BqError] =
+  match getObject(j, "error") {
+    None => None,
+    Some(errObj) =>
+      let status = match getString(errObj, "status") { Some(s) => s, None => "API_ERROR" } in
+      let msg = match getString(errObj, "message") { Some(m) => m, None => "unknown BigQuery API error" } in
+      Some(BqApiError(status, msg))
+  }
+
+pure func decodeField(j: Json) -> Result[BqField, BqError] =
+  match (getString(j, "name"), getString(j, "type")) {
+    (Some(name), Some(ft)) =>
+      if name == "" || ft == "" then Err(BqDecodeError("TableFieldSchema has empty 'name' or 'type'"))
+      else
+        let mode = match getString(j, "mode") { Some(m) => m, None => "NULLABLE" } in
+        Ok({ name: name, fieldType: ft, mode: mode }),
+    _ => Err(BqDecodeError("TableFieldSchema missing required 'name' or 'type'"))
+  }
+
+pure func decodeFields(xs: [Json], acc: [BqField]) -> Result[[BqField], BqError] =
+  match xs {
+    [] => Ok(reverseFields(acc, [])),
+    x :: rest =>
+      match decodeField(x) {
+        Err(e) => Err(e),
+        Ok(f) => decodeFields(rest, f :: acc)
+      }
+  }
+
+pure func reverseFields(xs: [BqField], acc: [BqField]) -> [BqField] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseFields(rest, x :: acc)
+  }
+
+-- Decode a BigQuery TableSchema JSON object (`{ "fields": [...] }`).
+@allow_empty_ok("BigQuery omits schema.fields for schemaless responses such as empty DML results")
+export pure func decodeSchema(j: Json) -> Result[BqSchema, BqError] ! {}
+ensures { match result { Ok(s) => all(\f. f.name != "" && f.fieldType != "", s.fields), Err(e) => length(formatBqError(e)) > 0 } } =
+  match getArray(j, "fields") {
+    None => Ok({ fields: [] }),
+    Some(items) =>
+      match decodeFields(items, []) {
+        Err(e) => Err(e),
+        Ok(fields) => Ok({ fields: fields })
+      }
+  }
+
+pure func decodeCellValue(v: Json) -> BqCell =
+  match v {
+    JNull => BqNull,
+    _ =>
+      match getString(jo([kv("v", v)]), "v") {
+        Some(s) => BqString(s),
+        None => BqNested(v)
+      }
+  }
+
+pure func decodeCells(xs: [Json], acc: [BqCell]) -> Result[[BqCell], BqError] =
+  match xs {
+    [] => Ok(reverseCells(acc, [])),
+    x :: rest =>
+      match get(x, "v") {
+        None => decodeCells(rest, BqNull :: acc),
+        Some(v) => decodeCells(rest, decodeCellValue(v) :: acc)
+      }
+  }
+
+pure func reverseCells(xs: [BqCell], acc: [BqCell]) -> [BqCell] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseCells(rest, x :: acc)
+  }
+
+-- Decode a BigQuery TableRow JSON object (`{ "f": [{ "v": ... }] }`).
+export pure func decodeRow(j: Json) -> Result[BqRow, BqError] ! {}
+ensures { match result { Ok(_) => true, Err(e) => length(formatBqError(e)) > 0 } } =
+  match getArray(j, "f") {
+    None => Err(BqDecodeError("TableRow missing 'f' cell array")),
+    Some(items) =>
+      match decodeCells(items, []) {
+        Err(e) => Err(e),
+        Ok(cells) => Ok({ cells: cells })
+      }
+  }
+
+pure func decodeRows(xs: [Json], acc: [BqRow]) -> Result[[BqRow], BqError] =
+  match xs {
+    [] => Ok(reverseRows(acc, [])),
+    x :: rest =>
+      match decodeRow(x) {
+        Err(e) => Err(e),
+        Ok(r) => decodeRows(rest, r :: acc)
+      }
+  }
+
+pure func reverseRows(xs: [BqRow], acc: [BqRow]) -> [BqRow] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseRows(rest, x :: acc)
+  }
+
+pure func decodeJobRef(j: Json) -> Option[JobReference] =
+  match getObject(j, "jobReference") {
+    None => None,
+    Some(jr) =>
+      match (getString(jr, "projectId"), getString(jr, "jobId")) {
+        (Some(pid), Some(jid)) =>
+          if jid == "" then None
+          else Some({ projectId: pid, jobId: jid, location: getString(jr, "location") }),
+        _ => None
+      }
+  }
+
+pure func decodeTotalRows(j: Json) -> Option[int] =
+  match getString(j, "totalRows") {
+    Some(s) => stringToInt(s),
+    None => getInt(j, "totalRows")
+  }
+
+-- Decode a BigQuery jobs.query or jobs.getQueryResults JSON response.
+@allow_empty_ok("BigQuery omits schema and rows when jobComplete is false or a query returns zero rows")
+export pure func decodeQueryResponse(j: Json) -> Result[QueryResponse, BqError] ! {}
+ensures { match result { Ok(qr) => match qr.jobReference { Some(jr) => jr.jobId != "", None => true }, Err(e) => length(formatBqError(e)) > 0 } } =
+  match parseApiError(j) {
+    Some(err) => Err(err),
+    None =>
+      let schemaRes = match getObject(j, "schema") {
+        None => Ok({ fields: [] }),
+        Some(sj) => decodeSchema(sj)
+      } in
+      match schemaRes {
+        Err(e) => Err(e),
+        Ok(schema) =>
+          let rowsRes = match getArray(j, "rows") {
+            None => Ok([]),
+            Some(rArr) => decodeRows(rArr, [])
+          } in
+          match rowsRes {
+            Err(e) => Err(e),
+            Ok(rows) =>
+              Ok({
+                jobReference: decodeJobRef(j),
+                jobComplete: match getBool(j, "jobComplete") { Some(b) => b, None => true },
+                schema: schema,
+                rows: rows,
+                totalRows: decodeTotalRows(j),
+                pageToken: getString(j, "pageToken"),
+                totalBytesProcessed: getString(j, "totalBytesProcessed")
+              })
+          }
+      }
+  }
+
+pure func decodeDatasetSummary(j: Json) -> Result[DatasetSummary, BqError] =
+  match getObject(j, "datasetReference") {
+    None => Err(BqDecodeError("dataset entry missing 'datasetReference'")),
+    Some(dr) =>
+      match (getString(dr, "projectId"), getString(dr, "datasetId")) {
+        (Some(pid), Some(did)) =>
+          if did == "" then Err(BqDecodeError("datasetReference has empty 'datasetId'"))
+          else
+            let id = match getString(j, "id") { Some(s) => s, None => "${pid}:${did}" } in
+            Ok({ id: id, projectId: pid, datasetId: did, location: getString(j, "location") }),
+        _ => Err(BqDecodeError("datasetReference missing 'projectId' or 'datasetId'"))
+      }
+  }
+
+pure func decodeDatasets(xs: [Json], acc: [DatasetSummary]) -> Result[[DatasetSummary], BqError] =
+  match xs {
+    [] => Ok(reverseDatasets(acc, [])),
+    x :: rest =>
+      match decodeDatasetSummary(x) {
+        Err(e) => Err(e),
+        Ok(d) => decodeDatasets(rest, d :: acc)
+      }
+  }
+
+pure func reverseDatasets(xs: [DatasetSummary], acc: [DatasetSummary]) -> [DatasetSummary] =
+  match xs {
+    [] => acc,
+    x :: rest => reverseDatasets(rest, x :: acc)
+  }
+
+-- Decode a BigQuery datasets.list JSON response.
+@allow_empty_ok("BigQuery omits the datasets array when a project has zero datasets")
+export pure func decodeDatasetListResponse(j: Json) -> Result[DatasetListResponse, BqError] ! {}
+ensures { match result { Ok(r) => all(\d. d.datasetId != "", r.datasets), Err(e) => length(formatBqError(e)) > 0 } } =
+  match parseApiError(j) {
+    Some(err) => Err(err),
+    None =>
+      let dsRes = match getArray(j, "datasets") {
+        None => Ok([]),
+        Some(arr) => decodeDatasets(arr, [])
+      } in
+      match dsRes {
+        Err(e) => Err(e),
+        Ok(ds) => Ok({ datasets: ds, nextPageToken: getString(j, "nextPageToken") })
+      }
+  }
+
+-- Decode a BigQuery tables.get JSON response.
+@allow_empty_ok("BigQuery omits schema on tables without an explicit schema (e.g. certain views/external tables)")
+export pure func decodeTableInfo(j: Json) -> Result[TableInfo, BqError] ! {}
+ensures { match result { Ok(t) => t.datasetId != "" && t.tableId != "", Err(_) => true } } =
+  match parseApiError(j) {
+    Some(err) => Err(err),
+    None =>
+      match getObject(j, "tableReference") {
+        None => Err(BqDecodeError("table response missing 'tableReference'")),
+        Some(tr) =>
+          match (getString(tr, "projectId"), getString(tr, "datasetId"), getString(tr, "tableId")) {
+            (Some(pid), Some(did), Some(tid)) =>
+              if did == "" || tid == "" then Err(BqDecodeError("empty datasetId or tableId in tableReference"))
+              else
+                let schemaRes = match getObject(j, "schema") {
+                  None => Ok({ fields: [] }),
+                  Some(sj) => decodeSchema(sj)
+                } in
+                match schemaRes {
+                  Err(e) => Err(e),
+                  Ok(schema) =>
+                    let id = match getString(j, "id") { Some(s) => s, None => "${pid}:${did}.${tid}" } in
+                    Ok({
+                      id: id,
+                      projectId: pid,
+                      datasetId: did,
+                      tableId: tid,
+                      numRows: getString(j, "numRows"),
+                      numBytes: getString(j, "numBytes"),
+                      schema: schema
+                    })
+                },
+            _ => Err(BqDecodeError("tableReference missing projectId/datasetId/tableId"))
+          }
+      }
+  }
+
+-- Format a BqError as a human-readable diagnostic message.
+export pure func formatBqError(err: BqError) -> string ! {}
+ensures { length(result) > 0 } =
+  match err {
+    BqHttp(he) => formatHttpError(he),
+    BqDecodeError(msg) => "BigQuery decode error: ${msg}",
+    BqInvalidInput(msg) => "BigQuery invalid input: ${msg}",
+    BqApiError(status, msg) => "BigQuery API error (${status}): ${msg}"
+  }
