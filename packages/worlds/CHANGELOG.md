@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.6.0
+
+A star's age gates the stages of life on its worlds (Stapledon's Voyage ledger
+D-193: "star age is a big factor"). Additive: every 0.5.0 export returns the
+same bits (`baseline` gains `standardNormalQuantile`, the same Acklam
+approximation `quantileOf` already used). A world at Earth's age or older keeps
+every 0.5.0 number exactly.
+
+New module `age`:
+
+- `msLifetimeYr(mSun)`: main-sequence lifetime from stellar models, Rushby,
+  Claire, Osborn & Watson 2013 (Astrobiology 13, 833) Table 3, log-log between
+  its knots (0.2 to 1.2 suns; 10.9 Gyr for the Sun), the end segment's power law
+  beyond them (Design above 1.2 suns). The textbook 10 Gyr M^-2.5 (Waltham 2017
+  eq. 14, "order-of-magnitude") is 27 % short at 0.8 suns.
+- `habitableYr(age, mSun)`: years of a habitable surface, min(age, tMS) less
+  `settleYr()` 0.163 Gyr (the Sun's 4,567.3 Myr, Connelly et al. 2012, less
+  Earth's oldest liquid water, 4,404 Myr, Wilde et al. 2001).
+- The gates, read against Earth's 4.404 Gyr (`earthHabitableYr`):
+  - life: Sandberg, Drexler & Ord 2018's rate model with its own time scaled,
+    1 - (1 - fLife)^(h/hE) (`lifeAt`); fast abiogenesis is plausible (Kipping
+    2020: a rapid rate is at least 2.8 times more likely);
+  - complex life and minds: the hard-steps law (Carter 1983; Watson 2008,
+    best guess n = 4; Snyder-Beattie et al. 2021, four transitions), cumulative
+    ((h - d)/(hE - d))^n after the oxygenation delay d = 1.974 Gyr (Earth's water
+    to the Great Oxidation's onset, 2.43 Ga: Gumsley et al. 2017; Bekker et al.
+    2004), n = 2 to complex life and 3 to minds (`complexGate`, `mindsGate`).
+    Complex life needs oxygen (Catling et al. 2005: oxygenation "could preclude
+    complex life on Earth-like planets orbiting short-lived stars").
+  - Capped at Earth's time: an older world is not credited with more (Design,
+    between the hard-steps law and Mills et al. 2025's "no hard steps").
+- `paramsAt(p, h)`: a world's own parameters; times and fTech unchanged, so
+  `history`, `epoch_statistics` and `propagate` take it as they are.
+- `AgeEstimate` (`AgeNormal(mean, below, above)`, `AgeRange(lo, hi)`,
+  `AgeUnknown`: the thin disc's ages, uniform over 10 Gyr), `ageNodes`,
+  `habitableNodes`, `paramsOver(p, nodes)` and `paramsKnowing(p, estimate, mSun)`:
+  a world whose age is uncertain as one parameter set whose epoch-0 shares are
+  exactly the mixture's (`stateShares` is linear in fLife, fLife fComplex and
+  fLife fMinds). `ageFactors(fLife, nodes)` and `paramsWith(p, factors)` are the
+  same split in two: the factors depend on fLife alone, so a caller holding
+  1,080 universes computes them once per life node. `ageQuantileYr(estimate,
+  mSun, u)` draws a hidden true age.
+- `propagate.complexEmergenceRate(p)`: the Complex -> PreTech hazard
+  `mixtureGroups` already used, exported for callers that prepare groups.
+- `lineageShare(fLife, nodes)`, `discLineageShare(fLife)`: the share of a
+  technological lineage's chance a population's ages leave, for a selection
+  setting's count. Over the thin disc: 0.597 (fLife to 0) to 0.604 (fLife 1).
+
+Check values (`age_test`, 14 tests): the Sun keeps every baseline fraction bit
+for bit; a 0.3 Gyr star has no complex life and no minds, and life at 3.1 %
+(fLife 0.632 at baseline); an F star of 1.6 suns near the end of its 2.6 Gyr
+main sequence has complex life at 3.6 % and minds at 0.7 % of the baseline's,
+and none before 2.1 Gyr; a 2-sun star never; nesting holds; life is the rate
+model with the time scaled; the mixture's shares equal `stateShares` of
+`paramsOver` to 1e-12; a young star turns the sampler's complex world microbial
+with the same uniforms; the factors reproduce `paramsOver`; the exported rate
+is `mixtureGroups`' for one universe.
+
 ## 0.5.0
 
 A mixture's prediction, prepared once and cheap for every world. Additive;
