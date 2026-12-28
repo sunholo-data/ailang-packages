@@ -1,0 +1,410 @@
+-- Pure ODE initial-value problem (IVP) solvers over Array[float]:
+-- forward Euler step, classical RK4 step & fixed-step solver,
+-- and adaptive Dormand-Prince 5(4) (DOPRI5) with FSAL reuse.
+module sunholo/ode/ivp
+
+import std/array (fromList, get as arrGet, length as arrLen)
+import std/list (reverse)
+import std/math (absFloat, intToFloat, isFinite, pow, sqrt)
+import std/result (Err, Ok, Result)
+
+export type OdeStopReason =
+  | Completed
+  | MaxStepsReached
+  | StepSizeUnderflow
+  | InvalidOdeConfig
+  | NonFiniteState
+  deriving (Eq)
+
+export type OdeConfig = {
+  rtol: float,
+  atol: float,
+  maxSteps: int,
+  hInit: float,
+  hMin: float,
+  hMax: float
+}
+
+export type OdeSolution = {
+  t: Array[float],
+  y: Array[Array[float]],
+  steps: int,
+  rejectedSteps: int,
+  success: bool,
+  reason: OdeStopReason
+}
+
+-- Default adaptive ODE solver configuration; override fields with `{ defaultOdeConfig() | rtol: 1e-9 }`.
+export pure func defaultOdeConfig() -> OdeConfig
+  ensures { result.rtol > 0.0 && result.atol > 0.0 && result.maxSteps > 0 && result.hInit > 0.0 && result.hMin > 0.0 && result.hMax >= result.hInit }
+{
+  {
+    rtol: 1e-6,
+    atol: 1e-9,
+    maxSteps: 10000,
+    hInit: 0.05,
+    hMin: 1e-12,
+    hMax: 1.0
+  }
+}
+
+-- Validate tolerances, step bounds, and maxSteps.
+export pure func isValidOdeConfig(cfg: OdeConfig) -> bool
+  ensures { result == (cfg.rtol > 0.0 && cfg.atol > 0.0 && cfg.maxSteps > 0 && cfg.hInit > 0.0 && cfg.hMin > 0.0 && cfg.hMax >= cfg.hMin) }
+{
+  cfg.rtol > 0.0 && cfg.atol > 0.0 && cfg.maxSteps > 0 && cfg.hInit > 0.0 && cfg.hMin > 0.0 && cfg.hMax >= cfg.hMin
+}
+
+-- Validate fixed step count for rk4Solve.
+export pure func isValidStepCount(steps: int) -> bool
+  ensures { result == (steps >= 1) }
+{
+  steps >= 1
+}
+
+-- ---------------------------------------------------------------------------
+-- Pure tail-recursive Array[float] linear-combination kernels
+-- ---------------------------------------------------------------------------
+
+pure func allFiniteLoop(a: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if !isFinite(arrGet(a, i)) then false
+  else allFiniteLoop(a, i + 1, n)
+
+pure func allFinite(a: Array[float]) -> bool =
+  allFiniteLoop(a, 0, arrLen(a))
+
+pure func addScaledLoop(y: Array[float], h: float, k: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else addScaledLoop(y, h, k, i - 1, (arrGet(y, i) + h * arrGet(k, i)) :: acc)
+
+pure func addScaled(y: Array[float], h: float, k: Array[float]) -> Array[float] =
+  fromList(addScaledLoop(y, h, k, arrLen(y) - 1, []))
+
+pure func rk4CombineLoop(
+  y: Array[float],
+  h6: float,
+  k1: Array[float],
+  k2: Array[float],
+  k3: Array[float],
+  k4: Array[float],
+  i: int,
+  acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = arrGet(y, i) + h6 * (arrGet(k1, i) + 2.0 * arrGet(k2, i) + 2.0 * arrGet(k3, i) + arrGet(k4, i))
+    rk4CombineLoop(y, h6, k1, k2, k3, k4, i - 1, v :: acc)
+  }
+
+pure func lc2Loop(
+  y: Array[float], h: float,
+  c1: float, k1: Array[float],
+  c2: float, k2: Array[float],
+  i: int, acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = arrGet(y, i) + h * (c1 * arrGet(k1, i) + c2 * arrGet(k2, i))
+    lc2Loop(y, h, c1, k1, c2, k2, i - 1, v :: acc)
+  }
+
+pure func lc3Loop(
+  y: Array[float], h: float,
+  c1: float, k1: Array[float],
+  c2: float, k2: Array[float],
+  c3: float, k3: Array[float],
+  i: int, acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = arrGet(y, i) + h * (c1 * arrGet(k1, i) + c2 * arrGet(k2, i) + c3 * arrGet(k3, i))
+    lc3Loop(y, h, c1, k1, c2, k2, c3, k3, i - 1, v :: acc)
+  }
+
+pure func lc4Loop(
+  y: Array[float], h: float,
+  c1: float, k1: Array[float],
+  c2: float, k2: Array[float],
+  c3: float, k3: Array[float],
+  c4: float, k4: Array[float],
+  i: int, acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = arrGet(y, i) + h * (c1 * arrGet(k1, i) + c2 * arrGet(k2, i) + c3 * arrGet(k3, i) + c4 * arrGet(k4, i))
+    lc4Loop(y, h, c1, k1, c2, k2, c3, k3, c4, k4, i - 1, v :: acc)
+  }
+
+pure func lc5Loop(
+  y: Array[float], h: float,
+  c1: float, k1: Array[float],
+  c2: float, k2: Array[float],
+  c3: float, k3: Array[float],
+  c4: float, k4: Array[float],
+  c5: float, k5: Array[float],
+  i: int, acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = arrGet(y, i) + h * (
+      c1 * arrGet(k1, i) + c2 * arrGet(k2, i) + c3 * arrGet(k3, i) +
+      c4 * arrGet(k4, i) + c5 * arrGet(k5, i)
+    )
+    lc5Loop(y, h, c1, k1, c2, k2, c3, k3, c4, k4, c5, k5, i - 1, v :: acc)
+  }
+
+pure func lc6Loop(
+  y: Array[float], h: float,
+  c1: float, k1: Array[float],
+  c3: float, k3: Array[float],
+  c4: float, k4: Array[float],
+  c5: float, k5: Array[float],
+  c6: float, k6: Array[float],
+  i: int, acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = arrGet(y, i) + h * (
+      c1 * arrGet(k1, i) + c3 * arrGet(k3, i) + c4 * arrGet(k4, i) +
+      c5 * arrGet(k5, i) + c6 * arrGet(k6, i)
+    )
+    lc6Loop(y, h, c1, k1, c3, k3, c4, k4, c5, k5, c6, k6, i - 1, v :: acc)
+  }
+
+pure func dopriErrSumSq(
+  y: Array[float],
+  yNew: Array[float],
+  h: float,
+  k1: Array[float],
+  k3: Array[float],
+  k4: Array[float],
+  k5: Array[float],
+  k6: Array[float],
+  k7: Array[float],
+  rtol: float,
+  atol: float,
+  i: int,
+  n: int,
+  acc: float
+) -> float =
+  if i >= n then acc
+  else {
+    let errI = h * (
+      (71.0 / 57600.0) * arrGet(k1, i) -
+      (71.0 / 16695.0) * arrGet(k3, i) +
+      (71.0 / 1920.0) * arrGet(k4, i) -
+      (17253.0 / 339200.0) * arrGet(k5, i) +
+      (22.0 / 525.0) * arrGet(k6, i) -
+      (1.0 / 40.0) * arrGet(k7, i)
+    )
+    let ay = absFloat(arrGet(y, i))
+    let ayNew = absFloat(arrGet(yNew, i))
+    let scale = atol + rtol * (if ay >= ayNew then ay else ayNew)
+    let ratio = errI / scale
+    dopriErrSumSq(y, yNew, h, k1, k3, k4, k5, k6, k7, rtol, atol, i + 1, n, acc + ratio * ratio)
+  }
+
+-- ---------------------------------------------------------------------------
+-- Single-step solvers
+-- ---------------------------------------------------------------------------
+
+-- Forward Euler single step: y_{n+1} = y_n + h * f(t_n, y_n).
+export pure func eulerStep(f: (float, Array[float]) -> Array[float], t: float, y: Array[float], h: float) -> Array[float]
+  ensures { arrLen(result) == arrLen(y) }
+{
+  let k1 = f(t, y)
+  addScaled(y, h, k1)
+}
+
+-- Classical 4th-order Runge-Kutta single step.
+export pure func rk4Step(f: (float, Array[float]) -> Array[float], t: float, y: Array[float], h: float) -> Array[float]
+  ensures { arrLen(result) == arrLen(y) }
+{
+  let halfH = 0.5 * h
+  let k1 = f(t, y)
+  let k2 = f(t + halfH, addScaled(y, halfH, k1))
+  let k3 = f(t + halfH, addScaled(y, halfH, k2))
+  let k4 = f(t + h, addScaled(y, h, k3))
+  fromList(rk4CombineLoop(y, h / 6.0, k1, k2, k3, k4, arrLen(y) - 1, []))
+}
+
+-- ---------------------------------------------------------------------------
+-- Fixed-step RK4 solver
+-- ---------------------------------------------------------------------------
+
+pure func rk4SolveLoop(
+  f: (float, Array[float]) -> Array[float],
+  t0: float,
+  h: float,
+  y: Array[float],
+  step: int,
+  steps: int,
+  tsRev: [float],
+  ysRev: [Array[float]]
+) -> Result[OdeSolution, OdeStopReason] =
+  if step >= steps then
+    Ok({
+      t: fromList(reverse(tsRev)),
+      y: fromList(reverse(ysRev)),
+      steps: steps,
+      rejectedSteps: 0,
+      success: true,
+      reason: Completed
+    })
+  else {
+    let tCur = t0 + intToFloat(step) * h
+    let yNext = rk4Step(f, tCur, y, h)
+    let tNext = t0 + intToFloat(step + 1) * h
+    if !allFinite(yNext) || !isFinite(tNext) then
+      Err(NonFiniteState)
+    else
+      rk4SolveLoop(f, t0, h, yNext, step + 1, steps, tNext :: tsRev, yNext :: ysRev)
+  }
+
+-- Solve y'(t) = f(t, y), y(t0) = y0 on [t0, tEnd] with fixed-step classical RK4.
+export pure func rk4Solve(
+  f: (float, Array[float]) -> Array[float],
+  t0: float,
+  tEnd: float,
+  y0: Array[float],
+  steps: int
+) -> Result[OdeSolution, OdeStopReason]
+  ensures {
+    match result {
+      Ok(sol) => sol.steps == steps && arrLen(sol.t) == steps + 1 && arrLen(sol.y) == steps + 1,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidStepCount(steps) || arrLen(y0) == 0 || !isFinite(t0) || !isFinite(tEnd) then
+    Err(InvalidOdeConfig)
+  else if !allFinite(y0) then
+    Err(NonFiniteState)
+  else {
+    let h = (tEnd - t0) / intToFloat(steps)
+    rk4SolveLoop(f, t0, h, y0, 0, steps, [t0], [y0])
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Adaptive Dormand-Prince 5(4) (DOPRI5) with FSAL reuse
+-- ---------------------------------------------------------------------------
+
+pure func clampFloat(x: float, lo: float, hi: float) -> float =
+  if x < lo then lo else if x > hi then hi else x
+
+pure func dopriLoop(
+  f: (float, Array[float]) -> Array[float],
+  t: float,
+  tEnd: float,
+  dir: float,
+  y: Array[float],
+  k1: Array[float],
+  hMag: float,
+  n: int,
+  cfg: OdeConfig,
+  steps: int,
+  rejected: int,
+  tsRev: [float],
+  ysRev: [Array[float]]
+) -> Result[OdeSolution, OdeStopReason] = {
+  let rem = dir * (tEnd - t)
+  if rem <= 1e-15 * (1.0 + absFloat(tEnd)) then
+    Ok({
+      t: fromList(reverse(tsRev)),
+      y: fromList(reverse(ysRev)),
+      steps: steps,
+      rejectedSteps: rejected,
+      success: true,
+      reason: Completed
+    })
+  else if steps >= cfg.maxSteps then
+    Ok({
+      t: fromList(reverse(tsRev)),
+      y: fromList(reverse(ysRev)),
+      steps: steps,
+      rejectedSteps: rejected,
+      success: false,
+      reason: MaxStepsReached
+    })
+  else {
+    let stepMag = if hMag > rem then rem else hMag
+    let isLast = stepMag == rem
+    let h = dir * stepMag
+    let y2 = addScaled(y, (1.0 / 5.0) * h, k1)
+    let k2 = f(t + (1.0 / 5.0) * h, y2)
+    let y3 = fromList(lc2Loop(y, h, 3.0 / 40.0, k1, 9.0 / 40.0, k2, n - 1, []))
+    let k3 = f(t + (3.0 / 10.0) * h, y3)
+    let y4 = fromList(lc3Loop(y, h, 44.0 / 45.0, k1, -56.0 / 15.0, k2, 32.0 / 9.0, k3, n - 1, []))
+    let k4 = f(t + (4.0 / 5.0) * h, y4)
+    let y5 = fromList(lc4Loop(y, h, 19372.0 / 6561.0, k1, -25360.0 / 2187.0, k2, 64448.0 / 6561.0, k3, -212.0 / 729.0, k4, n - 1, []))
+    let k5 = f(t + (8.0 / 9.0) * h, y5)
+    let y6 = fromList(lc5Loop(y, h, 9017.0 / 3168.0, k1, -355.0 / 33.0, k2, 46732.0 / 5247.0, k3, 49.0 / 176.0, k4, -5103.0 / 18656.0, k5, n - 1, []))
+    let k6 = f(t + h, y6)
+    let yNew = fromList(lc6Loop(y, h, 35.0 / 384.0, k1, 500.0 / 1113.0, k3, 125.0 / 192.0, k4, -2187.0 / 6784.0, k5, 11.0 / 84.0, k6, n - 1, []))
+    let tNew = if isLast then tEnd else t + h
+    let k7 = f(tNew, yNew)
+    if !allFinite(yNew) || !allFinite(k7) then
+      Err(NonFiniteState)
+    else {
+      let errSq = dopriErrSumSq(y, yNew, h, k1, k3, k4, k5, k6, k7, cfg.rtol, cfg.atol, 0, n, 0.0)
+      let errNorm = sqrt(errSq / intToFloat(n))
+      if !isFinite(errNorm) then
+        Err(NonFiniteState)
+      else if errNorm <= 1.0 then {
+        let factor = if errNorm == 0.0 then 5.0 else clampFloat(0.9 * pow(errNorm, -0.2), 0.2, 5.0)
+        let hNext = clampFloat(stepMag * factor, cfg.hMin, cfg.hMax)
+        dopriLoop(f, tNew, tEnd, dir, yNew, k7, hNext, n, cfg, steps + 1, rejected, tNew :: tsRev, yNew :: ysRev)
+      } else {
+        let factor = clampFloat(0.9 * pow(errNorm, -0.25), 0.1, 0.8)
+        let hShrink = stepMag * factor
+        if hShrink < cfg.hMin then
+          Ok({
+            t: fromList(reverse(tsRev)),
+            y: fromList(reverse(ysRev)),
+            steps: steps,
+            rejectedSteps: rejected + 1,
+            success: false,
+            reason: StepSizeUnderflow
+          })
+        else
+          dopriLoop(f, t, tEnd, dir, y, k1, hShrink, n, cfg, steps, rejected + 1, tsRev, ysRev)
+      }
+    }
+  }
+}
+
+-- Adaptive Dormand-Prince 5(4) ODE IVP solver supporting forward and backward integration.
+export pure func rk45DormandPrince(
+  f: (float, Array[float]) -> Array[float],
+  t0: float,
+  tEnd: float,
+  y0: Array[float],
+  cfg: OdeConfig
+) -> Result[OdeSolution, OdeStopReason]
+  ensures {
+    match result {
+      Ok(sol) => sol.steps <= cfg.maxSteps && arrLen(sol.t) == arrLen(sol.y),
+      Err(_) => true
+    }
+  }
+{
+  let n = arrLen(y0)
+  if !isValidOdeConfig(cfg) || n == 0 || !isFinite(t0) || !isFinite(tEnd) then
+    Err(InvalidOdeConfig)
+  else if !allFinite(y0) then
+    Err(NonFiniteState)
+  else if t0 == tEnd then
+    Ok({ t: #[t0], y: #[y0], steps: 0, rejectedSteps: 0, success: true, reason: Completed })
+  else {
+    let dir = if tEnd > t0 then 1.0 else -1.0
+    let k1 = f(t0, y0)
+    if !allFinite(k1) then
+      Err(NonFiniteState)
+    else {
+      let h0 = clampFloat(cfg.hInit, cfg.hMin, cfg.hMax)
+      dopriLoop(f, t0, tEnd, dir, y0, k1, h0, n, cfg, 0, 0, [t0], [y0])
+    }
+  }
+}

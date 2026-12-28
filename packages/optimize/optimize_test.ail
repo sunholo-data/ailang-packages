@@ -1,0 +1,175 @@
+-- Tests and algebraic properties for sunholo/optimize.
+module sunholo/optimize/optimize_test
+
+import std/array (fromList, get as arrGet, length as arrLen)
+import std/math (absFloat, cos, exp, intToFloat, sin)
+import std/option (None, Some)
+import ./config (
+  InvalidBracket, InvalidConfig, ZeroDerivative,
+  defaultOptConfig, finiteDiffGrad, hasOppositeSigns, isValidBracket, isValidConfig, maxFloat, vecDot, vecNorm
+)
+import ./opt1d (bisect, brentMin, brentRoot, goldenSection, newton1d)
+import ./multivar (bfgs, gradientDescent, nelderMead)
+
+pure func approx(a: float, b: float, tol: float) -> bool =
+  absFloat(a - b) <= tol
+
+pure func dottieFn(x: float) -> float = cos(x) - x
+pure func dottieDf(x: float) -> float = (0.0 - sin(x)) - 1.0
+
+pure func cubicFn(x: float) -> float = x * x * x - 2.0 * x - 5.0
+pure func cubicDf(x: float) -> float = 3.0 * x * x - 2.0
+
+pure func quarticMinFn(x: float) -> float = x * x * x * x - 3.0 * x * x * x + 2.0
+pure func trigMinFn(x: float) -> float = (x - 2.0) * (x - 2.0) + 0.5 * sin(x)
+
+pure func rosenbrock(v: Array[float]) -> float {
+  let x = arrGet(v, 0)
+  let y = arrGet(v, 1)
+  let a = 1.0 - x
+  let b = y - x * x
+  a * a + 100.0 * b * b
+}
+
+pure func rosenbrockGrad(v: Array[float]) -> Array[float] {
+  let x = arrGet(v, 0)
+  let y = arrGet(v, 1)
+  let dx = -2.0 * (1.0 - x) - 400.0 * x * (y - x * x)
+  let dy = 200.0 * (y - x * x)
+  fromList([dx, dy])
+}
+
+pure func himmelblau(v: Array[float]) -> float {
+  let x = arrGet(v, 0)
+  let y = arrGet(v, 1)
+  let t1 = x * x + y - 11.0
+  let t2 = x + y * y - 7.0
+  t1 * t1 + t2 * t2
+}
+
+pure func booth(v: Array[float]) -> float {
+  let x = arrGet(v, 0)
+  let y = arrGet(v, 1)
+  let t1 = x + 2.0 * y - 7.0
+  let t2 = 2.0 * x + y - 5.0
+  t1 * t1 + t2 * t2
+}
+
+pure func boothGrad(v: Array[float]) -> Array[float] {
+  let x = arrGet(v, 0)
+  let y = arrGet(v, 1)
+  let t1 = x + 2.0 * y - 7.0
+  let t2 = 2.0 * x + y - 5.0
+  fromList([2.0 * t1 + 4.0 * t2, 4.0 * t1 + 2.0 * t2])
+}
+
+pure func quad3d(v: Array[float]) -> float {
+  let dx = arrGet(v, 0) - 1.0
+  let dy = arrGet(v, 1) + 2.0
+  let dz = arrGet(v, 2) - 0.5
+  dx * dx + 2.0 * dy * dy + 3.0 * dz * dz
+}
+
+test "config validation and scalar helpers" {
+  let d = defaultOptConfig()
+  isValidConfig(d) &&
+  !isValidConfig({ d | tol: 0.0 }) &&
+  !isValidConfig({ d | maxIter: 0 }) &&
+  isValidBracket(0.0, 1.0) && !isValidBracket(1.0, 1.0) && !isValidBracket(2.0, 1.0) &&
+  hasOppositeSigns(-1.0, 2.0) && !hasOppositeSigns(1.0, 2.0) && !hasOppositeSigns(0.0, 1.0) &&
+  maxFloat(-2.0, 3.5) == 3.5 &&
+  approx(vecDot(#[1.0, 2.0, 3.0], #[4.0, -5.0, 6.0]), 12.0, 1e-12) &&
+  approx(vecNorm(#[3.0e150, 4.0e150]), 5.0e150, 1.0e136)
+}
+
+test "Python oracle: 1D root finding (Dottie cosine fixed point & cubic root)" {
+  let cfg = { defaultOptConfig() | tol: 1e-11, maxIter: 200 }
+  let dottieRef = 0.7390851332151607
+  let cubicRef = 2.0945514815423265
+  let r1 = bisect(dottieFn, 0.0, 1.0, cfg)
+  let r2 = brentRoot(dottieFn, 0.0, 1.0, cfg)
+  let r3 = newton1d(dottieFn, dottieDf, 0.5, cfg)
+  let c1 = bisect(cubicFn, 2.0, 3.0, cfg)
+  let c2 = brentRoot(cubicFn, 2.0, 3.0, cfg)
+  let c3 = newton1d(cubicFn, cubicDf, 2.0, cfg)
+  r1.converged && approx(r1.x, dottieRef, 1e-10) &&
+  r2.converged && approx(r2.x, dottieRef, 1e-10) &&
+  r3.converged && approx(r3.x, dottieRef, 1e-10) &&
+  c1.converged && approx(c1.x, cubicRef, 1e-10) &&
+  c2.converged && approx(c2.x, cubicRef, 1e-10) &&
+  c3.converged && approx(c3.x, cubicRef, 1e-10)
+}
+
+test "1D root error handling: invalid bracket, zero derivative, invalid config" {
+  let cfg = defaultOptConfig()
+  let rBracket = bisect(cubicFn, 3.0, 4.0, cfg)
+  let rCfg = brentRoot(cubicFn, 2.0, 3.0, { cfg | maxIter: -5 })
+  let rZeroDf = newton1d(\x. x * x + 1.0, \x. 2.0 * x, 0.0, cfg)
+  !rBracket.converged && rBracket.reason == InvalidBracket &&
+  !rCfg.converged && rCfg.reason == InvalidConfig && rCfg.iterations == 0 &&
+  !rZeroDf.converged && rZeroDf.reason == ZeroDerivative
+}
+
+test "Python oracle: 1D minimization (goldenSection & brentMin)" {
+  let cfg = { defaultOptConfig() | tol: 1e-9, maxIter: 300 }
+  let g1 = goldenSection(quarticMinFn, 0.0, 4.0, cfg)
+  let b1 = brentMin(quarticMinFn, 0.0, 4.0, cfg)
+  let g2 = goldenSection(trigMinFn, 0.0, 4.0, cfg)
+  let b2 = brentMin(trigMinFn, 0.0, 4.0, cfg)
+  g1.converged && approx(g1.x, 2.25, 1e-6) && approx(g1.fx, -6.54296875, 1e-8) &&
+  b1.converged && approx(b1.x, 2.25, 1e-6) && approx(b1.fx, -6.54296875, 1e-8) &&
+  g2.converged && approx(g2.x, 2.1333335376946287, 1e-6) && approx(g2.fx, 0.44073015926071774, 1e-8) &&
+  b2.converged && approx(b2.x, 2.1333335376946287, 1e-6) && approx(b2.fx, 0.44073015926071774, 1e-8)
+}
+
+test "Python oracle: Rosenbrock with Nelder-Mead and BFGS (exact & finite-diff)" {
+  let nmCfg = { defaultOptConfig() | tol: 1e-8, maxIter: 2000 }
+  let bfgsCfg = { defaultOptConfig() | tol: 1e-10, gradTol: 1e-7, maxIter: 500 }
+  let rNm = nelderMead(rosenbrock, #[-1.2, 1.0], nmCfg)
+  let rBfgsExact = bfgs(rosenbrock, #[-1.2, 1.0], Some(rosenbrockGrad), bfgsCfg)
+  let rBfgsFd = bfgs(rosenbrock, #[-1.2, 1.0], None, bfgsCfg)
+  rNm.converged && approx(arrGet(rNm.x, 0), 1.0, 1e-5) && approx(arrGet(rNm.x, 1), 1.0, 1e-5) && rNm.fx < 1e-9 &&
+  rBfgsExact.converged && approx(arrGet(rBfgsExact.x, 0), 1.0, 1e-6) && approx(arrGet(rBfgsExact.x, 1), 1.0, 1e-6) && rBfgsExact.fx < 1e-11 &&
+  rBfgsFd.converged && approx(arrGet(rBfgsFd.x, 0), 1.0, 1e-4) && approx(arrGet(rBfgsFd.x, 1), 1.0, 1e-4) && rBfgsFd.fx < 1e-8
+}
+
+test "Python oracle: Himmelblau multi-minima & Booth gradient descent & 3D quadratic" {
+  let cfg = { defaultOptConfig() | tol: 1e-9, gradTol: 1e-7, maxIter: 1000 }
+  let h1 = bfgs(himmelblau, #[2.5, 1.5], None, cfg)
+  let h2 = nelderMead(himmelblau, #[-3.0, 3.0], cfg)
+  let bGd = gradientDescent(booth, #[0.0, 0.0], Some(boothGrad), cfg)
+  let bGdFd = gradientDescent(booth, #[0.0, 0.0], None, cfg)
+  let q3 = bfgs(quad3d, #[-5.0, 4.0, -3.0], None, cfg)
+  h1.converged && approx(arrGet(h1.x, 0), 3.0, 1e-5) && approx(arrGet(h1.x, 1), 2.0, 1e-5) && h1.fx < 1e-10 &&
+  h2.converged && approx(arrGet(h2.x, 0), -2.805118086952745, 1e-5) && approx(arrGet(h2.x, 1), 3.131312518250573, 1e-5) && h2.fx < 1e-10 &&
+  bGd.converged && approx(arrGet(bGd.x, 0), 1.0, 1e-5) && approx(arrGet(bGd.x, 1), 3.0, 1e-5) &&
+  bGdFd.converged && approx(arrGet(bGdFd.x, 0), 1.0, 1e-4) && approx(arrGet(bGdFd.x, 1), 3.0, 1e-4) &&
+  q3.converged && approx(arrGet(q3.x, 0), 1.0, 1e-5) && approx(arrGet(q3.x, 1), -2.0, 1e-5) && approx(arrGet(q3.x, 2), 0.5, 1e-5)
+}
+
+test "finiteDiffGrad matches analytical Rosenbrock gradient at (-1.2, 1.0)" {
+  let g = finiteDiffGrad(rosenbrock, #[-1.2, 1.0], 1e-6)
+  arrLen(g) == 2 &&
+  approx(arrGet(g, 0), -215.6, 1e-4) &&
+  approx(arrGet(g, 1), -88.0, 1e-4)
+}
+
+property "brentRoot finds linear root -b/a accurately" {
+  forall(k: int, m: int) => {
+    let a = intToFloat((if k % 11 == 0 then 1 else k % 11))
+    let b = intToFloat(m % 15)
+    let target = (0.0 - b) / a
+    let cfg = { defaultOptConfig() | tol: 1e-10, maxIter: 100 }
+    let r = brentRoot(\x. a * x + b, target - 5.0, target + 7.0, cfg)
+    r.converged && approx(r.x, target, 1e-8)
+  }
+}
+
+property "brentMin locates vertex of shifted quadratic (x - c)^2" {
+  forall(k: int) => {
+    let c = intToFloat((k % 19) - 9) * 0.5
+    let cfg = { defaultOptConfig() | tol: 1e-8, maxIter: 200 }
+    let r = brentMin(\x. (x - c) * (x - c) + 1.0, c - 4.0, c + 6.0, cfg)
+    r.converged && approx(r.x, c, 1e-5) && approx(r.fx, 1.0, 1e-8)
+  }
+}

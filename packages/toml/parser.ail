@@ -1,0 +1,491 @@
+-- Pure TOML 1.0 recursive-descent parser with 1-based line/column error reporting.
+module sunholo/toml/parser
+
+import std/list (length as listLen, reverse)
+import std/result (Err, Ok, Result)
+import std/string (charAt, charCode, fromCharCode, join as strJoin, length, replace, stringToFloat, stringToInt, substring)
+import ./types (TBool, TFloat, TInt, TArray, TString, TTable, TomlEntry, TomlError, TomlValue)
+
+type Cursor = {
+  src: string,
+  len: int,
+  pos: int,
+  line: int,
+  col: int
+}
+
+pure func makeCursor(src: string) -> Cursor =
+  { src: src, len: length(src), pos: 0, line: 1, col: 1 }
+
+pure func errAt(c: Cursor, msg: string) -> TomlError =
+  { line: c.line, col: c.col, message: msg }
+
+pure func peek(c: Cursor) -> string =
+  if c.pos >= c.len then "" else charAt(c.src, c.pos)
+
+pure func peekAt(c: Cursor, offset: int) -> string =
+  if c.pos + offset >= c.len then "" else charAt(c.src, c.pos + offset)
+
+pure func advance(c: Cursor) -> Cursor {
+  let ch = peek(c)
+  if ch == "" then c
+  else if ch == "\n" then { c | pos: c.pos + 1, line: c.line + 1, col: 1 }
+  else { c | pos: c.pos + 1, col: c.col + 1 }
+}
+
+pure func advanceN(c: Cursor, n: int) -> Cursor =
+  if n <= 0 then c else advanceN(advance(c), n - 1)
+
+pure func isSpace(ch: string) -> bool = ch == " " || ch == "\t"
+pure func isNewline(ch: string) -> bool = ch == "\n" || ch == "\r"
+pure func isDigit(ch: string) -> bool = ch >= "0" && ch <= "9"
+pure func isHexDigit(ch: string) -> bool =
+  isDigit(ch) || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F")
+pure func isOctDigit(ch: string) -> bool = ch >= "0" && ch <= "7"
+pure func isBinDigit(ch: string) -> bool = ch == "0" || ch == "1"
+pure func isBareKeyChar(ch: string) -> bool =
+  (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || isDigit(ch) || ch == "_" || ch == "-"
+
+pure func skipWs(c: Cursor) -> Cursor =
+  if isSpace(peek(c)) then skipWs(advance(c)) else c
+
+pure func skipComment(c: Cursor) -> Cursor {
+  let ch = peek(c)
+  if ch == "" || ch == "\n" then c else skipComment(advance(c))
+}
+
+pure func skipWsAndNewlines(c: Cursor) -> Cursor {
+  let ch = peek(c)
+  if isSpace(ch) || isNewline(ch) then skipWsAndNewlines(advance(c))
+  else if ch == "#" then skipWsAndNewlines(skipComment(c))
+  else c
+}
+
+pure func hexVal(ch: string) -> int {
+  let code = charCode(ch)
+  if code >= 48 && code <= 57 then code - 48
+  else if code >= 97 && code <= 102 then code - 87
+  else if code >= 65 && code <= 70 then code - 55
+  else -1
+}
+
+pure func parseHexDigits(c: Cursor, count: int, acc: int) -> Result[(int, Cursor), TomlError] =
+  if count <= 0 then Ok((acc, c))
+  else {
+    let hv = hexVal(peek(c))
+    if hv < 0 then Err(errAt(c, "invalid hex digit in unicode escape"))
+    else parseHexDigits(advance(c), count - 1, acc * 16 + hv)
+  }
+
+pure func parseEscape(c: Cursor) -> Result[(string, Cursor), TomlError] {
+  let ch = peek(c)
+  let c1 = advance(c)
+  if ch == "b" then Ok(("\u{0008}", c1))
+  else if ch == "t" then Ok(("\t", c1))
+  else if ch == "n" then Ok(("\n", c1))
+  else if ch == "f" then Ok(("\u{000C}", c1))
+  else if ch == "r" then Ok(("\r", c1))
+  else if ch == "\"" then Ok(("\"", c1))
+  else if ch == "\\" then Ok(("\\", c1))
+  else if ch == "u" then match parseHexDigits(c1, 4, 0) {
+    Ok((cp, c2)) => Ok((fromCharCode(cp), c2)),
+    Err(e) => Err(e)
+  } else if ch == "U" then match parseHexDigits(c1, 8, 0) {
+    Ok((cp, c2)) => Ok((fromCharCode(cp), c2)),
+    Err(e) => Err(e)
+  } else Err(errAt(c, "unsupported escape sequence '\\${ch}'"))
+}
+
+pure func parseBasicStringBody(c: Cursor, acc: [string]) -> Result[(string, Cursor), TomlError] {
+  let ch = peek(c)
+  if ch == "" || isNewline(ch) then Err(errAt(c, "unterminated basic string"))
+  else if ch == "\"" then Ok((strJoin("", reverse(acc)), advance(c)))
+  else if ch == "\\" then match parseEscape(advance(c)) {
+    Ok((s, c1)) => parseBasicStringBody(c1, s :: acc),
+    Err(e) => Err(e)
+  } else parseBasicStringBody(advance(c), ch :: acc)
+}
+
+pure func parseLiteralStringBody(c: Cursor, acc: [string]) -> Result[(string, Cursor), TomlError] {
+  let ch = peek(c)
+  if ch == "" || isNewline(ch) then Err(errAt(c, "unterminated literal string"))
+  else if ch == "'" then Ok((strJoin("", reverse(acc)), advance(c)))
+  else parseLiteralStringBody(advance(c), ch :: acc)
+}
+
+pure func trimLeadingNewline(c: Cursor) -> Cursor =
+  if peek(c) == "\r" && peekAt(c, 1) == "\n" then advanceN(c, 2)
+  else if peek(c) == "\n" then advance(c)
+  else c
+
+pure func parseMultiBasicBody(c: Cursor, acc: [string]) -> Result[(string, Cursor), TomlError] {
+  let ch = peek(c)
+  if ch == "" then Err(errAt(c, "unterminated multiline basic string"))
+  else if ch == "\"" && peekAt(c, 1) == "\"" && peekAt(c, 2) == "\"" then
+    Ok((strJoin("", reverse(acc)), advanceN(c, 3)))
+  else if ch == "\\" then {
+    let c1 = advance(c)
+    let cWs = skipWs(c1)
+    if isNewline(peek(cWs)) then parseMultiBasicBody(skipWsAndNewlinesRaw(cWs), acc)
+    else match parseEscape(c1) {
+      Ok((s, c2)) => parseMultiBasicBody(c2, s :: acc),
+      Err(e) => Err(e)
+    }
+  } else if ch == "\r" && peekAt(c, 1) == "\n" then
+    parseMultiBasicBody(advanceN(c, 2), "\n" :: acc)
+  else parseMultiBasicBody(advance(c), ch :: acc)
+}
+
+pure func skipWsAndNewlinesRaw(c: Cursor) -> Cursor {
+  let ch = peek(c)
+  if isSpace(ch) || isNewline(ch) then skipWsAndNewlinesRaw(advance(c)) else c
+}
+
+pure func parseMultiLiteralBody(c: Cursor, acc: [string]) -> Result[(string, Cursor), TomlError] {
+  let ch = peek(c)
+  if ch == "" then Err(errAt(c, "unterminated multiline literal string"))
+  else if ch == "'" && peekAt(c, 1) == "'" && peekAt(c, 2) == "'" then
+    Ok((strJoin("", reverse(acc)), advanceN(c, 3)))
+  else if ch == "\r" && peekAt(c, 1) == "\n" then
+    parseMultiLiteralBody(advanceN(c, 2), "\n" :: acc)
+  else parseMultiLiteralBody(advance(c), ch :: acc)
+}
+
+pure func parseString(c: Cursor) -> Result[(string, Cursor), TomlError] {
+  let ch = peek(c)
+  if ch == "\"" then {
+    if peekAt(c, 1) == "\"" && peekAt(c, 2) == "\"" then
+      parseMultiBasicBody(trimLeadingNewline(advanceN(c, 3)), [])
+    else parseBasicStringBody(advance(c), [])
+  } else if ch == "'" then {
+    if peekAt(c, 1) == "'" && peekAt(c, 2) == "'" then
+      parseMultiLiteralBody(trimLeadingNewline(advanceN(c, 3)), [])
+    else parseLiteralStringBody(advance(c), [])
+  } else Err(errAt(c, "expected string"))
+}
+
+pure func isValueDelim(ch: string) -> bool =
+  ch == "" || isSpace(ch) || isNewline(ch) || ch == "," || ch == "]" || ch == "}" || ch == "#"
+
+pure func readBareToken(c: Cursor, acc: [string]) -> (string, Cursor) {
+  let ch = peek(c)
+  if isValueDelim(ch) then (strJoin("", reverse(acc)), c)
+  else readBareToken(advance(c), ch :: acc)
+}
+
+pure func parseRadixInt(digits: string, base: int, i: int, acc: int) -> Result[int, string] =
+  if i >= length(digits) then Ok(acc)
+  else {
+    let ch = charAt(digits, i)
+    let v =
+      if base == 16 then hexVal(ch)
+      else if base == 8 && isOctDigit(ch) then charCode(ch) - 48
+      else if base == 2 && isBinDigit(ch) then charCode(ch) - 48
+      else -1
+    if v < 0 then Err("invalid base-${show(base)} digit '${ch}'")
+    else parseRadixInt(digits, base, i + 1, acc * base + v)
+  }
+
+pure func parseNumberOrBool(c: Cursor) -> Result[(TomlValue, Cursor), TomlError] {
+  let (raw, c1) = readBareToken(c, [])
+  if raw == "" then Err(errAt(c, "expected value"))
+  else if raw == "true" then Ok((TBool(true), c1))
+  else if raw == "false" then Ok((TBool(false), c1))
+  else if raw == "inf" || raw == "+inf" then Ok((TFloat(1.0 / 0.0), c1))
+  else if raw == "-inf" then Ok((TFloat(-1.0 / 0.0), c1))
+  else if raw == "nan" || raw == "+nan" || raw == "-nan" then Ok((TFloat(0.0 / 0.0), c1))
+  else {
+    let clean = replace(raw, "_", "")
+    let isHex = length(clean) > 2 && charAt(clean, 0) == "0" && charAt(clean, 1) == "x"
+    let isOct = length(clean) > 2 && charAt(clean, 0) == "0" && charAt(clean, 1) == "o"
+    let isBin = length(clean) > 2 && charAt(clean, 0) == "0" && charAt(clean, 1) == "b"
+    if isHex then match parseRadixInt(substring(clean, 2, length(clean)), 16, 0, 0) {
+      Ok(n) => Ok((TInt(n), c1)),
+      Err(m) => Err(errAt(c, m))
+    } else if isOct then match parseRadixInt(substring(clean, 2, length(clean)), 8, 0, 0) {
+      Ok(n) => Ok((TInt(n), c1)),
+      Err(m) => Err(errAt(c, m))
+    } else if isBin then match parseRadixInt(substring(clean, 2, length(clean)), 2, 0, 0) {
+      Ok(n) => Ok((TInt(n), c1)),
+      Err(m) => Err(errAt(c, m))
+    } else {
+      let hasFloatMark = length(replace(replace(replace(clean, ".", ""), "e", ""), "E", "")) != length(clean)
+      if hasFloatMark then match stringToFloat(clean) {
+        Some(f) => Ok((TFloat(f), c1)),
+        None => Err(errAt(c, "invalid float '${raw}'"))
+      } else match stringToInt(clean) {
+        Some(n) => Ok((TInt(n), c1)),
+        None => Err(errAt(c, "invalid value '${raw}'"))
+      }
+    }
+  }
+}
+
+pure func parseSimpleKey(c: Cursor) -> Result[(string, Cursor), TomlError] {
+  let c0 = skipWs(c)
+  let ch = peek(c0)
+  if ch == "\"" || ch == "'" then parseString(c0)
+  else if isBareKeyChar(ch) then {
+    let (k, c1) = readBareKey(c0, [])
+    Ok((k, c1))
+  } else Err(errAt(c0, "expected key"))
+}
+
+pure func readBareKey(c: Cursor, acc: [string]) -> (string, Cursor) {
+  let ch = peek(c)
+  if isBareKeyChar(ch) then readBareKey(advance(c), ch :: acc)
+  else (strJoin("", reverse(acc)), c)
+}
+
+pure func parseKeyPath(c: Cursor, acc: [string]) -> Result[([string], Cursor), TomlError] =
+  match parseSimpleKey(c) {
+    Err(e) => Err(e),
+    Ok((k, c1)) => {
+      let c2 = skipWs(c1)
+      if peek(c2) == "." then parseKeyPath(advance(c2), k :: acc)
+      else Ok((reverse(k :: acc), c2))
+    }
+  }
+
+pure func parseArrayLoop(c: Cursor, acc: [TomlValue]) -> Result[(TomlValue, Cursor), TomlError] {
+  let c0 = skipWsAndNewlines(c)
+  if peek(c0) == "]" then Ok((TArray(reverse(acc)), advance(c0)))
+  else match parseValue(c0) {
+    Err(e) => Err(e),
+    Ok((v, c1)) => {
+      let c2 = skipWsAndNewlines(c1)
+      let ch = peek(c2)
+      if ch == "," then parseArrayLoop(advance(c2), v :: acc)
+      else if ch == "]" then Ok((TArray(reverse(v :: acc)), advance(c2)))
+      else Err(errAt(c2, "expected ',' or ']' in array"))
+    }
+  }
+}
+
+pure func parseInlineTableLoop(c: Cursor, entries: [TomlEntry]) -> Result[(TomlValue, Cursor), TomlError] {
+  let c0 = skipWs(c)
+  if peek(c0) == "}" then Ok((TTable(entries), advance(c0)))
+  else match parseKeyPath(c0, []) {
+    Err(e) => Err(e),
+    Ok((path, c1)) => {
+      let c2 = skipWs(c1)
+      if peek(c2) != "=" then Err(errAt(c2, "expected '=' in inline table"))
+      else match parseValue(skipWs(advance(c2))) {
+        Err(e) => Err(e),
+        Ok((v, c3)) => match setAtPath(entries, path, v, c0) {
+          Err(e) => Err(e),
+          Ok(nextEntries) => {
+            let c4 = skipWs(c3)
+            let ch = peek(c4)
+            if ch == "," then parseInlineTableLoop(advance(c4), nextEntries)
+            else if ch == "}" then Ok((TTable(nextEntries), advance(c4)))
+            else Err(errAt(c4, "expected ',' or '}' in inline table"))
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func parseValue(c: Cursor) -> Result[(TomlValue, Cursor), TomlError] {
+  let c0 = skipWs(c)
+  let ch = peek(c0)
+  if ch == "\"" || ch == "'" then match parseString(c0) {
+    Ok((s, c1)) => Ok((TString(s), c1)),
+    Err(e) => Err(e)
+  } else if ch == "[" then parseArrayLoop(advance(c0), [])
+  else if ch == "{" then parseInlineTableLoop(advance(c0), [])
+  else parseNumberOrBool(c0)
+}
+
+pure func replaceEntry(entries: [TomlEntry], key: string, newVal: TomlValue, found: bool, acc: [TomlEntry]) -> [TomlEntry] =
+  match entries {
+    [] => if found then reverse(acc) else reverse({ key: key, value: newVal } :: acc),
+    e :: rest =>
+      if e.key == key then replaceEntry(rest, key, newVal, true, { key: key, value: newVal } :: acc)
+      else replaceEntry(rest, key, newVal, found, e :: acc)
+  }
+
+pure func findEntry(entries: [TomlEntry], key: string) -> Result[TomlValue, string] =
+  match entries {
+    [] => Err("missing"),
+    e :: rest => if e.key == key then Ok(e.value) else findEntry(rest, key)
+  }
+
+pure func setAtPath(entries: [TomlEntry], path: [string], val: TomlValue, errC: Cursor) -> Result[[TomlEntry], TomlError] =
+  match path {
+    [] => Err(errAt(errC, "empty key path")),
+    [k] => match findEntry(entries, k) {
+      Ok(_) => Err(errAt(errC, "duplicate key '${k}'")),
+      Err(_) => Ok(replaceEntry(entries, k, val, false, []))
+    },
+    k :: rest => match findEntry(entries, k) {
+      Err(_) => match setAtPath([], rest, val, errC) {
+        Ok(child) => Ok(replaceEntry(entries, k, TTable(child), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(TTable(existing)) => match setAtPath(existing, rest, val, errC) {
+        Ok(updated) => Ok(replaceEntry(entries, k, TTable(updated), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(TArray(items)) => match updateLastTable(items, rest, val, errC, []) {
+        Ok(updatedItems) => Ok(replaceEntry(entries, k, TArray(updatedItems), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(_) => Err(errAt(errC, "key '${k}' is not a table"))
+    }
+  }
+
+pure func updateLastTable(items: [TomlValue], rest: [string], val: TomlValue, errC: Cursor, acc: [TomlValue]) -> Result[[TomlValue], TomlError] =
+  match items {
+    [] => Err(errAt(errC, "cannot index empty array of tables")),
+    [TTable(last)] => match setAtPath(last, rest, val, errC) {
+      Ok(updated) => Ok(reverse(TTable(updated) :: acc)),
+      Err(e) => Err(e)
+    },
+    [_] => Err(errAt(errC, "array element is not a table")),
+    item :: tail => updateLastTable(tail, rest, val, errC, item :: acc)
+  }
+
+pure func ensureTable(entries: [TomlEntry], path: [string], errC: Cursor) -> Result[[TomlEntry], TomlError] =
+  match path {
+    [] => Ok(entries),
+    k :: rest => match findEntry(entries, k) {
+      Err(_) => match ensureTable([], rest, errC) {
+        Ok(child) => Ok(replaceEntry(entries, k, TTable(child), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(TTable(existing)) => match ensureTable(existing, rest, errC) {
+        Ok(updated) => Ok(replaceEntry(entries, k, TTable(updated), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(TArray(items)) => match ensureTableLast(items, rest, errC, []) {
+        Ok(updatedItems) => Ok(replaceEntry(entries, k, TArray(updatedItems), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(_) => Err(errAt(errC, "key '${k}' is already defined as a non-table"))
+    }
+  }
+
+pure func ensureTableLast(items: [TomlValue], rest: [string], errC: Cursor, acc: [TomlValue]) -> Result[[TomlValue], TomlError] =
+  match items {
+    [] => Err(errAt(errC, "empty array of tables")),
+    [TTable(last)] => match ensureTable(last, rest, errC) {
+      Ok(updated) => Ok(reverse(TTable(updated) :: acc)),
+      Err(e) => Err(e)
+    },
+    [_] => Err(errAt(errC, "array element is not a table")),
+    item :: tail => ensureTableLast(tail, rest, errC, item :: acc)
+  }
+
+pure func appendArrayTable(entries: [TomlEntry], path: [string], errC: Cursor) -> Result[[TomlEntry], TomlError] =
+  match path {
+    [] => Err(errAt(errC, "empty array-of-tables key")),
+    [k] => match findEntry(entries, k) {
+      Err(_) => Ok(replaceEntry(entries, k, TArray([TTable([])]), false, [])),
+      Ok(TArray(items)) => Ok(replaceEntry(entries, k, TArray(reverse(TTable([]) :: reverse(items))), false, [])),
+      Ok(_) => Err(errAt(errC, "key '${k}' is already defined as a non-array"))
+    },
+    k :: rest => match findEntry(entries, k) {
+      Err(_) => match appendArrayTable([], rest, errC) {
+        Ok(child) => Ok(replaceEntry(entries, k, TTable(child), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(TTable(existing)) => match appendArrayTable(existing, rest, errC) {
+        Ok(updated) => Ok(replaceEntry(entries, k, TTable(updated), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(TArray(items)) => match appendArrayTableLast(items, rest, errC, []) {
+        Ok(updatedItems) => Ok(replaceEntry(entries, k, TArray(updatedItems), false, [])),
+        Err(e) => Err(e)
+      },
+      Ok(_) => Err(errAt(errC, "key '${k}' is not a table"))
+    }
+  }
+
+pure func appendArrayTableLast(items: [TomlValue], rest: [string], errC: Cursor, acc: [TomlValue]) -> Result[[TomlValue], TomlError] =
+  match items {
+    [] => Err(errAt(errC, "empty array of tables")),
+    [TTable(last)] => match appendArrayTable(last, rest, errC) {
+      Ok(updated) => Ok(reverse(TTable(updated) :: acc)),
+      Err(e) => Err(e)
+    },
+    [_] => Err(errAt(errC, "array element is not a table")),
+    item :: tail => appendArrayTableLast(tail, rest, errC, item :: acc)
+  }
+
+pure func expectEndOfLine(c: Cursor) -> Result[Cursor, TomlError] {
+  let c0 = skipWs(c)
+  let c1 = if peek(c0) == "#" then skipComment(c0) else c0
+  let ch = peek(c1)
+  if ch == "" then Ok(c1)
+  else if ch == "\n" then Ok(advance(c1))
+  else if ch == "\r" && peekAt(c1, 1) == "\n" then Ok(advanceN(c1, 2))
+  else Err(errAt(c1, "expected end of line, got '${ch}'"))
+}
+
+pure func concatPaths(a: [string], b: [string]) -> [string] =
+  match a {
+    [] => b,
+    x :: rest => x :: concatPaths(rest, b)
+  }
+
+pure func parseDoc(c: Cursor, curSection: [string], root: [TomlEntry]) -> Result[TomlValue, TomlError] {
+  let c0 = skipWsAndNewlines(c)
+  let ch = peek(c0)
+  if ch == "" then Ok(TTable(root))
+  else if ch == "[" then {
+    if peekAt(c0, 1) == "[" then match parseKeyPath(advanceN(c0, 2), []) {
+      Err(e) => Err(e),
+      Ok((path, c1)) => {
+        let c2 = skipWs(c1)
+        if peek(c2) != "]" || peekAt(c2, 1) != "]" then
+          Err(errAt(c2, "expected ']]' to close array-of-tables header"))
+        else match expectEndOfLine(advanceN(c2, 2)) {
+          Err(e) => Err(e),
+          Ok(c3) => match appendArrayTable(root, path, c0) {
+            Err(e) => Err(e),
+            Ok(nextRoot) => parseDoc(c3, path, nextRoot)
+          }
+        }
+      }
+    } else match parseKeyPath(advance(c0), []) {
+      Err(e) => Err(e),
+      Ok((path, c1)) => {
+        let c2 = skipWs(c1)
+        if peek(c2) != "]" then Err(errAt(c2, "expected ']' to close table header"))
+        else match expectEndOfLine(advance(c2)) {
+          Err(e) => Err(e),
+          Ok(c3) => match ensureTable(root, path, c0) {
+            Err(e) => Err(e),
+            Ok(nextRoot) => parseDoc(c3, path, nextRoot)
+          }
+        }
+      }
+    }
+  } else match parseKeyPath(c0, []) {
+    Err(e) => Err(e),
+    Ok((keyPath, c1)) => {
+      let c2 = skipWs(c1)
+      if peek(c2) != "=" then Err(errAt(c2, "expected '=' after key"))
+      else match parseValue(skipWs(advance(c2))) {
+        Err(e) => Err(e),
+        Ok((val, c3)) => match expectEndOfLine(c3) {
+          Err(e) => Err(e),
+          Ok(c4) => match setAtPath(root, concatPaths(curSection, keyPath), val, c0) {
+            Err(e) => Err(e),
+            Ok(nextRoot) => parseDoc(c4, curSection, nextRoot)
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Parse a TOML 1.0 document into a root `TTable` value.
+-- Returns structured `TomlError` with 1-based line and column on syntax errors.
+export pure func parse(text: string) -> Result[TomlValue, TomlError]
+  ensures { match result { Ok(TTable(_)) => true, Ok(_) => false, Err(e) => e.line >= 1 && e.col >= 1 } }
+{
+  parseDoc(makeCursor(text), [], [])
+}

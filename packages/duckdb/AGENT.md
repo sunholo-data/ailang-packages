@@ -1,108 +1,84 @@
 # sunholo/duckdb
 
-DuckDB query client for AILANG. Execute SQL against a local `.db` file and get typed results back. Pure AILANG — no FFI, no Go bindings. Shells out to the `duckdb` CLI binary via `std/process`.
-
-## When to use
-
-- You need to query a DuckDB database file from AILANG
-- You want SQL analytics (GROUP BY, window functions, aggregates) over local data
-- Your pipeline writes a `.db` file in Python/Go and you want to read it in AILANG
+DuckDB query client for AILANG. Execute SQL against a local `.db` file (or `:memory:`) via the `duckdb` CLI (`std/process`), safely escape SQL literals and identifiers, build CSV/Parquet import/export SQL, and decode JSON result rows into typed values with structured `Result` errors.
 
 ## Requirements
 
-- `duckdb` CLI must be on `PATH` (`brew install duckdb` on macOS)
-- Capability: `--caps Process,FS`
+- `duckdb` CLI on `PATH` for `query`/`schema` execution (pure `sql` and `decode` modules require no CLI or capabilities)
+- Package ceiling: `--caps IO,Process,FS` (library queries need only `Process`)
 
 ## Quick start
 
 ```ailang
-import pkg/sunholo/duckdb/types (openDB)
-import pkg/sunholo/duckdb/query (queryAll, scalar)
-import std/json (asString, asNumber, get)
-import std/option (Some, None)
+import pkg/sunholo/duckdb/types (openDB, SqlText, SqlInt)
+import pkg/sunholo/duckdb/sql (defaultCsvOptions, quoteIdent, formatLiteral, buildCopyToCsvSql)
+import pkg/sunholo/duckdb/decode (rowString, rowInt, rowFloat, rowBool)
+import pkg/sunholo/duckdb/query (queryAll)
 
 let db = openDB("data/index.db")
+let safeName = formatLiteral(SqlText("O'Brien"))
+let sql = "SELECT id, name, score, active FROM ${quoteIdent("people")} WHERE name = ${safeName}"
 
--- Query all rows
-match queryAll(db, "SELECT subject, from_email FROM messages LIMIT 5") {
-  Err(e)   => println("error: ${e}"),
-  Ok(rows) =>
-    map(\row.
-      match get(row, "subject") {
-        Some(v) => match asString(v) { Some(s) => println(s), None => () },
-        None    => ()
-      },
-    rows)
-}
-
--- Scalar query
-match scalar(db, "SELECT COUNT(*) FROM messages") {
-  Ok(Some(v)) => match asNumber(v) { Some(n) => println("total: ${show(n)}"), None => () },
-  _           => ()
+match queryAll(db, sql) {
+  Err(e) => println("error: ${e}"),
+  Ok(rows) => match rows {
+    row :: _ => (rowString(row, "name"), rowInt(row, "id"), rowFloat(row, "score"), rowBool(row, "active")),
+    [] => (Err(...), ...)
+  }
 }
 ```
 
-## Exported API
+## Exported modules
 
-### `sunholo/duckdb/types`
+### `sunholo/duckdb/types` (pure)
 
-| Symbol | Kind | Description |
-|--------|------|-------------|
-| `DB` | type | `{ path: string }` — lightweight DB handle |
-| `QueryResult` | type | `{ columns: [string], rows: [Json], rowCount: int }` |
-| `openDB` | func | `(path: string) -> DB` |
+- `DB = { path: string }`
+- `QueryResult = { columns: [string], rows: [Json], rowCount: int }`
+- `SqlLiteral = SqlNull | SqlBool(bool) | SqlInt(int) | SqlFloat(float) | SqlText(string)`
+- `DecodeError = MissingColumn(string) | NullValue(string) | TypeMismatch(string, string, string)`
+- `openDB(path: string) -> DB`
 
-Each row is a `Json` value (a JObject); use `std/json.get` to access fields.
+### `sunholo/duckdb/sql` (pure)
 
-### `sunholo/duckdb/query`
+| Symbol | Description |
+|--------|-------------|
+| `CsvOptions` / `defaultCsvOptions()` | Options record `{ header, delimiter, quote, nullStr }` (use `{ defaultCsvOptions() \| ... }`) |
+| `ParquetOptions` / `defaultParquetOptions()` | Options record `{ compression, overwrite }` (`"zstd"`, `true`) |
+| `escapeSqlString(s)` | Strip NUL bytes and double single quotes (`'` -> `''`) |
+| `quoteString(s)` | Return `'${escapeSqlString(s)}'` |
+| `quoteIdent(ident)` | Double-quote SQL identifier, stripping NUL and doubling `"` |
+| `formatLiteral(lit)` | Render `SqlLiteral` as safe SQL (`NULL`, `TRUE`/`FALSE`, int, float, `'...'`) |
+| `buildCopyToCsvSql(sourceSql, path, opts)` | `COPY (...) TO '...' (FORMAT CSV, ...)` |
+| `buildCopyFromCsvSql(table, path, opts)` | `COPY "..." FROM '...' (FORMAT CSV, ...)` |
+| `buildReadCsvSql(path, opts)` | `SELECT * FROM read_csv('...', ...)` |
+| `buildCreateTableFromCsvSql(table, path, opts)` | `CREATE OR REPLACE TABLE "..." AS SELECT * FROM read_csv(...)` |
+| `buildCopyToParquetSql(sourceSql, path, opts)` | `COPY (...) TO '...' (FORMAT PARQUET, ...)` |
+| `buildReadParquetSql(path)` | `SELECT * FROM read_parquet('...')` |
+| `buildCreateTableFromParquetSql(table, path)` | `CREATE OR REPLACE TABLE "..." AS SELECT * FROM read_parquet(...)` |
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `query` | `(DB, string) -> Result[QueryResult, string] ! {Process}` | Full result with column list |
-| `queryAll` | `(DB, string) -> Result[[Json], string] ! {Process}` | All rows |
-| `queryOne` | `(DB, string) -> Result[Option[Json], string] ! {Process}` | First row or None |
-| `scalar` | `(DB, string) -> Result[Option[Json], string] ! {Process}` | First column of first row |
+### `sunholo/duckdb/decode` (pure)
 
-### `sunholo/duckdb/schema`
+| Symbol | Description |
+|--------|-------------|
+| `rowString(row, col)` / `rowStringOpt(row, col)` | Extract `string` or `Option[string]` (`Result[_, DecodeError]`) |
+| `rowInt(row, col)` / `rowIntOpt(row, col)` | Extract exact `int` (accepts `JInt` and integral `JNumber`; rejects fractional) |
+| `rowFloat(row, col)` / `rowFloatOpt(row, col)` | Extract `float` (accepts `JNumber` and `JInt`) |
+| `rowBool(row, col)` / `rowBoolOpt(row, col)` | Extract `bool` |
+| `formatDecodeError(err)` | Human-readable error message |
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `execScript` | `(DB, string) -> Result[unit, string] ! {Process}` | Run DDL/DML (multi-statement ok) |
-| `tableExists` | `(DB, string) -> Result[bool, string] ! {Process}` | Check if table exists |
+### `sunholo/duckdb/query` (`Process`)
 
-## Accessing row fields
+- `query(db, sql)` — read-only (except `""` / `":memory:"`), returns `Result[QueryResult, string]`
+- `execRaw(db, sql)` — read-write execution
+- `queryAll(db, sql)`, `queryOne(db, sql)`, `scalar(db, sql)`
 
-Each row is a `Json` value (JObject). Use `std/json` helpers:
+### `sunholo/duckdb/schema` (`Process` + pure helpers)
 
-```ailang
-import std/json (get, asString, asNumber, asBool, getString, getNumber)
+- `execScript(db, sql)`, `execScriptFile(db, sqlPath)`, `tableExists(db, name)` (now escaped via `quoteString`)
+- `exportCsv`, `importCsv`, `exportParquet`, `importParquet`
+- `limitsPrelude(memLimit, tempDir)` (pure, escaped via `quoteString`)
+- `tryStrptimeChain(expr, formats)` (pure, escaped via `quoteString`)
 
--- Safe extraction
-match get(row, "subject") { Some(v) => ..., None => ... }
+## Validation
 
--- Convenience (returns Option directly)
-getString(row, "subject")  -- Option[string]
-getNumber(row, "count")    -- Option[float]
-```
-
-## Effects
-
-```
---caps Process,FS
-```
-
-`Process` is required to invoke the `duckdb` CLI. `FS` is used if you check DB file existence before opening.
-
-## Error model
-
-All functions return `Result[_, string]`. Errors include:
-- `"duckdb process error: NotFound(duckdb)"` — duckdb not on PATH
-- `"duckdb error (exit 1): Parser Error: ..."` — SQL syntax error
-- `"failed to parse duckdb output: ..."` — unexpected output format
-
-## Limitations (v0.1.0)
-
-- Read-only focused: `execScript` works for DDL/inserts but bulk loading 13k+ rows via SQL strings is slow — use the Python loader for initial ingestion
-- No parameterised queries: SQL is constructed as strings; callers must sanitise values
-- No connection pooling: each call spawns a new duckdb process
-- `Process` allowlist: if `--process-allowlist` is set, `duckdb` must be included
+Pure unit tests (`sql_test.ail`, `decode_test.ail`, `query_test.ail`, `schema_test.ail`) and offline `_smoke.ail` run without requiring a live `duckdb` CLI. `integration_test.ail` tests live CLI execution when `duckdb` is available.

@@ -1,0 +1,96 @@
+-- Pure offline unit tests for sunholo/worker_rpc/protocol.
+module sunholo/worker_rpc/protocol_test
+
+import std/json (JBool, JInt, JNull, JString, getInt, getString, ja, jint, jo, js, kv)
+import std/list (length as listLength)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains, endsWith, length)
+import ./protocol (
+  EmptyFrame, InvalidEnvelope, InvalidJson, UnexpectedId,
+  makeRequest, makeNotification, makeSuccess, makeErrorResponse,
+  encodeRequest, encodeResponse, encodeBatch,
+  decodeRequest, decodeResponse, decodeLines,
+  frameError, formatFrameError, extractResult, matchResponseId,
+  isNotification, isErrorResponse
+)
+
+test "makeRequest and encodeRequest produce single-line NDJSON frame" {
+  let req = makeRequest(7, "sqlite.query", jo([kv("sql", js("SELECT 1\n+ 2"))])) in
+  let line = encodeRequest(req) in
+  endsWith(line, "\n") &&
+  (not isNotification(req)) &&
+  match decodeRequest(line) {
+    Ok(r) => r.jsonrpc == "2.0" && r.id == Some(7) && r.method == "sqlite.query",
+    Err(_) => false
+  }
+}
+
+test "makeNotification has no id and round-trips through decodeRequest" {
+  let n = makeNotification("worker.ping", ja([])) in
+  let line = encodeRequest(n) in
+  isNotification(n) &&
+  match decodeRequest(line) {
+    Ok(r) => r.id == None && r.method == "worker.ping",
+    Err(_) => false
+  }
+}
+
+test "encodeResponse and decodeResponse round-trip success payload" {
+  let resp = makeSuccess(42, jo([kv("ok", JBool(true)), kv("rows", jint(3))])) in
+  let line = encodeResponse(resp) in
+  (not isErrorResponse(resp)) &&
+  match decodeResponse(line) {
+    Ok(r) =>
+      match matchResponseId(42, r) {
+        Ok(v) => getInt(v, "rows") == Some(3),
+        Err(_) => false
+      },
+    Err(_) => false
+  }
+}
+
+test "frameError encodes valid JSON-RPC 2.0 error response" {
+  let line = frameError(Some(9), -32601, "method not found") in
+  endsWith(line, "\n") &&
+  match decodeResponse(line) {
+    Ok(r) =>
+      isErrorResponse(r) &&
+      r.id == Some(9) &&
+      match extractResult(r) {
+        Err(err) => err.code == -32601 && err.message == "method not found",
+        Ok(_) => false
+      },
+    Err(_) => false
+  }
+}
+
+test "encodeBatch and decodeLines handle multi-frame NDJSON streams" {
+  let r1 = makeRequest(1, "ping", ja([])) in
+  let r2 = makeRequest(2, "echo", jo([kv("msg", js("hi"))])) in
+  let batch = encodeBatch([r1, r2]) in
+  let okLine1 = encodeResponse(makeSuccess(1, js("pong"))) in
+  let okLine2 = frameError(Some(2), -32000, "boom") in
+  let decoded = decodeLines("${okLine1}\n\n${okLine2}") in
+  encodeBatch([]) == "" &&
+  contains(batch, "\"method\":\"ping\"") &&
+  contains(batch, "\"method\":\"echo\"") &&
+  listLength(decoded) == 2
+}
+
+test "decodeResponse rejects invalid frames and mismatched IDs" {
+  let e1 = decodeResponse("   ") in
+  let e2 = decodeResponse("{not json") in
+  let e3 = decodeResponse("{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":1}") in
+  let e4 = decodeResponse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"x\"}}") in
+  let e5 = decodeResponse("{\"jsonrpc\":\"2.0\",\"id\":1}") in
+  let idMismatch = matchResponseId(10, makeSuccess(11, JNull)) in
+  e1 == Err(EmptyFrame) &&
+  (match e2 { Err(InvalidJson(_)) => true, _ => false }) &&
+  (match e3 { Err(InvalidEnvelope(_)) => true, _ => false }) &&
+  (match e4 { Err(InvalidEnvelope(_)) => true, _ => false }) &&
+  (match e5 { Err(InvalidEnvelope(_)) => true, _ => false }) &&
+  idMismatch == Err(UnexpectedId(10, 11)) &&
+  length(formatFrameError(EmptyFrame)) > 0 &&
+  length(formatFrameError(UnexpectedId(1, 2))) > 0
+}

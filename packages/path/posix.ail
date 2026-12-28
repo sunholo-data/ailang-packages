@@ -1,0 +1,237 @@
+-- Pure POSIX path manipulation (forward-slash paths, zero FS effects).
+module sunholo/path/posix
+
+import std/list (drop, foldl, length as listLen, reverse, take)
+import std/option (None, Option, Some)
+import std/string (charAt, join as strJoin, length, split as strSplit, startsWith, substring)
+
+-- True if p starts with '/'.
+export pure func isAbsolute(p: string) -> bool
+  ensures { result == startsWith(p, "/") }
+{
+  startsWith(p, "/")
+}
+
+-- Split a string into non-empty path segments around '/'.
+pure func splitNonEmpty(parts: [string], acc: [string]) -> [string] =
+  match parts {
+    [] => reverse(acc),
+    p :: rest =>
+      if p == "" then splitNonEmpty(rest, acc)
+      else splitNonEmpty(rest, p :: acc)
+  }
+
+-- Collapse '.' and '..' segments on a reversed accumulator stack.
+pure func normLoop(parts: [string], abs: bool, stack: [string]) -> [string] =
+  match parts {
+    [] => reverse(stack),
+    "." :: rest => normLoop(rest, abs, stack),
+    ".." :: rest =>
+      match stack {
+        [] => if abs then normLoop(rest, abs, []) else normLoop(rest, abs, [".."]),
+        ".." :: _ => normLoop(rest, abs, ".." :: stack),
+        _ :: tail => normLoop(rest, abs, tail)
+      },
+    seg :: rest => normLoop(rest, abs, seg :: stack)
+  }
+
+-- Normalize a POSIX path: collapse duplicate slashes, resolve '.' and '..'.
+-- Returns "." for empty or self-cancelling relative paths, "/" for root.
+export pure func normalize(p: string) -> string
+  ensures { length(result) > 0 }
+{
+  if p == "" then "."
+  else {
+    let abs = startsWith(p, "/")
+    let raw = splitNonEmpty(strSplit(p, "/"), [])
+    let collapsed = normLoop(raw, abs, [])
+    let body = strJoin("/", collapsed)
+    if abs then "/${body}"
+    else if body == "" then "."
+    else body
+  }
+}
+
+-- Join two POSIX path segments. If b is absolute, returns normalize(b).
+export pure func join(a: string, b: string) -> string
+  ensures { length(result) > 0 }
+{
+  if b == "" then normalize(a)
+  else if startsWith(b, "/") then normalize(b)
+  else if a == "" then normalize(b)
+  else normalize("${a}/${b}")
+}
+
+-- Join a list of POSIX path segments left-to-right.
+export pure func joinAll(parts: [string]) -> string
+  ensures { length(result) > 0 }
+{
+  match parts {
+    [] => ".",
+    first :: rest => foldl(\acc seg. join(acc, seg), first, rest)
+  }
+}
+
+-- Strip trailing slashes from a path, keeping "/" intact.
+pure func stripTrailingSlashes(p: string) -> string {
+  let n = length(p)
+  if n <= 1 then p
+  else if charAt(p, n - 1) == "/" then stripTrailingSlashes(substring(p, 0, n - 1))
+  else p
+}
+
+-- Find the index of the last occurrence of needle (single char) in s, or -1.
+pure func lastIndexOf(s: string, needle: string, i: int, lastIdx: int) -> int =
+  if i >= length(s) then lastIdx
+  else if charAt(s, i) == needle then lastIndexOf(s, needle, i + 1, i)
+  else lastIndexOf(s, needle, i + 1, lastIdx)
+
+-- Split a POSIX path into (dirname, basename) following POSIX / Go path semantics:
+-- trailing slashes are ignored (except for root "/").
+export pure func split(p: string) -> (string, string)
+  ensures { match result { (d, _) => length(d) > 0 } }
+{
+  if p == "" then (".", "")
+  else {
+    let trimmed = stripTrailingSlashes(p)
+    if trimmed == "/" then ("/", "")
+    else {
+      let idx = lastIndexOf(trimmed, "/", 0, -1)
+      if idx < 0 then (".", trimmed)
+      else if idx == 0 then ("/", substring(trimmed, 1, length(trimmed)))
+      else (substring(trimmed, 0, idx), substring(trimmed, idx + 1, length(trimmed)))
+    }
+  }
+}
+
+-- Directory component of p (POSIX semantics: dirname("/a/b/") == "/a", dirname("foo") == ".").
+export pure func dirname(p: string) -> string
+  ensures { length(result) > 0 }
+{
+  let (d, _) = split(p)
+  d
+}
+
+-- Final path element of p (POSIX semantics: basename("/a/b/") == "b", basename("/") == "/").
+export pure func basename(p: string) -> string
+  ensures {
+    length(result) <= length(p),
+    if p == "" then result == "" else true,
+    if p == "/" then result == "/" else true
+  }
+{
+  if p == "" then ""
+  else {
+    let trimmed = stripTrailingSlashes(p)
+    if trimmed == "/" then "/"
+    else {
+      let (_, b) = split(trimmed)
+      b
+    }
+  }
+}
+
+-- Split a path into (rootWithoutExt, ext) where ext starts with '.' (or "" if none).
+-- Leading dots on a filename (e.g. ".bashrc") are NOT treated as extensions.
+export pure func splitExt(p: string) -> (string, string)
+  ensures { match result { (root, e) => length(root) + length(e) == length(p) } }
+{
+  let n = length(p)
+  if n == 0 then ("", "")
+  else {
+    let slashIdx = lastIndexOf(p, "/", 0, -1)
+    let baseStart = slashIdx + 1
+    let dotIdx = lastIndexOf(p, ".", baseStart, -1)
+    -- Dot at start of basename (e.g. ".env") or immediately after another dot only is not an ext.
+    if dotIdx <= baseStart then (p, "")
+    else (substring(p, 0, dotIdx), substring(p, dotIdx, n))
+  }
+}
+
+-- File extension including leading dot (e.g. ".gz"), or "" if none.
+export pure func ext(p: string) -> string
+  ensures { length(result) <= length(p) }
+{
+  let (_, e) = splitExt(p)
+  e
+}
+
+-- Filename without directory prefix or final extension (e.g. stem("/a/b.tar.gz") == "b.tar").
+export pure func stem(p: string) -> string
+  ensures { length(result) <= length(basename(p)) }
+{
+  let b = basename(p)
+  let (s, _) = splitExt(b)
+  s
+}
+
+pure func countCommon(xs: [string], ys: [string], acc: int) -> int =
+  match (xs, ys) {
+    (x :: rx, y :: ry) => if x == y then countCommon(rx, ry, acc + 1) else acc,
+    _ => acc
+  }
+
+pure func repeatDots(n: int, acc: [string]) -> [string] =
+  if n <= 0 then acc else repeatDots(n - 1, ".." :: acc)
+
+-- Compute a relative POSIX path from `base` to `target`.
+-- Returns None if one path is absolute and the other is relative.
+export pure func relative(base: string, target: string) -> Option[string]
+  ensures { match result { Some(r) => length(r) > 0, None => isAbsolute(base) != isAbsolute(target) } }
+{
+  let nb = normalize(base)
+  let nt = normalize(target)
+  let ab = startsWith(nb, "/")
+  let at = startsWith(nt, "/")
+  if ab != at then None
+  else {
+    let bSegs = splitNonEmpty(strSplit(nb, "/"), [])
+    let tSegs = splitNonEmpty(strSplit(nt, "/"), [])
+    let bClean = match bSegs { ["."] => [], _ => bSegs }
+    let tClean = match tSegs { ["."] => [], _ => tSegs }
+    let k = countCommon(bClean, tClean, 0)
+    let up = repeatDots(listLen(bClean) - k, [])
+    let down = drop(k, tClean)
+    let combined = foldl(\acc seg. acc ++ [seg], up, down)
+    let body = strJoin("/", combined)
+    Some(if body == "" then "." else body)
+  }
+}
+
+pure func commonSegs(xs: [string], ys: [string], acc: [string]) -> [string] =
+  match (xs, ys) {
+    (x :: rx, y :: ry) => if x == y then commonSegs(rx, ry, x :: acc) else reverse(acc),
+    _ => reverse(acc)
+  }
+
+-- Longest common directory prefix across a list of normalized POSIX paths.
+-- Returns None if the list is empty or mixes absolute and relative paths.
+export pure func commonPrefix(paths: [string]) -> Option[string]
+  ensures { match result { Some(_) => listLen(paths) > 0, None => true } }
+{
+  match paths {
+    [] => None,
+    first :: rest => {
+      let nf = normalize(first)
+      let abs = startsWith(nf, "/")
+      let fSegs = match splitNonEmpty(strSplit(nf, "/"), []) { ["."] => [], s => s }
+      commonPrefixLoop(rest, abs, fSegs)
+    }
+  }
+}
+
+pure func commonPrefixLoop(rest: [string], abs: bool, prefix: [string]) -> Option[string] =
+  match rest {
+    [] => {
+      let body = strJoin("/", prefix)
+      Some(if abs then "/${body}" else if body == "" then "." else body)
+    },
+    p :: tail => {
+      let np = normalize(p)
+      if startsWith(np, "/") != abs then None
+      else {
+        let segs = match splitNonEmpty(strSplit(np, "/"), []) { ["."] => [], s => s }
+        commonPrefixLoop(tail, abs, commonSegs(prefix, segs, []))
+      }
+    }
+  }

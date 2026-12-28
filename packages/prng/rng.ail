@@ -1,0 +1,138 @@
+-- Pure deterministic SplitMix64 PRNG with explicit splittable state.
+--
+-- All functions are pure (! {}) and 64-bit signed-int safe on both the
+-- evaluator and strict bytecode VM. Zero ambient Rand or IO effects.
+module sunholo/prng/rng
+
+import std/math (bitwiseOr, intToFloat, shiftRightLogical)
+
+-- Explicit PRNG stream state. `gamma` is always odd so every stream has period 2^64.
+export type Rng = {
+  state: int,
+  gamma: int
+} deriving (Eq)
+
+-- Finalizer mixing function (SplitMix64 / MurmurHash3 Stafford variant 13).
+pure func mix64(x: int) -> int {
+  let z1 = (x ^ shiftRightLogical(x, 30)) * -4658895280553007687
+  let z2 = (z1 ^ shiftRightLogical(z1, 27)) * -7723592293110705685
+  z2 ^ shiftRightLogical(z2, 31)
+}
+
+-- Create a deterministic PRNG stream from an arbitrary 64-bit seed.
+-- Matches canonical SplitMix64 output vectors for all seeds.
+export pure func fromSeed(seed: int) -> Rng
+  ensures { result.state == seed, result.gamma == -7046029254386353131 }
+{
+  { state: seed, gamma: -7046029254386353131 }
+}
+
+-- Extract the internal state word (for checkpointing or serialization).
+export pure func stateOf(rng: Rng) -> int
+  ensures { result == rng.state }
+{
+  rng.state
+}
+
+-- Extract the odd stream increment gamma (for checkpointing or serialization).
+export pure func gammaOf(rng: Rng) -> int
+  ensures { result == rng.gamma }
+{
+  rng.gamma
+}
+
+-- Convert a raw 64-bit integer word into a uniform float in [0.0, 1.0)
+-- using the top 53 bits for full IEEE-754 double significand precision.
+export pure func wordToUnitFloat(z: int) -> float
+  ensures { result >= 0.0, result < 1.0 }
+{
+  intToFloat(shiftRightLogical(z, 11)) * (1.0 / 9007199254740992.0)
+}
+
+-- Draw the next signed 64-bit pseudorandom integer and advance the stream.
+export pure func nextInt(rng: Rng) -> (int, Rng)
+  ensures { match result { (_, r1) => r1.gamma == rng.gamma } }
+{
+  let nextState = rng.state + rng.gamma
+  (mix64(nextState), { rng | state: nextState })
+}
+
+-- Split a stream into two statistically independent, disjoint child streams.
+-- Neither child reproduces subsequent outputs of the original stream.
+export pure func split(rng: Rng) -> (Rng, Rng)
+  ensures { match result { (l, r) => (l.gamma & 1) == 1 && (r.gamma & 1) == 1 } }
+{
+  let s1 = rng.state + rng.gamma
+  let s2 = s1 + rng.gamma
+  let s3 = s2 + rng.gamma
+  let left = { state: mix64(s1), gamma: bitwiseOr(mix64(s2), 1) }
+  let right = { state: mix64(s3), gamma: bitwiseOr(mix64(s3 + 5871781006564002453), 1) }
+  (left, right)
+}
+
+-- Rejection-sample uniformly in [0, span) using non-negative 63-bit words.
+-- Avoids modulo bias and signed overflow for all 1 <= span <= maxInt64.
+pure func sampleBelow(span: int, rng: Rng, remaining: int) -> (int, Rng) {
+  let (z, r1) = nextInt(rng)
+  let u = shiftRightLogical(z, 1)
+  let rem = u % span
+  if remaining <= 0 || u - rem <= 9223372036854775807 - (span - 1) then
+    (rem, r1)
+  else
+    sampleBelow(span, r1, remaining - 1)
+}
+
+-- Full-range fallback when hi - lo overflows signed int64 (e.g. lo < 0, hi > 0).
+pure func sampleFullRange(lo: int, hi: int, rng: Rng, remaining: int) -> (int, Rng) {
+  let (z, r1) = nextInt(rng)
+  if remaining <= 0 || (z >= lo && z < hi) then
+    (z, r1)
+  else
+    sampleFullRange(lo, hi, r1, remaining - 1)
+}
+
+-- Draw a uniformly distributed integer in the half-open interval [lo, hi).
+-- Caller must ensure lo < hi.
+export pure func nextRange(lo: int, hi: int, rng: Rng) -> (int, Rng)
+  requires { lo < hi }
+  ensures { match result { (v, r1) => v >= lo && v < hi && r1.gamma == rng.gamma } }
+{
+  let span = hi - lo
+  if span > 0 then {
+    let (offset, r1) = sampleBelow(span, rng, 64)
+    (lo + offset, r1)
+  } else
+    sampleFullRange(lo, hi, rng, 256)
+}
+
+-- Draw a uniform float in [0.0, 1.0) with 53-bit significand precision.
+export pure func nextFloat(rng: Rng) -> (float, Rng)
+  ensures { match result { (u, r1) => u >= 0.0 && u < 1.0 && r1.gamma == rng.gamma } }
+{
+  let (z, r1) = nextInt(rng)
+  (wordToUnitFloat(z), r1)
+}
+
+-- Draw a fair boolean (p = 0.5) using the top bit of the mixed word.
+export pure func nextBool(rng: Rng) -> (bool, Rng)
+  ensures { match result { (_, r1) => r1.gamma == rng.gamma } }
+{
+  let (z, r1) = nextInt(rng)
+  (z < 0, r1)
+}
+
+-- Draw a Bernoulli(p) boolean trial. Caller must ensure 0.0 <= p <= 1.0.
+export pure func nextBernoulli(p: float, rng: Rng) -> (bool, Rng)
+  requires { p >= 0.0, p <= 1.0 }
+  ensures { match result { (_, r1) => r1.gamma == rng.gamma } }
+{
+  let (u, r1) = nextFloat(rng)
+  (u < p, r1)
+}
+
+-- Clamp a probability-like float into [0.0, 1.0].
+export pure func clampProb(p: float) -> float
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  if p < 0.0 then 0.0 else if p > 1.0 then 1.0 else p
+}

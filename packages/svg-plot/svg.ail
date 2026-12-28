@@ -1,0 +1,505 @@
+-- Pure deterministic standalone SVG chart renderer for sunholo/plot_spec.
+--
+-- Depends on sunholo/plot_spec, sunholo/color, sunholo/scales, and sunholo/format_num.
+-- Emits well-formed XML-escaped <svg xmlns="http://www.w3.org/2000/svg" viewBox="...">.
+module sunholo/svg_plot/svg
+
+import std/list (any, concat, dedup, enumerate, foldl, length as listLen, map)
+import std/math (absFloat, floatToInt, intToFloat)
+import std/option (None, Option, Some)
+import std/result (Err, Ok)
+import std/string (concat as sconcat, contains, intToStr, join, replaceMany)
+import pkg/sunholo/color/types (Rgb, rgb)
+import pkg/sunholo/color/convert (toHex)
+import pkg/sunholo/color/palette (samplePalette)
+import pkg/sunholo/format_num/format (formatCompact, formatFixed)
+import pkg/sunholo/scales/scale (applyBand, applyLinear, bandScale, bandwidth, linearScale)
+import pkg/sunholo/scales/ticks (niceDomain, niceTicks)
+import pkg/sunholo/plot_spec/spec (Area, Bar, BinRange, Box, BoxStats, Category, Datum, HeatCell, Line, PlotSpec, Point, Rect, Series, XY)
+
+export type SvgOptions = {
+  marginTop: int,
+  marginRight: int,
+  marginBottom: int,
+  marginLeft: int,
+  pointRadius: float,
+  strokeWidth: float,
+  showBackground: bool,
+  showLegend: Option[bool]
+} deriving (Eq)
+
+-- Default SVG layout options suitable for 640x400 plots.
+export pure func defaultSvgOptions() -> SvgOptions
+  ensures { result.marginTop > 0, result.marginRight > 0, result.marginBottom > 0, result.marginLeft > 0, result.pointRadius > 0.0, result.strokeWidth > 0.0 }
+{
+  {
+    marginTop: 44,
+    marginRight: 28,
+    marginBottom: 48,
+    marginLeft: 60,
+    pointRadius: 4.0,
+    strokeWidth: 2.0,
+    showBackground: true,
+    showLegend: None
+  }
+}
+
+-- Escape XML text and attribute special characters (&, <, >, ", ').
+export pure func escapeXmlAttr(s: string) -> string
+  ensures { !contains(result, "<"), !contains(result, ">"), (s == "") == (result == "") }
+{
+  replaceMany(s, [
+    ("&", "&amp;"),
+    ("<", "&lt;"),
+    (">", "&gt;"),
+    ("\"", "&quot;"),
+    ("'", "&apos;")
+  ])
+}
+
+pure func cleanNegZero(v: float) -> float =
+  if v == 0.0 then 0.0 else v
+
+-- Format a numeric tick label cleanly using sunholo/format_num.
+export pure func formatTickLabel(v: float) -> string
+  ensures { result != "" }
+{
+  let x = cleanNegZero(v)
+  let ax = absFloat(x)
+  if ax >= 10000.0 then formatCompact(x, 1)
+  else if ax > 0.0 && ax < 0.01 then formatFixed(x, 4)
+  else {
+    let rounded = intToFloat(floatToInt(x))
+    if absFloat(x - rounded) < 1.0e-9 then intToStr(floatToInt(x))
+    else formatFixed(x, 2)
+  }
+}
+
+pure func fmtCoord(v: float) -> string = formatFixed(cleanNegZero(v), 2)
+
+pure func paletteColor(palette: [Rgb], idx: int) -> Rgb = {
+  let n = listLen(palette)
+  if n == 0 then rgb(31, 119, 180)
+  else nthColor(palette, idx % n)
+}
+
+pure func nthColor(xs: [Rgb], idx: int) -> Rgb =
+  match xs {
+    [] => rgb(31, 119, 180),
+    h :: t => if idx <= 0 then h else nthColor(t, idx - 1)
+  }
+
+pure func layerColor(spec: PlotSpec, layer: Series, idx: int) -> string =
+  match layer.color {
+    Some(c) => toHex(c),
+    None => toHex(paletteColor(spec.palette, idx))
+  }
+
+pure func allData(layers: [Series], acc: [Datum]) -> [Datum] =
+  match layers {
+    [] => acc,
+    l :: rest => allData(rest, concat(acc, l.data))
+  }
+
+pure func minF(a: float, b: float) -> float = if a < b then a else b
+pure func maxF(a: float, b: float) -> float = if a > b then a else b
+
+pure func safeBounds(vals: [float], zero: bool) -> (float, float) =
+  match vals {
+    [] => (0.0, 1.0),
+    h :: t => {
+      let lo0 = foldl(minF, h, t)
+      let hi0 = foldl(maxF, h, t)
+      let lo1 = if zero && lo0 > 0.0 then 0.0 else lo0
+      let hi1 = if zero && hi0 < 0.0 then 0.0 else hi0
+      if lo1 == hi1 then (lo1 - 1.0, hi1 + 1.0) else (lo1, hi1)
+    }
+  }
+
+pure func extractXFloats(ds: [Datum], acc: [float]) -> [float] =
+  match ds {
+    [] => acc,
+    d :: rest => match d {
+      XY(x, _, _) => extractXFloats(rest, x :: acc),
+      BinRange(lo, hi, _) => extractXFloats(rest, lo :: (hi :: acc)),
+      _ => extractXFloats(rest, acc)
+    }
+  }
+
+pure func extractYFloats(ds: [Datum], acc: [float]) -> [float] =
+  match ds {
+    [] => acc,
+    d :: rest => match d {
+      XY(_, y, _) => extractYFloats(rest, y :: acc),
+      Category(_, y, _) => extractYFloats(rest, y :: acc),
+      BinRange(_, _, c) => extractYFloats(rest, c :: acc),
+      BoxStats(_, lo, _, _, _, hi) => extractYFloats(rest, lo :: (hi :: acc)),
+      _ => extractYFloats(rest, acc)
+    }
+  }
+
+pure func extractXCategories(ds: [Datum], acc: [string]) -> [string] =
+  match ds {
+    [] => dedup(reverseStrings(acc, [])),
+    d :: rest => match d {
+      Category(lbl, _, _) => extractXCategories(rest, lbl :: acc),
+      BoxStats(lbl, _, _, _, _, _) => extractXCategories(rest, lbl :: acc),
+      HeatCell(xc, _, _) => extractXCategories(rest, xc :: acc),
+      _ => extractXCategories(rest, acc)
+    }
+  }
+
+pure func extractYCategories(ds: [Datum], acc: [string]) -> [string] =
+  match ds {
+    [] => dedup(reverseStrings(acc, [])),
+    d :: rest => match d {
+      HeatCell(_, yc, _) => extractYCategories(rest, yc :: acc),
+      _ => extractYCategories(rest, acc)
+    }
+  }
+
+pure func extractHeatValues(ds: [Datum], acc: [float]) -> [float] =
+  match ds {
+    [] => acc,
+    d :: rest => match d {
+      HeatCell(_, _, v) => extractHeatValues(rest, v :: acc),
+      _ => extractHeatValues(rest, acc)
+    }
+  }
+
+pure func reverseStrings(xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => acc,
+    h :: t => reverseStrings(t, h :: acc)
+  }
+
+pure func hasAnyHeat(ds: [Datum]) -> bool =
+  any(\d. match d { HeatCell(_, _, _) => true, _ => false }, ds)
+
+pure func hasAnyCatOrBox(ds: [Datum]) -> bool =
+  any(\d. match d { Category(_, _, _) => true, BoxStats(_, _, _, _, _, _) => true, _ => false }, ds)
+
+pure func textEl(x: float, y: float, anchor: string, size: int, fill: string, font: string, content: string) -> string =
+  sconcat([
+    "<text x=\"", fmtCoord(x), "\" y=\"", fmtCoord(y),
+    "\" text-anchor=\"", anchor,
+    "\" font-family=\"", escapeXmlAttr(font),
+    "\" font-size=\"", intToStr(size),
+    "\" fill=\"", fill, "\">",
+    escapeXmlAttr(content), "</text>"
+  ])
+
+pure func lineEl(x1: float, y1: float, x2: float, y2: float, stroke: string, width: float) -> string =
+  sconcat([
+    "<line x1=\"", fmtCoord(x1), "\" y1=\"", fmtCoord(y1),
+    "\" x2=\"", fmtCoord(x2), "\" y2=\"", fmtCoord(y2),
+    "\" stroke=\"", stroke, "\" stroke-width=\"", fmtCoord(width), "\" />"
+  ])
+
+pure func rectEl(x: float, y: float, w: float, h: float, fill: string, stroke: string, opacity: string) -> string =
+  sconcat([
+    "<rect x=\"", fmtCoord(x), "\" y=\"", fmtCoord(y),
+    "\" width=\"", fmtCoord(maxF(0.0, w)), "\" height=\"", fmtCoord(maxF(0.0, h)),
+    "\" fill=\"", fill, "\" stroke=\"", stroke, "\" fill-opacity=\"", opacity, "\" />"
+  ])
+
+pure func renderLegendSvg(spec: PlotSpec, xPos: float, yStart: float) -> string = {
+  let theme = spec.theme
+  let txtHex = toHex(theme.textColor)
+  let items = map(\entry. {
+    let (idx, layer) = entry
+    let y = yStart + intToFloat(idx * 18)
+    let col = layerColor(spec, layer, idx)
+    sconcat([
+      rectEl(xPos, y - 9.0, 10.0, 10.0, col, "none", "1"),
+      textEl(xPos + 15.0, y, "start", theme.fontSize, txtHex, theme.fontFamily, layer.name)
+    ])
+  }, enumerate(spec.layers))
+  sconcat(["<g class=\"legend\">", join("", items), "</g>"])
+}
+
+pure func renderXyPoints(pts: [(float, float)], sx: float -> float, sy: float -> float, col: string, r: float) -> string =
+  join("", map(\p. match p {
+    (x, y) =>
+      sconcat([
+        "<circle cx=\"", fmtCoord(sx(x)), "\" cy=\"", fmtCoord(sy(y)),
+        "\" r=\"", fmtCoord(r), "\" fill=\"", col, "\" fill-opacity=\"0.85\" />"
+      ])
+  }, pts))
+
+pure func renderXyLine(pts: [(float, float)], sx: float -> float, sy: float -> float, col: string, sw: float, fillArea: bool, baseY: float) -> string =
+  match pts {
+    [] => "",
+    first :: _ => {
+      let coords = join(" ", map(\p. match p { (x, y) => sconcat([fmtCoord(sx(x)), ",", fmtCoord(sy(y))]) }, pts))
+      let stroke = sconcat(["<polyline fill=\"none\" stroke=\"", col, "\" stroke-width=\"", fmtCoord(sw), "\" points=\"", coords, "\" />"])
+      if !fillArea then stroke
+      else {
+        let last = lastPair(pts, first)
+        let (x0, _) = first
+        let (xn, _) = last
+        let poly = sconcat([fmtCoord(sx(x0)), ",", fmtCoord(baseY), " ", coords, " ", fmtCoord(sx(xn)), ",", fmtCoord(baseY)])
+        sconcat(["<polygon fill=\"", col, "\" fill-opacity=\"0.2\" stroke=\"none\" points=\"", poly, "\" />", stroke])
+      }
+    }
+  }
+
+pure func lastPair(xs: [(float, float)], fallback: (float, float)) -> (float, float) =
+  match xs {
+    [] => fallback,
+    [h] => h,
+    _ :: t => lastPair(t, fallback)
+  }
+
+pure func extractXyPairs(ds: [Datum]) -> [(float, float)] =
+  reversePairs(foldl(\acc d. match d { XY(x, y, _) => (x, y) :: acc, _ => acc }, [], ds), [])
+
+pure func reversePairs(xs: [(float, float)], acc: [(float, float)]) -> [(float, float)] =
+  match xs {
+    [] => acc,
+    h :: t => reversePairs(t, h :: acc)
+  }
+
+pure func renderLayerNumeric(
+  spec: PlotSpec,
+  opts: SvgOptions,
+  layer: Series,
+  idx: int,
+  sx: float -> float,
+  sy: float -> float,
+  yBottom: float,
+  zeroY: float
+) -> string = {
+  let col = layerColor(spec, layer, idx)
+  match layer.mark {
+    Point => renderXyPoints(extractXyPairs(layer.data), sx, sy, col, opts.pointRadius),
+    Line => renderXyLine(extractXyPairs(layer.data), sx, sy, col, opts.strokeWidth, false, yBottom),
+    Area => renderXyLine(extractXyPairs(layer.data), sx, sy, col, opts.strokeWidth, true, yBottom),
+    Bar => join("", map(\d. match d {
+      BinRange(lo, hi, c) => {
+        let px0 = sx(lo)
+        let px1 = sx(hi)
+        let pyTop = sy(c)
+        rectEl(minF(px0, px1), minF(pyTop, zeroY), absFloat(px1 - px0), absFloat(zeroY - pyTop), col, toHex(spec.theme.background), "0.9")
+      },
+      _ => ""
+    }, layer.data)),
+    _ => ""
+  }
+}
+
+pure func renderNumericPlot(spec: PlotSpec, opts: SvgOptions, ds: [Datum], pLeft: float, pTop: float, pWidth: float, pHeight: float, showLeg: bool) -> string = {
+  let theme = spec.theme
+  let txtHex = toHex(theme.textColor)
+  let axHex = toHex(theme.axisColor)
+  let gridHex = toHex(theme.gridColor)
+  let (xRawLo, xRawHi) = safeBounds(extractXFloats(ds, []), spec.xAxis.zero)
+  let (yRawLo, yRawHi) = safeBounds(extractYFloats(ds, []), spec.yAxis.zero)
+  let xTarget = if spec.xAxis.tickCount < 2 then 2 else spec.xAxis.tickCount
+  let yTarget = if spec.yAxis.tickCount < 2 then 2 else spec.yAxis.tickCount
+  let (xLo, xHi) = niceDomain(xRawLo, xRawHi, xTarget)
+  let (yLo, yHi) = niceDomain(yRawLo, yRawHi, yTarget)
+  let xScaleRes = linearScale(xLo, xHi, pLeft, pLeft + pWidth)
+  let yScaleRes = linearScale(yLo, yHi, pTop + pHeight, pTop)
+  match (xScaleRes, yScaleRes) {
+    (Ok(xSc), Ok(ySc)) => {
+      let sx = \v. applyLinear(xSc, v)
+      let sy = \v. applyLinear(ySc, v)
+      let xTicks = niceTicks(xLo, xHi, xTarget)
+      let yTicks = niceTicks(yLo, yHi, yTarget)
+      let yBottom = pTop + pHeight
+      let zeroY = if yLo <= 0.0 && yHi >= 0.0 then sy(0.0) else yBottom
+      let xGridAndLabels = join("", map(\tv. {
+        let px = sx(tv)
+        let g = if spec.xAxis.showGrid then lineEl(px, pTop, px, yBottom, gridHex, 1.0) else ""
+        let tk = lineEl(px, yBottom, px, yBottom + 5.0, axHex, 1.0)
+        let lbl = textEl(px, yBottom + 18.0, "middle", theme.fontSize, txtHex, theme.fontFamily, formatTickLabel(tv))
+        sconcat([g, tk, lbl])
+      }, xTicks))
+      let yGridAndLabels = join("", map(\tv. {
+        let py = sy(tv)
+        let g = if spec.yAxis.showGrid then lineEl(pLeft, py, pLeft + pWidth, py, gridHex, 1.0) else ""
+        let tk = lineEl(pLeft - 5.0, py, pLeft, py, axHex, 1.0)
+        let lbl = textEl(pLeft - 9.0, py + 4.0, "end", theme.fontSize, txtHex, theme.fontFamily, formatTickLabel(tv))
+        sconcat([g, tk, lbl])
+      }, yTicks))
+      let axes = sconcat([
+        lineEl(pLeft, yBottom, pLeft + pWidth, yBottom, axHex, 1.0),
+        lineEl(pLeft, pTop, pLeft, yBottom, axHex, 1.0)
+      ])
+      let marks = join("", map(\entry. {
+        let (idx, layer) = entry
+        sconcat(["<g class=\"layer\">", renderLayerNumeric(spec, opts, layer, idx, sx, sy, yBottom, zeroY), "</g>"])
+      }, enumerate(spec.layers)))
+      let leg = if showLeg then renderLegendSvg(spec, pLeft + pWidth + 12.0, pTop + 12.0) else ""
+      sconcat([xGridAndLabels, yGridAndLabels, axes, marks, leg])
+    },
+    _ => ""
+  }
+}
+
+pure func renderCatOrBoxPlot(spec: PlotSpec, opts: SvgOptions, ds: [Datum], pLeft: float, pTop: float, pWidth: float, pHeight: float, showLeg: bool) -> string = {
+  let theme = spec.theme
+  let txtHex = toHex(theme.textColor)
+  let axHex = toHex(theme.axisColor)
+  let gridHex = toHex(theme.gridColor)
+  let cats = extractXCategories(ds, [])
+  let (yRawLo, yRawHi) = safeBounds(extractYFloats(ds, []), spec.yAxis.zero)
+  let yTarget = if spec.yAxis.tickCount < 2 then 2 else spec.yAxis.tickCount
+  let (yLo, yHi) = niceDomain(yRawLo, yRawHi, yTarget)
+  let xScaleRes = bandScale(cats, pLeft, pLeft + pWidth, 0.2, 0.15)
+  let yScaleRes = linearScale(yLo, yHi, pTop + pHeight, pTop)
+  match (xScaleRes, yScaleRes) {
+    (Ok(xSc), Ok(ySc)) => {
+      let bw = bandwidth(xSc)
+      let sy = \v. applyLinear(ySc, v)
+      let yBottom = pTop + pHeight
+      let zeroY = if yLo <= 0.0 && yHi >= 0.0 then sy(0.0) else yBottom
+      let yTicks = niceTicks(yLo, yHi, yTarget)
+      let yGrid = join("", map(\tv. {
+        let py = sy(tv)
+        let g = if spec.yAxis.showGrid then lineEl(pLeft, py, pLeft + pWidth, py, gridHex, 1.0) else ""
+        let tk = lineEl(pLeft - 5.0, py, pLeft, py, axHex, 1.0)
+        let lbl = textEl(pLeft - 9.0, py + 4.0, "end", theme.fontSize, txtHex, theme.fontFamily, formatTickLabel(tv))
+        sconcat([g, tk, lbl])
+      }, yTicks))
+      let xLabels = join("", map(\cat. match applyBand(xSc, cat) {
+        Some(bx) => textEl(bx + bw * 0.5, yBottom + 18.0, "middle", theme.fontSize, txtHex, theme.fontFamily, cat),
+        None => ""
+      }, cats))
+      let axes = sconcat([
+        lineEl(pLeft, yBottom, pLeft + pWidth, yBottom, axHex, 1.0),
+        lineEl(pLeft, pTop, pLeft, yBottom, axHex, 1.0)
+      ])
+      let marks = join("", map(\entry. {
+        let (idx, layer) = entry
+        let col = layerColor(spec, layer, idx)
+        join("", map(\d. match d {
+          Category(lbl, y, _) => match applyBand(xSc, lbl) {
+            Some(bx) => {
+              let py = sy(y)
+              rectEl(bx, minF(py, zeroY), bw, absFloat(zeroY - py), col, "none", "0.9")
+            },
+            None => ""
+          },
+          BoxStats(lbl, lo, q1, med, q3, hi) => match applyBand(xSc, lbl) {
+            Some(bx) => {
+              let cx = bx + bw * 0.5
+              let capW = bw * 0.28
+              sconcat([
+                lineEl(cx, sy(lo), cx, sy(hi), axHex, 1.5),
+                lineEl(cx - capW, sy(lo), cx + capW, sy(lo), axHex, 1.5),
+                lineEl(cx - capW, sy(hi), cx + capW, sy(hi), axHex, 1.5),
+                rectEl(bx, sy(q3), bw, absFloat(sy(q1) - sy(q3)), col, axHex, "0.6"),
+                lineEl(bx, sy(med), bx + bw, sy(med), txtHex, 2.0)
+              ])
+            },
+            None => ""
+          },
+          _ => ""
+        }, layer.data))
+      }, enumerate(spec.layers)))
+      let leg = if showLeg then renderLegendSvg(spec, pLeft + pWidth + 12.0, pTop + 12.0) else ""
+      sconcat([yGrid, xLabels, axes, marks, leg])
+    },
+    _ => ""
+  }
+}
+
+pure func renderHeatPlot(spec: PlotSpec, ds: [Datum], pLeft: float, pTop: float, pWidth: float, pHeight: float) -> string = {
+  let theme = spec.theme
+  let txtHex = toHex(theme.textColor)
+  let xCats = extractXCategories(ds, [])
+  let yCats = extractYCategories(ds, [])
+  let (vLo, vHi) = safeBounds(extractHeatValues(ds, []), false)
+  let vSpan = if vHi - vLo == 0.0 then 1.0 else vHi - vLo
+  match (bandScale(xCats, pLeft, pLeft + pWidth, 0.04, 0.02), bandScale(yCats, pTop + pHeight, pTop, 0.04, 0.02)) {
+    (Ok(xSc), Ok(ySc)) => {
+      let bw = bandwidth(xSc)
+      let bh = absFloat(bandwidth(ySc))
+      let cells = join("", map(\d. match d {
+        HeatCell(xc, yc, v) => match (applyBand(xSc, xc), applyBand(ySc, yc)) {
+          (Some(bx), Some(by)) => {
+            let t = (v - vLo) / vSpan
+            let fill = match samplePalette(spec.palette, t) {
+              Some(c) => toHex(c),
+              None => toHex(rgb(68, 1, 84))
+            }
+            rectEl(bx, by - bh, bw, bh, fill, toHex(theme.background), "1")
+          },
+          _ => ""
+        },
+        _ => ""
+      }, ds))
+      let xLbls = join("", map(\xc. match applyBand(xSc, xc) {
+        Some(bx) => textEl(bx + bw * 0.5, pTop + pHeight + 18.0, "middle", theme.fontSize, txtHex, theme.fontFamily, xc),
+        None => ""
+      }, xCats))
+      let yLbls = join("", map(\yc. match applyBand(ySc, yc) {
+        Some(by) => textEl(pLeft - 8.0, by - bh * 0.5 + 4.0, "end", theme.fontSize, txtHex, theme.fontFamily, yc),
+        None => ""
+      }, yCats))
+      sconcat([cells, xLbls, yLbls])
+    },
+    _ => ""
+  }
+}
+
+-- Render a PlotSpec to a standalone well-formed SVG string using custom layout options.
+export pure func renderSvgWith(opts: SvgOptions, spec: PlotSpec) -> string
+  ensures { result != "" }
+{
+  let w = if spec.width > 0 then spec.width else 640
+  let h = if spec.height > 0 then spec.height else 400
+  let wf = intToFloat(w)
+  let hf = intToFloat(h)
+  let showLeg = match opts.showLegend {
+    Some(b) => b,
+    None => spec.legend.show && !hasAnyHeat(allData(spec.layers, []))
+  }
+  let mRight = opts.marginRight + (if showLeg then 88 else 0)
+  let pLeft = intToFloat(opts.marginLeft)
+  let pTop = intToFloat(opts.marginTop)
+  let pWidth = maxF(40.0, wf - pLeft - intToFloat(mRight))
+  let pHeight = maxF(40.0, hf - pTop - intToFloat(opts.marginBottom))
+  let theme = spec.theme
+  let bg = if opts.showBackground then rectEl(0.0, 0.0, wf, hf, toHex(theme.background), "none", "1") else ""
+  let panel = rectEl(pLeft, pTop, pWidth, pHeight, toHex(theme.panelBg), "none", "1")
+  let titleSvg =
+    if spec.title == "" then ""
+    else textEl(wf * 0.5, intToFloat(theme.titleSize + 10), "middle", theme.titleSize, toHex(theme.textColor), theme.fontFamily, spec.title)
+  let xTitle =
+    if spec.xAxis.title == "" then ""
+    else textEl(pLeft + pWidth * 0.5, hf - 10.0, "middle", theme.fontSize + 1, toHex(theme.textColor), theme.fontFamily, spec.xAxis.title)
+  let yTitle =
+    if spec.yAxis.title == "" then ""
+    else {
+      let cy = pTop + pHeight * 0.5
+      sconcat([
+        "<text x=\"16\" y=\"", fmtCoord(cy), "\" transform=\"rotate(-90 16 ", fmtCoord(cy),
+        ")\" text-anchor=\"middle\" font-family=\"", escapeXmlAttr(theme.fontFamily),
+        "\" font-size=\"", intToStr(theme.fontSize + 1),
+        "\" fill=\"", toHex(theme.textColor), "\">",
+        escapeXmlAttr(spec.yAxis.title), "</text>"
+      ])
+    }
+  let ds = allData(spec.layers, [])
+  let body =
+    if hasAnyHeat(ds) then renderHeatPlot(spec, ds, pLeft, pTop, pWidth, pHeight)
+    else if hasAnyCatOrBox(ds) then renderCatOrBoxPlot(spec, opts, ds, pLeft, pTop, pWidth, pHeight, showLeg)
+    else renderNumericPlot(spec, opts, ds, pLeft, pTop, pWidth, pHeight, showLeg)
+  sconcat([
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ",
+    intToStr(w), " ", intToStr(h),
+    "\" width=\"", intToStr(w), "\" height=\"", intToStr(h), "\">",
+    bg, panel, titleSvg, body, xTitle, yTitle,
+    "</svg>"
+  ])
+}
+
+-- Render a PlotSpec to a standalone SVG string using default layout options.
+export pure func renderSvg(spec: PlotSpec) -> string
+  ensures { result != "" }
+{
+  renderSvgWith(defaultSvgOptions(), spec)
+}

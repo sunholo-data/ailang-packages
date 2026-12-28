@@ -1,0 +1,8 @@
+# Changelog
+
+## 0.1.0
+
+- Initial Layer 1 pure leaf release (`[effects] max = []`, zero external package dependencies).
+- Requires AILANG >= 1.8.0 (Core-5 `std/datetime.{formatWith,parseFormat,formatInTimezone,tzOffsetMs,tzAbbrev,localComponentsInTz,parseInTimezone}`).
+- `sunholo/timezone/tz`: `LocalComponents`, `ZonedDateTime`, `IsoWeek`, `convertTz`, `formatInTz`, `parseInTz`, `formatUtc`, `parseUtc`, `offsetMsAt`, `abbrevAt`, `isDst`, `startOfDayInTz`, `endOfDayInTz`, `isoWeek`, `quarter`, `isWeekend`, `businessDaysBetween`, `addBusinessDays`.
+- Frozen Python 3.14.5 `zoneinfo` oracle tests covering US/EU DST transitions, Southern Hemisphere DST, half-hour offsets, ISO weeks, quarters, and business-day arithmetic.

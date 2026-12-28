@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+New, pure (`! {}`):
+
+- `fmt`: reusable CLI formatting helpers for downstream packages without changing any existing widget or demo API:
+  - `formatTable` / `formatTableWith` with `Align` (`Left`, `Center`, `Right`), `BorderStyle` (`Ascii`, `Rounded`, `Square`, `Plain`), `TableOptions` + `defaultTableOptions()`, Unicode column-width alignment, control sanitization, and optional `maxWidth` truncation.
+  - `formatBox` / `formatBoxWith` with `BoxOptions` + `defaultBoxOptions()`, optional title, padding, min/max width wrapping, and sanitization.
+  - `formatProgress` / `formatProgressWith` with `ProgressOptions` + `defaultProgressOptions()`, safe `total <= 0` handling, clamping, optional label, percent, and counts.
+  - `alignCell` and `truncateCells` helpers.
+
 ## 0.4.1
 
 Fixed: text of more than about 10,000 characters stopped the program ("max recursion depth") in `ui.safeText` and `ui.cells`, and so in

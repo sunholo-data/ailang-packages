@@ -30,6 +30,11 @@ independent `[bin]` command; it does not alter the Go CLI or message store.
 - `spans` (pure): `Span`, `Colour`, `render`. For coloured bodies use `widgets.frameSpans`; it does not wrap rows.
 - `input_box` (pure): `Input`, `insert`, `erase`, `delete`, `move`, and `box`, which gives the rows and the cursor.
 - `width` (pure): `width`, `cells`. Joined emoji (such as families) count each part, so they may measure too wide.
+- `fmt` (pure): `Align` (`Left`/`Center`/`Right`), `BorderStyle` (`Ascii`/`Rounded`/`Square`/`Plain`),
+  `TableOptions`/`defaultTableOptions`, `BoxOptions`/`defaultBoxOptions`,
+  `ProgressOptions`/`defaultProgressOptions`, `alignCell`, `truncateCells`,
+  `formatTable`/`formatTableWith`, `formatBox`/`formatBoxWith`, `formatProgress`/`formatProgressWith`.
+  Use `{ defaultTableOptions() | ... }` record updates. All text is sanitized and Unicode-width aligned.
 - `adapter` (IO only): choose/resolve explicit Native/Line/Plain/Auto; run scopes
   a host session; readInput and writeFrame adapt normalized inputs/frames.
 

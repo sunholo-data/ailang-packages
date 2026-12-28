@@ -1,0 +1,141 @@
+-- Pure signal analysis and conditioning utilities over Array[float].
+--
+-- All functions are pure (! {}) and total on empty or invalid inputs (returning None or []).
+module sunholo/dsp/signal
+
+import std/array (empty, fromList, get, length, make, scale)
+import std/list (reverse)
+import std/math (absFloat, floatToInt, floor, intToFloat, isFinite, log10, minInt, sqrt)
+import std/option (None, Option, Some)
+
+pure func sumSqLoop(signal: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let x = get(signal, i)
+    sumSqLoop(signal, i + 1, n, acc + x * x)
+  }
+
+-- Root mean square (RMS) amplitude of a non-empty signal.
+export pure func rms(signal: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => length(signal) > 0 && v >= 0.0, None => length(signal) == 0 } }
+{
+  let n = length(signal)
+  if n == 0 then None
+  else Some(sqrt(sumSqLoop(signal, 0, n, 0.0) / intToFloat(n)))
+}
+
+pure func peakLoop(signal: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let a = absFloat(get(signal, i))
+    let next = if a > best then a else best
+    peakLoop(signal, i + 1, n, next)
+  }
+
+-- Maximum absolute sample amplitude of a non-empty signal.
+export pure func peakAmplitude(signal: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => length(signal) > 0 && v >= 0.0, None => length(signal) == 0 } }
+{
+  let n = length(signal)
+  if n == 0 then None
+  else Some(peakLoop(signal, 0, n, 0.0))
+}
+
+-- Peak amplitude in decibels relative to full scale (20 * log10(peak)).
+-- Returns None for empty or all-zero signals (avoids silent -Inf).
+export pure func peakDb(signal: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(signal) > 0, None => true } }
+{
+  match peakAmplitude(signal) {
+    None => None,
+    Some(p) => if p <= 0.0 || !isFinite(p) then None else Some(20.0 * log10(p))
+  }
+}
+
+pure func zcrLoop(signal: Array[float], i: int, n: int, prevNeg: bool, count: int) -> int =
+  if i >= n then count
+  else {
+    let curNeg = get(signal, i) < 0.0
+    let bump = if curNeg != prevNeg then 1 else 0
+    zcrLoop(signal, i + 1, n, curNeg, count + bump)
+  }
+
+-- Zero-crossing rate in [0.0, 1.0] across adjacent sample pairs.
+-- Returns None when length(signal) < 2.
+export pure func zeroCrossingRate(signal: Array[float]) -> Option[float]
+  ensures { match result { Some(r) => length(signal) >= 2 && r >= 0.0 && r <= 1.0, None => length(signal) < 2 } }
+{
+  let n = length(signal)
+  if n < 2 then None
+  else {
+    let crossings = zcrLoop(signal, 1, n, get(signal, 0) < 0.0, 0)
+    Some(intToFloat(crossings) / intToFloat(n - 1))
+  }
+}
+
+-- Scale signal so its peak absolute amplitude equals targetPeak.
+-- Returns None if empty, targetPeak is non-finite or <= 0, or signal peak is 0.
+export pure func normalizePeak(signal: Array[float], targetPeak: float) -> Option[Array[float]]
+  ensures { match result { Some(out) => length(out) == length(signal) && targetPeak > 0.0, None => true } }
+{
+  if !isFinite(targetPeak) || targetPeak <= 0.0 then None
+  else match peakAmplitude(signal) {
+    None => None,
+    Some(p) =>
+      if p <= 0.0 || !isFinite(p) then None
+      else Some(scale(targetPeak / p, signal))
+  }
+}
+
+pure func resampleLoop(
+  signal: Array[float],
+  n: int,
+  i: int,
+  outLen: int,
+  scaleStep: float,
+  acc: [float]
+) -> [float] =
+  if i >= outLen then reverse(acc)
+  else {
+    let pos = intToFloat(i) * scaleStep
+    let lo = floatToInt(floor(pos))
+    let hi = minInt(lo + 1, n - 1)
+    let frac = pos - intToFloat(lo)
+    let val = get(signal, lo) * (1.0 - frac) + get(signal, hi) * frac
+    resampleLoop(signal, n, i + 1, outLen, scaleStep, val :: acc)
+  }
+
+-- Linearly resample a non-empty signal to outLen samples.
+-- Endpoints are preserved: out[0] == signal[0] and out[outLen - 1] == signal[n - 1] for outLen >= 2.
+export pure func resampleLinear(signal: Array[float], outLen: int) -> Option[Array[float]]
+  ensures { match result { Some(out) => length(signal) > 0 && outLen > 0 && length(out) == outLen, None => length(signal) == 0 || outLen <= 0 } }
+{
+  let n = length(signal)
+  if n == 0 || outLen <= 0 then None
+  else if outLen == 1 then Some(fromList([get(signal, 0)]))
+  else if n == 1 then Some(make(outLen, get(signal, 0)))
+  else {
+    let step = intToFloat(n - 1) / intToFloat(outLen - 1)
+    Some(fromList(resampleLoop(signal, n, 0, outLen, step, [])))
+  }
+}
+
+pure func sumLoop(signal: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else sumLoop(signal, i + 1, n, acc + get(signal, i))
+
+pure func subScalarList(signal: Array[float], i: int, n: int, offset: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else subScalarList(signal, i + 1, n, offset, (get(signal, i) - offset) :: acc)
+
+-- Subtract the arithmetic mean (DC offset) from every sample.
+export pure func dcRemove(signal: Array[float]) -> Array[float]
+  ensures { length(result) == length(signal) }
+{
+  let n = length(signal)
+  if n == 0 then empty()
+  else {
+    let m = sumLoop(signal, 0, n, 0.0) / intToFloat(n)
+    fromList(subScalarList(signal, 0, n, m, []))
+  }
+}

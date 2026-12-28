@@ -1,0 +1,429 @@
+module sunholo/table_clean/clean
+
+import std/array as Array
+import std/list as List
+import std/map as Map
+import std/math (intToFloat, isNaN)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAtOpt, charCode, concat, floatToStr, intToStr, join, length as strLen, startsWith, substring, toLower)
+import pkg/sunholo/table_core/types (
+  ColType, TInt, TFloat, TStr, TBool,
+  CellValue, VInt, VFloat, VStr, VBool, VNull,
+  Column, ColInt, ColFloat, ColStr, ColBool,
+  NamedColumn, Table,
+  TableError, ColumnNotFound,
+  colType, colLength, colCellAt, nullCount, formatCell, colIntDense, colFloat
+)
+import pkg/sunholo/table_core/table (
+  empty, fromColumns, rowCount, colCount, colNames, schema, hasColumn,
+  getColumn, takeRows, isValidTable, toRows
+)
+
+-- Structured diff between two table schemas.
+export type SchemaDiff = {
+  onlyLeft: [(string, ColType)],
+  onlyRight: [(string, ColType)],
+  typeMismatch: [(string, ColType, ColType)],
+  matching: [(string, ColType)]
+}
+
+pure func isUpperAscii(code: int) -> bool ! {} { code >= 65 && code <= 90 }
+pure func isLowerAscii(code: int) -> bool ! {} { code >= 97 && code <= 122 }
+pure func isDigitAscii(code: int) -> bool ! {} { code >= 48 && code <= 57 }
+pure func isAlnumAscii(code: int) -> bool ! {} {
+  isUpperAscii(code) || isLowerAscii(code) || isDigitAscii(code)
+}
+
+-- Walk characters inserting snake_case underscores on camelCase/acronym transitions
+-- and collapsing non-alphanumeric runs to a single '_'.
+pure func normalizeChars(
+  s: string,
+  idx: int,
+  len: int,
+  prevWasAlnum: bool,
+  prevWasLowerOrDigit: bool,
+  prevWasUpper: bool,
+  acc: [string]
+) -> [string] ! {} {
+  if idx >= len then List.reverse(acc)
+  else
+    let ch = match charAtOpt(s, idx) { Some(c) => c, None => "" };
+    let code = if ch == "" then 0 else charCode(ch);
+    if !isAlnumAscii(code) then
+      let nextAcc = if prevWasAlnum then "_" :: acc else acc;
+      normalizeChars(s, idx + 1, len, false, false, false, nextAcc)
+    else
+      let isUp = isUpperAscii(code);
+      let isLoOrDig = isLowerAscii(code) || isDigitAscii(code);
+      let nextIsLower = if idx + 1 < len then
+        match charAtOpt(s, idx + 1) {
+          Some(nc) => isLowerAscii(charCode(nc)),
+          None => false
+        }
+      else false;
+      let needSep =
+        prevWasAlnum && isUp && (prevWasLowerOrDigit || (prevWasUpper && nextIsLower));
+      let withSep = if needSep then "_" :: acc else acc;
+      let lowered = toLower(ch);
+      normalizeChars(s, idx + 1, len, true, isLoOrDig, isUp, lowered :: withSep)
+}
+
+pure func trimLeadingUnderscores(s: string) -> string ! {} {
+  let len = strLen(s);
+  let start = trimLeadIdx(s, 0, len);
+  if start >= len then "" else substring(s, start, len)
+}
+
+pure func trimLeadIdx(s: string, idx: int, len: int) -> int ! {} {
+  if idx >= len then len
+  else match charAtOpt(s, idx) {
+    Some("_") => trimLeadIdx(s, idx + 1, len),
+    _ => idx
+  }
+}
+
+pure func trimTrailingUnderscores(s: string) -> string ! {} {
+  let len = strLen(s);
+  let stop = trimTrailIdx(s, len);
+  if stop <= 0 then "" else substring(s, 0, stop)
+}
+
+pure func trimTrailIdx(s: string, stop: int) -> int ! {} {
+  if stop <= 0 then 0
+  else match charAtOpt(s, stop - 1) {
+    Some("_") => trimTrailIdx(s, stop - 1),
+    _ => stop
+  }
+}
+
+-- Normalize a column name to snake_case (janitor::make_clean_names style).
+-- Idempotent: cleanName(cleanName(s)) == cleanName(s).
+export pure func cleanName(raw: string) -> string ! {}
+ensures {
+  strLen(result) > 0 &&
+  !startsWith(result, "_") &&
+  result == toLower(result)
+}
+{
+  let rawNorm = concat(normalizeChars(raw, 0, strLen(raw), false, false, false, []));
+  let trimmed = trimTrailingUnderscores(trimLeadingUnderscores(rawNorm));
+  if trimmed == "" then
+    "col"
+  else
+    let firstCode = match charAtOpt(trimmed, 0) { Some(c) => charCode(c), None => 0 };
+    if isDigitAscii(firstCode) then "x_${trimmed}" else trimmed
+}
+
+pure func findFreeName(base: string, n: int, taken: Map[string, bool]) -> string ! {} {
+  let cand = "${base}_${intToStr(n)}";
+  if !Map.member(taken, cand) then cand else findFreeName(base, n + 1, taken)
+}
+
+pure func dedupCleanNames(
+  names: [string],
+  taken: Map[string, bool],
+  acc: [string]
+) -> [string] ! {} {
+  match names {
+    [] => List.reverse(acc),
+    raw :: rest =>
+      let base = cleanName(raw);
+      let finalName = if !Map.member(taken, base) then base
+                      else findFreeName(base, 2, taken);
+      dedupCleanNames(rest, Map.insert(taken, finalName, true), finalName :: acc)
+  }
+}
+
+-- Normalize all column names to snake_case and deduplicate collisions with _2, _3, ...
+export pure func cleanNames(tbl: Table) -> Table ! {}
+ensures { colCount(result) == colCount(tbl) && rowCount(result) == rowCount(tbl) && isValidTable(result) }
+{
+  if colCount(tbl) == 0 then tbl
+  else
+    let newNames = dedupCleanNames(colNames(tbl), Map.empty(), []);
+    let namedCols = List.zipWith(
+      \nm orig. match getColumn(tbl, orig) {
+        Ok(c) => { name: nm, col: c },
+        Err(_) => { name: nm, col: ColInt(Array.empty()) }
+      },
+      newNames,
+      colNames(tbl)
+    );
+    match fromColumns(namedCols) {
+      Ok(t) => t,
+      Err(_) => tbl
+    }
+}
+
+-- Remove rows where every cell is VNull. Tables with 0 columns are returned unchanged.
+export pure func removeEmptyRows(tbl: Table) -> Table ! {}
+ensures { colCount(result) == colCount(tbl) && rowCount(result) <= rowCount(tbl) && isValidTable(result) }
+{
+  if colCount(tbl) == 0 || rowCount(tbl) == 0 then tbl
+  else
+    let keep = List.foldl(
+      \acc pair. match pair {
+        (ri, row) =>
+          let allNull = List.all(\c. match c { VNull => true, _ => false }, row) in
+          if allNull then acc else ri :: acc
+      },
+      [],
+      List.enumerate(toRows(tbl))
+    );
+    match takeRows(tbl, List.reverse(keep)) {
+      Ok(out) => out,
+      Err(_) => tbl
+    }
+}
+
+-- Remove columns where every cell is VNull. Returns empty() if all columns are empty.
+export pure func removeEmptyCols(tbl: Table) -> Table ! {}
+ensures { colCount(result) <= colCount(tbl) && isValidTable(result) }
+{
+  if colCount(tbl) == 0 then tbl
+  else
+    let keep = List.filterMap(
+      \name. match getColumn(tbl, name) {
+        Ok(col) => if colLength(col) > 0 && nullCount(col) == colLength(col) then None
+                   else Some({ name: name, col: col }),
+        Err(_) => None
+      },
+      colNames(tbl)
+    );
+    if List.length(keep) == 0 then empty()
+    else match fromColumns(keep) {
+      Ok(out) => out,
+      Err(_) => tbl
+    }
+}
+
+pure func cellKey(c: CellValue) -> string ! {} {
+  match c {
+    VNull => "N",
+    VInt(i) => "I:${intToStr(i)}",
+    VFloat(f) => if isNaN(f) then "F:NaN" else if f == 0.0 then "F:0" else "F:${floatToStr(f)}",
+    VStr(s) => "S:${intToStr(strLen(s))}:${s}",
+    VBool(b) => if b then "B:1" else "B:0"
+  }
+}
+
+pure func rowKey(cells: [CellValue]) -> string ! {} {
+  join("\x1f", List.map(cellKey, cells))
+}
+
+pure func extractColsAcc(
+  t: Table,
+  cols: [string],
+  acc: [Column]
+) -> Result[list[Column], TableError] ! {} {
+  match cols {
+    [] => Ok(List.reverse(acc)),
+    name :: rest =>
+      match getColumn(t, name) {
+        Err(e) => Err(e),
+        Ok(c) => extractColsAcc(t, rest, c :: acc)
+      }
+  }
+}
+
+pure func dedupAcc(
+  cols: [Column],
+  idx: int,
+  nrows: int,
+  seen: Map[string, bool],
+  acc: [int]
+) -> [int] ! {} {
+  if idx >= nrows then List.reverse(acc)
+  else
+    let k = rowKey(List.map(\c. match colCellAt(c, idx) { Some(v) => v, None => VNull }, cols));
+    if Map.member(seen, k) then dedupAcc(cols, idx + 1, nrows, seen, acc)
+    else dedupAcc(cols, idx + 1, nrows, Map.insert(seen, k, true), idx :: acc)
+}
+
+-- Deduplicate rows on keyCols (all columns if empty), keeping the first occurrence.
+export pure func dedupRows(tbl: Table, keyCols: [string]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(tbl) && rowCount(out) <= rowCount(tbl) && isValidTable(out)
+  }
+}
+{
+  let effCols = if List.length(keyCols) == 0 then colNames(tbl) else keyCols;
+  if List.length(effCols) == 0 then Ok(tbl)
+  else
+    match extractColsAcc(tbl, effCols, []) {
+      Err(e) => Err(e),
+      Ok(cols) => takeRows(tbl, dedupAcc(cols, 0, rowCount(tbl), Map.empty(), []))
+    }
+}
+
+pure func cellsToColumn(ct: ColType, values: [CellValue]) -> Column ! {} {
+  match ct {
+    TInt => ColInt(Array.fromList(List.map(\c. match c { VInt(v) => Some(v), _ => None }, values))),
+    TFloat => ColFloat(Array.fromList(List.map(\c. match c { VFloat(v) => Some(v), _ => None }, values))),
+    TStr => ColStr(Array.fromList(List.map(\c. match c { VStr(v) => Some(v), _ => None }, values))),
+    TBool => ColBool(Array.fromList(List.map(\c. match c { VBool(v) => Some(v), _ => None }, values)))
+  }
+}
+
+-- 1-way frequency table (janitor::tabyl) returning [colName, "n", "percent", "valid_percent"].
+-- Preserves first-seen order with VNull placed last (if present).
+export pure func tabyl(tbl: Table, colName: string) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => !hasColumn(tbl, colName),
+    Ok(out) => colCount(out) == 4 && hasColumn(out, colName) && hasColumn(out, "n") && hasColumn(out, "percent") && hasColumn(out, "valid_percent") && isValidTable(out)
+  }
+}
+{
+  match getColumn(tbl, colName) {
+    Err(e) => Err(e),
+    Ok(col) =>
+      let nrows = rowCount(tbl);
+      let scan = List.foldl(
+        \st ri. match st {
+          (orderRev, valMap, cntMap, naCount) =>
+            let cell = match colCellAt(col, ri) { Some(v) => v, None => VNull } in
+            match cell {
+              VNull => (orderRev, valMap, cntMap, naCount + 1),
+              _ =>
+                let k = cellKey(cell) in
+                match Map.lookup(cntMap, k) {
+                  Some(prev) => (orderRev, valMap, Map.insert(cntMap, k, prev + 1), naCount),
+                  None => (k :: orderRev, Map.insert(valMap, k, cell), Map.insert(cntMap, k, 1), naCount)
+                }
+            }
+        },
+        ([], Map.empty(), Map.empty(), 0),
+        List.range(0, nrows)
+      );
+      match scan {
+        (orderRev, valMap, cntMap, naCount) =>
+          let keys = List.reverse(orderRev);
+          let nonNullTotal = nrows - naCount;
+          let nnVals = List.map(\k. Map.getOrElse(valMap, k, VNull), keys);
+          let nnCounts = List.map(\k. Map.getOrElse(cntMap, k, 0), keys);
+          let vals = if naCount > 0 then List.concat(nnVals, [VNull]) else nnVals;
+          let counts = if naCount > 0 then List.concat(nnCounts, [naCount]) else nnCounts;
+          let pcts = List.map(
+            \n. if nrows == 0 then Some(0.0) else Some(intToFloat(n) / intToFloat(nrows)),
+            counts
+          );
+          let nnValidPcts = List.map(
+            \n. if nonNullTotal == 0 then None else Some(intToFloat(n) / intToFloat(nonNullTotal)),
+            nnCounts
+          );
+          let validPcts = if naCount > 0 then List.concat(nnValidPcts, [None]) else nnValidPcts;
+          fromColumns([
+            { name: colName, col: cellsToColumn(colType(col), vals) },
+            { name: "n", col: colIntDense(counts) },
+            { name: "percent", col: colFloat(pcts) },
+            { name: "valid_percent", col: colFloat(validPcts) }
+          ])
+      }
+  }
+}
+
+pure func uniqueColHeader(candidate: string, taken: Map[string, bool]) -> string ! {} {
+  if !Map.member(taken, candidate) then candidate else uniqueColHeader("${candidate}_", taken)
+}
+
+-- 2-way contingency table (janitor::tabyl(rowCol, colCol)) with TInt count columns.
+export pure func crosstab(
+  tbl: Table,
+  rowColName: string,
+  colColName: string
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => !hasColumn(tbl, rowColName) || !hasColumn(tbl, colColName),
+    Ok(out) => colCount(out) >= 1 && hasColumn(out, rowColName) && isValidTable(out)
+  }
+}
+{
+  match (getColumn(tbl, rowColName), getColumn(tbl, colColName)) {
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e),
+    (Ok(rCol), Ok(cCol)) =>
+      let nrows = rowCount(tbl);
+      let scan = List.foldl(
+        \st ri. match st {
+          (rOrd, rVals, cOrd, cHdrs, takenHdr, counts) =>
+            let rv = match colCellAt(rCol, ri) { Some(v) => v, None => VNull } in
+            let cv = match colCellAt(cCol, ri) { Some(v) => v, None => VNull } in
+            let rk = cellKey(rv) in
+            let ck = cellKey(cv) in
+            let rOrd2 = if Map.member(rVals, rk) then rOrd else rk :: rOrd in
+            let rVals2 = if Map.member(rVals, rk) then rVals else Map.insert(rVals, rk, rv) in
+            let cLabel = match cv { VNull => "NA", _ => formatCell(cv) } in
+            let pair = if Map.member(cHdrs, ck) then (cOrd, cHdrs, takenHdr)
+                       else
+                         let hdr = uniqueColHeader(cLabel, takenHdr) in
+                         (ck :: cOrd, Map.insert(cHdrs, ck, hdr), Map.insert(takenHdr, hdr, true)) in
+            match pair {
+              (cOrd2, cHdrs2, takenHdr2) =>
+                let pk = "${rk}\x1e${ck}" in
+                let prev = Map.getOrElse(counts, pk, 0) in
+                (rOrd2, rVals2, cOrd2, cHdrs2, takenHdr2, Map.insert(counts, pk, prev + 1))
+            }
+        },
+        ([], Map.empty(), [], Map.empty(), Map.insert(Map.empty(), rowColName, true), Map.empty()),
+        List.range(0, nrows)
+      );
+      match scan {
+        (rOrdRev, rVals, cOrdRev, cHdrs, _, counts) =>
+          let rKeys = List.reverse(rOrdRev);
+          let cKeys = List.reverse(cOrdRev);
+          let rowVals = List.map(\rk. Map.getOrElse(rVals, rk, VNull), rKeys);
+          let leadCol = { name: rowColName, col: cellsToColumn(colType(rCol), rowVals) };
+          let countCols = List.map(
+            \ck.
+              let hdr = Map.getOrElse(cHdrs, ck, ck) in
+              let ns = List.map(\rk. Map.getOrElse(counts, "${rk}\x1e${ck}", 0), rKeys) in
+              { name: hdr, col: colIntDense(ns) },
+            cKeys
+          );
+          fromColumns(leadCol :: countCols)
+      }
+  }
+}
+
+-- Compare the schemas of two tables into onlyLeft, onlyRight, typeMismatch, and matching.
+export pure func compareSchemas(t1: Table, t2: Table) -> SchemaDiff ! {}
+ensures {
+  List.length(result.onlyLeft) + List.length(result.typeMismatch) + List.length(result.matching) == colCount(t1) &&
+  List.length(result.onlyRight) + List.length(result.typeMismatch) + List.length(result.matching) == colCount(t2)
+}
+{
+  let s1 = schema(t1);
+  let s2 = schema(t2);
+  let m1 = Map.fromList(s1);
+  let m2 = Map.fromList(s2);
+  let leftFold = List.foldl(
+    \st pair. match (st, pair) {
+      ((onlyL, mism, same), (name, ct1)) =>
+        match Map.lookup(m2, name) {
+          None => ((name, ct1) :: onlyL, mism, same),
+          Some(ct2) =>
+            if ct1 == ct2 then (onlyL, mism, (name, ct1) :: same)
+            else (onlyL, (name, ct1, ct2) :: mism, same)
+        }
+    },
+    ([], [], []),
+    s1
+  );
+  let onlyR = List.filter(
+    \pair. match pair { (name, _) => !Map.member(m1, name) },
+    s2
+  );
+  match leftFold {
+    (onlyLRev, mismRev, sameRev) => {
+      onlyLeft: List.reverse(onlyLRev),
+      onlyRight: onlyR,
+      typeMismatch: List.reverse(mismRev),
+      matching: List.reverse(sameRev)
+    }
+  }
+}

@@ -1,0 +1,136 @@
+-- Pure pixel operations for sunholo/raster: grayscale, flipHorizontal, crop, boxBlur.
+module sunholo/raster/ops
+
+import std/array as Array
+import std/list (reverse)
+import std/math (clampInt, floatToInt, intToFloat, round)
+import std/result (Result, Ok, Err)
+import ./types (Image, RasterError, InvalidRegion, clampByte)
+
+pure func grayscaleLoop(rgba: Array[int], idx: int, total: int, acc: [int]) -> [int] ! {} =
+  if idx >= total then reverse(acc)
+  else {
+    let r = Array.get(rgba, idx);
+    let g = Array.get(rgba, idx + 1);
+    let b = Array.get(rgba, idx + 2);
+    let a = Array.get(rgba, idx + 3);
+    -- ITU-R BT.601 luma preserving alpha
+    let y = clampByte(floatToInt(round(0.299 * intToFloat(r) + 0.587 * intToFloat(g) + 0.114 * intToFloat(b))));
+    grayscaleLoop(rgba, idx + 4, total, a :: y :: y :: y :: acc)
+  }
+
+export pure func grayscale(img: Image) -> Image ! {}
+ensures {
+  result.width == img.width &&
+  result.height == img.height &&
+  Array.length(result.rgba) == Array.length(img.rgba)
+}
+{
+  let total = Array.length(img.rgba);
+  { width: img.width, height: img.height, rgba: Array.fromList(grayscaleLoop(img.rgba, 0, total, [])) }
+}
+
+pure func flipRowPixels(rgba: Array[int], w: int, y: int, x: int, acc: [int]) -> [int] ! {} =
+  if x >= w then acc
+  else {
+    let srcX = w - 1 - x;
+    let base = (y * w + srcX) * 4;
+    let r = Array.get(rgba, base);
+    let g = Array.get(rgba, base + 1);
+    let b = Array.get(rgba, base + 2);
+    let a = Array.get(rgba, base + 3);
+    flipRowPixels(rgba, w, y, x + 1, a :: b :: g :: r :: acc)
+  }
+
+pure func flipRows(rgba: Array[int], w: int, h: int, y: int, acc: [int]) -> [int] ! {} =
+  if y >= h then reverse(acc)
+  else flipRows(rgba, w, h, y + 1, flipRowPixels(rgba, w, y, 0, acc))
+
+export pure func flipHorizontal(img: Image) -> Image ! {}
+ensures {
+  result.width == img.width &&
+  result.height == img.height &&
+  Array.length(result.rgba) == Array.length(img.rgba)
+}
+{
+  { width: img.width, height: img.height, rgba: Array.fromList(flipRows(img.rgba, img.width, img.height, 0, [])) }
+}
+
+pure func cropRowPixels(rgba: Array[int], srcW: int, srcX0: int, srcY: int, dx: int, w: int, acc: [int]) -> [int] ! {} =
+  if dx >= w then acc
+  else {
+    let base = (srcY * srcW + (srcX0 + dx)) * 4;
+    let r = Array.get(rgba, base);
+    let g = Array.get(rgba, base + 1);
+    let b = Array.get(rgba, base + 2);
+    let a = Array.get(rgba, base + 3);
+    cropRowPixels(rgba, srcW, srcX0, srcY, dx + 1, w, a :: b :: g :: r :: acc)
+  }
+
+pure func cropRows(rgba: Array[int], srcW: int, x0: int, y0: int, w: int, dy: int, h: int, acc: [int]) -> [int] ! {} =
+  if dy >= h then reverse(acc)
+  else cropRows(rgba, srcW, x0, y0, w, dy + 1, h, cropRowPixels(rgba, srcW, x0, y0 + dy, 0, w, acc))
+
+export pure func crop(img: Image, x: int, y: int, w: int, h: int) -> Result[Image, RasterError] ! {}
+ensures { match result { Ok(sub) => sub.width == w && sub.height == h && Array.length(sub.rgba) == w * h * 4, Err(_) => true } }
+{
+  if w <= 0 || h <= 0 then Err(InvalidRegion("crop width and height must be positive"))
+  else if x < 0 || y < 0 || x + w > img.width || y + h > img.height then
+    Err(InvalidRegion("crop region (${show(x)},${show(y)},${show(w)},${show(h)}) exceeds ${show(img.width)}x${show(img.height)}"))
+  else {
+    let pixels = cropRows(img.rgba, img.width, x, y, w, 0, h, []);
+    Ok({ width: w, height: h, rgba: Array.fromList(pixels) })
+  }
+}
+
+pure func blurSumX(rgba: Array[int], w: int, sy: int, x: int, radius: int, dx: int, sr: int, sg: int, sb: int, sa: int) -> (int, int, int, int) ! {} =
+  if dx > radius then (sr, sg, sb, sa)
+  else {
+    let sx = clampInt(x + dx, 0, w - 1);
+    let base = (sy * w + sx) * 4;
+    blurSumX(
+      rgba, w, sy, x, radius, dx + 1,
+      sr + Array.get(rgba, base),
+      sg + Array.get(rgba, base + 1),
+      sb + Array.get(rgba, base + 2),
+      sa + Array.get(rgba, base + 3)
+    )
+  }
+
+pure func blurSumY(rgba: Array[int], w: int, h: int, x: int, y: int, radius: int, dy: int, sr: int, sg: int, sb: int, sa: int) -> (int, int, int, int) ! {} =
+  if dy > radius then (sr, sg, sb, sa)
+  else {
+    let sy = clampInt(y + dy, 0, h - 1);
+    let (rr, gg, bb, aa) = blurSumX(rgba, w, sy, x, radius, -radius, sr, sg, sb, sa);
+    blurSumY(rgba, w, h, x, y, radius, dy + 1, rr, gg, bb, aa)
+  }
+
+pure func blurRow(rgba: Array[int], w: int, h: int, y: int, x: int, radius: int, count: int, acc: [int]) -> [int] ! {} =
+  if x >= w then acc
+  else {
+    let (sr, sg, sb, sa) = blurSumY(rgba, w, h, x, y, radius, -radius, 0, 0, 0, 0);
+    let r = clampByte(sr / count);
+    let g = clampByte(sg / count);
+    let b = clampByte(sb / count);
+    let a = clampByte(sa / count);
+    blurRow(rgba, w, h, y, x + 1, radius, count, a :: b :: g :: r :: acc)
+  }
+
+pure func blurRows(rgba: Array[int], w: int, h: int, y: int, radius: int, count: int, acc: [int]) -> [int] ! {} =
+  if y >= h then reverse(acc)
+  else blurRows(rgba, w, h, y + 1, radius, count, blurRow(rgba, w, h, y, 0, radius, count, acc))
+
+export pure func boxBlur(img: Image, radius: int) -> Image ! {}
+ensures {
+  result.width == img.width &&
+  result.height == img.height &&
+  Array.length(result.rgba) == Array.length(img.rgba)
+}
+{
+  if radius <= 0 || img.width <= 0 || img.height <= 0 then img
+  else {
+    let side = 2 * radius + 1;
+    let count = side * side;
+    { width: img.width, height: img.height, rgba: Array.fromList(blurRows(img.rgba, img.width, img.height, 0, radius, count, [])) }
+  }
+}

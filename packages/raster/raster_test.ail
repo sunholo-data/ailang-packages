@@ -1,0 +1,257 @@
+-- Tests, frozen Python 3 zlib/struct oracle vectors, and round-trip properties for sunholo/raster.
+module sunholo/raster/raster_test
+
+import std/bytes as Bytes
+import std/option (Some, None)
+import std/result (Ok, Err)
+import ./types (Pixel, Image, RasterError, InvalidSignature, InvalidDimensions, CrcMismatch, InvalidRegion, clampByte, pixel, makeImage, getPixel, setPixel, imageEquals, errorMessage)
+import ./crc (crc32)
+import ./ppm (encodePpm, decodePpm)
+import ./png (encodePng, decodePng)
+import ./ops (grayscale, flipHorizontal, crop, boxBlur)
+
+pure func sample2x2() -> Image ! {} {
+  let i0 = makeImage(2, 2, pixel(0, 0, 0, 255));
+  let i1 = setPixel(i0, 0, 0, pixel(255, 0, 0, 255));
+  let i2 = setPixel(i1, 1, 0, pixel(0, 255, 0, 255));
+  let i3 = setPixel(i2, 0, 1, pixel(0, 0, 255, 255));
+  setPixel(i3, 1, 1, pixel(255, 255, 255, 128))
+}
+
+pure func sample2x1Rgb() -> Image ! {} {
+  let i0 = makeImage(2, 1, pixel(0, 0, 0, 255));
+  let i1 = setPixel(i0, 0, 0, pixel(255, 0, 0, 255));
+  setPixel(i1, 1, 0, pixel(0, 255, 128, 255))
+}
+
+pure func sampleRgb2x2() -> Image ! {} {
+  let i0 = makeImage(2, 2, pixel(0, 0, 0, 255));
+  let i1 = setPixel(i0, 0, 0, pixel(10, 20, 30, 255));
+  let i2 = setPixel(i1, 1, 0, pixel(40, 50, 60, 255));
+  let i3 = setPixel(i2, 0, 1, pixel(70, 80, 90, 255));
+  setPixel(i3, 1, 1, pixel(100, 110, 120, 255))
+}
+
+pure func decodeHexPng(h: string) -> Result[Image, RasterError] ! {} =
+  match Bytes.fromHex(h) {
+    Ok(b) => decodePng(b),
+    Err(_) => Err(InvalidSignature)
+  }
+
+pure func pngRoundTrip(img: Image) -> bool ! {} =
+  match encodePng(img) {
+    Ok(b) =>
+      match decodePng(b) {
+        Ok(img2) => imageEquals(img, img2),
+        Err(_) => false
+      },
+    Err(_) => false
+  }
+
+pure func ppmRoundTrip(img: Image) -> bool ! {} =
+  match encodePpm(img) {
+    Ok(b) =>
+      match decodePpm(b) {
+        Ok(img2) => imageEquals(img, img2),
+        Err(_) => false
+      },
+    Err(_) => false
+  }
+
+-- Frozen IEEE 802.3 CRC-32 oracle vectors (Python zlib.crc32)
+
+test "crc32 matches standard IEEE 802.3 vectors" {
+  crc32(Bytes.fromString("")) == 0 &&
+  crc32(Bytes.fromString("123456789")) == 0xcbf43926 &&
+  crc32(Bytes.fromString("IEND")) == 0xae426082 &&
+  crc32(Bytes.concat(Bytes.fromString("IHDR"), Bytes.concatList([Bytes.writeU32BE(2), Bytes.writeU32BE(2), Bytes.fromInts([8, 6, 0, 0, 0])]))) == 0x72b60d24
+}
+
+-- Types & pixel accessors
+
+test "makeImage, getPixel, setPixel, and bounds checks" {
+  let img = sample2x2();
+  img.width == 2 &&
+  img.height == 2 &&
+  getPixel(img, 0, 0) == Some(pixel(255, 0, 0, 255)) &&
+  getPixel(img, 1, 0) == Some(pixel(0, 255, 0, 255)) &&
+  getPixel(img, 0, 1) == Some(pixel(0, 0, 255, 255)) &&
+  getPixel(img, 1, 1) == Some(pixel(255, 255, 255, 128)) &&
+  getPixel(img, -1, 0) == None &&
+  getPixel(img, 2, 0) == None &&
+  getPixel(img, 0, 2) == None &&
+  imageEquals(setPixel(img, 99, 99, pixel(1, 2, 3, 4)), img) &&
+  clampByte(-5) == 0 &&
+  clampByte(300) == 255 &&
+  errorMessage(InvalidSignature) != ""
+}
+
+-- PPM P6 oracle & round-trip
+
+test "encodePpm and decodePpm match frozen Python 3 P6 vector" {
+  let expectedHex = "50360a3220310a3235350aff000000ff80";
+  let img = sample2x1Rgb();
+  match encodePpm(img) {
+    Ok(b) =>
+      Bytes.toHex(b) == expectedHex &&
+      match decodePpm(b) {
+        Ok(img2) => imageEquals(img, img2),
+        Err(_) => false
+      },
+    Err(_) => false
+  }
+}
+
+test "decodePpm supports header comments and rejects invalid inputs" {
+  let withComment = Bytes.concat(
+    Bytes.fromString("P6\n# generated test\n2 1\n# maxval\n255\n"),
+    Bytes.fromInts([10, 20, 30, 40, 50, 60])
+  );
+  let commentOk = match decodePpm(withComment) {
+    Ok(img) =>
+      img.width == 2 && img.height == 1 &&
+      getPixel(img, 0, 0) == Some(pixel(10, 20, 30, 255)) &&
+      getPixel(img, 1, 0) == Some(pixel(40, 50, 60, 255)),
+    Err(_) => false
+  };
+  let badSig = match decodePpm(Bytes.fromString("P3\n1 1\n255\n0 0 0")) {
+    Err(InvalidSignature) => true,
+    _ => false
+  };
+  let badDims = match encodePpm(makeImage(0, 2, pixel(0, 0, 0, 255))) {
+    Err(InvalidDimensions(0, 2)) => true,
+    _ => false
+  };
+  commentOk && badSig && badDims
+}
+
+-- PNG oracle vectors (Python 3 zlib + struct)
+
+test "encodePng produces valid PNG framing matching Python 3 IHDR/IEND and decodes Python reference PNG" {
+  let pythonPngHex = "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d240000001349444154789c63f8cfc0f01f0c8134083400004949097828a0db770000000049454e44ae426082";
+  let expectedPrefixHex = "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24";
+  let expectedIendHex = "0000000049454e44ae426082";
+  let img = sample2x2();
+  let decodePythonOk = match decodeHexPng(pythonPngHex) {
+    Ok(img2) => imageEquals(img, img2),
+    Err(_) => false
+  };
+  let encodeOk = match encodePng(img) {
+    Ok(b) => {
+      let n = Bytes.length(b);
+      let prefixOk = match Bytes.sliceLen(b, 0, 33) {
+        Some(p) => Bytes.toHex(p) == expectedPrefixHex,
+        None => false
+      };
+      let iendOk = match Bytes.sliceLen(b, n - 12, 12) {
+        Some(t) => Bytes.toHex(t) == expectedIendHex,
+        None => false
+      };
+      let rtOk = match decodePng(b) {
+        Ok(img2) => imageEquals(img, img2),
+        Err(_) => false
+      };
+      n >= 57 && prefixOk && iendOk && rtOk
+    },
+    Err(_) => false
+  };
+  decodePythonOk && encodeOk
+}
+
+test "decodePng handles PNG filter types 1 (Sub), 2 (Up), 3 (Average), 4 (Paeth), and RGB color type 2" {
+  let subUpHex = "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d240000001649444154789c63fccfc0f09f1148303132fc07c146003795068162fd42ae0000000049454e44ae426082";
+  let avgPaethHex = "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d240000001949444154789c63fecfc0f0bff13f43030b23c37f2064680400414d06866ca7bb990000000049454e44ae426082";
+  let rgbNonePaethHex = "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a730000001649444154789c63e01291d330b261b1b1b191939303000c5001e5e6d169f60000000049454e44ae426082";
+  let expRgba = sample2x2();
+  let expRgb = sampleRgb2x2();
+  let okSubUp = match decodeHexPng(subUpHex) { Ok(i) => imageEquals(i, expRgba), Err(_) => false };
+  let okAvgPaeth = match decodeHexPng(avgPaethHex) { Ok(i) => imageEquals(i, expRgba), Err(_) => false };
+  let okRgb = match decodeHexPng(rgbNonePaethHex) { Ok(i) => imageEquals(i, expRgb), Err(_) => false };
+  okSubUp && okAvgPaeth && okRgb
+}
+
+test "decodePng rejects bad signature and corrupted CRC" {
+  let badSig = match decodePng(Bytes.fromString("not a png")) {
+    Err(InvalidSignature) => true,
+    _ => false
+  };
+  -- Last byte of IHDR CRC flipped from 0x24 to 0x25
+  let badCrcHex = "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d250000001349444154789c63f8cfc0f01f0c8134083400004949097828a0db770000000049454e44ae426082";
+  let badCrc = match decodeHexPng(badCrcHex) {
+    Err(CrcMismatch("IHDR")) => true,
+    _ => false
+  };
+  badSig && badCrc
+}
+
+-- Pixel operations
+
+test "grayscale matches BT.601 Python oracle and preserves alpha" {
+  let i0 = makeImage(2, 2, pixel(0, 0, 0, 255));
+  let i1 = setPixel(i0, 0, 0, pixel(255, 128, 64, 200));
+  let i2 = setPixel(i1, 1, 0, pixel(10, 200, 30, 120));
+  let i3 = setPixel(i2, 0, 1, pixel(255, 255, 255, 255));
+  let gray = grayscale(i3);
+  getPixel(gray, 0, 0) == Some(pixel(159, 159, 159, 200)) &&
+  getPixel(gray, 1, 0) == Some(pixel(124, 124, 124, 120)) &&
+  getPixel(gray, 0, 1) == Some(pixel(255, 255, 255, 255)) &&
+  getPixel(gray, 1, 1) == Some(pixel(0, 0, 0, 255))
+}
+
+test "flipHorizontal, crop, and boxBlur behave accurately" {
+  let img = sample2x2();
+  let flipped = flipHorizontal(img);
+  let flipOk =
+    getPixel(flipped, 0, 0) == Some(pixel(0, 255, 0, 255)) &&
+    getPixel(flipped, 1, 0) == Some(pixel(255, 0, 0, 255)) &&
+    imageEquals(flipHorizontal(flipped), img);
+  let cropOk = match crop(img, 1, 0, 1, 2) {
+    Ok(sub) =>
+      sub.width == 1 && sub.height == 2 &&
+      getPixel(sub, 0, 0) == Some(pixel(0, 255, 0, 255)) &&
+      getPixel(sub, 0, 1) == Some(pixel(255, 255, 255, 128)),
+    Err(_) => false
+  };
+  let cropErr = match crop(img, 1, 1, 2, 1) {
+    Err(InvalidRegion(_)) => true,
+    _ => false
+  };
+  let uniform = makeImage(4, 4, pixel(42, 99, 17, 255));
+  let blurUniformOk = imageEquals(boxBlur(uniform, 1), uniform);
+  let blurZeroOk = imageEquals(boxBlur(img, 0), img);
+  let blurred = boxBlur(img, 1);
+  -- At (0,0) in 2x2 with clamped 3x3 window: 4x (0,0), 2x (1,0), 2x (0,1), 1x (1,1)
+  -- R: (4*255 + 2*0 + 2*0 + 255) / 9 = 1275 / 9 = 141
+  -- G: (2*255 + 255) / 9 = 765 / 9 = 85
+  -- B: (2*255 + 255) / 9 = 765 / 9 = 85
+  -- A: (8*255 + 128) / 9 = 2168 / 9 = 240
+  let blurCornerOk = getPixel(blurred, 0, 0) == Some(pixel(141, 85, 85, 240));
+  flipOk && cropOk && cropErr && blurUniformOk && blurZeroOk && blurCornerOk
+}
+
+-- Property tests
+
+property "encodePng and decodePng round-trip for solid RGBA images of arbitrary color" {
+  forall(r: int, g: int, b: int, a: int) =>
+    pngRoundTrip(makeImage(3, 2, pixel(r, g, b, a)))
+}
+
+property "encodePpm and decodePpm round-trip for opaque RGB images of arbitrary color" {
+  forall(r: int, g: int, b: int) =>
+    ppmRoundTrip(makeImage(3, 2, pixel(r, g, b, 255)))
+}
+
+property "flipHorizontal is an involution on 2x2 RGBA images" {
+  forall(r: int, g: int, b: int) => {
+    let base = makeImage(2, 2, pixel(r, g, b, 255));
+    let img = setPixel(base, 0, 0, pixel(255 - clampByte(r), clampByte(g), clampByte(b), 200));
+    imageEquals(flipHorizontal(flipHorizontal(img)), img)
+  }
+}
+
+property "boxBlur preserves any uniform RGBA image" {
+  forall(r: int, g: int, b: int, a: int) => {
+    let img = makeImage(3, 3, pixel(r, g, b, a));
+    imageEquals(boxBlur(img, 1), img)
+  }
+}

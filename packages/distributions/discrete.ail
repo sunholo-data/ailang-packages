@@ -1,0 +1,143 @@
+-- Pure discrete probability distributions (Binomial, Poisson) built on
+-- sunholo/special_math and Core-1 std/math.
+--
+-- CDF and SF use exact regularized incomplete beta / gamma identities:
+--   Binomial(n, p): CDF(k) = I_{1-p}(n-k, k+1), SF(k) = I_p(k+1, n-k)
+--   Poisson(lam):   CDF(k) = Q(k+1, lam),        SF(k) = P(k+1, lam)
+module sunholo/distributions/discrete
+
+import std/math (exp, intToFloat, isNaN, log, log1p)
+import std/option (None, Option, Some)
+import pkg/sunholo/special_math/gamma (incBeta, incGammaP, incGammaQ, logChoose, logFactorial)
+import ./types (Binomial, DiscreteDist, Poisson, isValidDiscrete)
+
+pure func nan() -> float = 0.0 / 0.0
+pure func negInf() -> float = -1.0 / 0.0
+
+-- Discrete distribution mean. Returns None for invalid parameters.
+export pure func discreteMean(d: DiscreteDist) -> Option[float]
+  ensures { if !isValidDiscrete(d) then result == None else match result { Some(v) => v >= 0.0, None => false } }
+{
+  if !isValidDiscrete(d) then None
+  else
+    match d {
+      Binomial(n, p) => Some(intToFloat(n) * p),
+      Poisson(lam) => Some(lam)
+    }
+}
+
+-- Discrete distribution variance. Returns None for invalid parameters.
+export pure func discreteVariance(d: DiscreteDist) -> Option[float]
+  ensures { if !isValidDiscrete(d) then result == None else match result { Some(v) => v >= 0.0, None => false } }
+{
+  if !isValidDiscrete(d) then None
+  else
+    match d {
+      Binomial(n, p) => Some(intToFloat(n) * p * (1.0 - p)),
+      Poisson(lam) => Some(lam)
+    }
+}
+
+-- Natural logarithm of the probability mass function log P(X == k).
+export pure func logPmf(d: DiscreteDist, k: int) -> float
+  ensures { if !isValidDiscrete(d) then isNaN(result) else true }
+{
+  if !isValidDiscrete(d) then nan()
+  else
+    match d {
+      Binomial(n, p) =>
+        if k < 0 || k > n then negInf()
+        else if p == 0.0 then if k == 0 then 0.0 else negInf()
+        else if p == 1.0 then if k == n then 0.0 else negInf()
+        else logChoose(n, k) + intToFloat(k) * log(p) + intToFloat(n - k) * log1p(-p),
+      Poisson(lam) =>
+        if k < 0 then negInf()
+        else if lam == 0.0 then if k == 0 then 0.0 else negInf()
+        else intToFloat(k) * log(lam) - lam - logFactorial(k)
+    }
+}
+
+-- Probability mass function P(X == k).
+export pure func pmf(d: DiscreteDist, k: int) -> float
+  ensures { if !isValidDiscrete(d) then isNaN(result) else result >= 0.0 && result <= 1.0 }
+{
+  let lp = logPmf(d, k)
+  if isNaN(lp) then lp
+  else {
+    let v = exp(lp)
+    if v < 0.0 then 0.0 else if v > 1.0 then 1.0 else v
+  }
+}
+
+-- Cumulative distribution function P(X <= k).
+export pure func discreteCdf(d: DiscreteDist, k: int) -> float
+  ensures { if !isValidDiscrete(d) then isNaN(result) else if result == result then result >= 0.0 && result <= 1.0 else true }
+{
+  if !isValidDiscrete(d) then nan()
+  else
+    match d {
+      Binomial(n, p) =>
+        if k < 0 then 0.0
+        else if k >= n then 1.0
+        else if p == 0.0 then 1.0
+        else if p == 1.0 then 0.0
+        else incBeta(intToFloat(n - k), intToFloat(k + 1), 1.0 - p),
+      Poisson(lam) =>
+        if k < 0 then 0.0
+        else if lam == 0.0 then 1.0
+        else incGammaQ(intToFloat(k + 1), lam)
+    }
+}
+
+-- Survival function P(X > k) = 1 - P(X <= k).
+export pure func discreteSf(d: DiscreteDist, k: int) -> float
+  ensures { if !isValidDiscrete(d) then isNaN(result) else if result == result then result >= 0.0 && result <= 1.0 else true }
+{
+  if !isValidDiscrete(d) then nan()
+  else
+    match d {
+      Binomial(n, p) =>
+        if k < 0 then 1.0
+        else if k >= n then 0.0
+        else if p == 0.0 then 0.0
+        else if p == 1.0 then 1.0
+        else incBeta(intToFloat(k + 1), intToFloat(n - k), p),
+      Poisson(lam) =>
+        if k < 0 then 1.0
+        else if lam == 0.0 then 0.0
+        else incGammaP(intToFloat(k + 1), lam)
+    }
+}
+
+pure func expandPoissonHi(lam: float, p: float, hi: int, itersLeft: int) -> int =
+  if itersLeft <= 0 || discreteCdf(Poisson(lam), hi) >= p then hi
+  else expandPoissonHi(lam, p, hi * 2 + 1, itersLeft - 1)
+
+pure func bisectDiscrete(d: DiscreteDist, p: float, lo: int, hi: int) -> int =
+  if lo >= hi then lo
+  else {
+    let mid = lo + (hi - lo) / 2
+    if discreteCdf(d, mid) < p then bisectDiscrete(d, p, mid + 1, hi)
+    else bisectDiscrete(d, p, lo, mid)
+  }
+
+-- Smallest integer k >= 0 such that P(X <= k) >= p.
+-- Returns None for invalid parameters or p outside [0, 1] (and for Poisson at p == 1.0).
+export pure func discreteQuantile(d: DiscreteDist, p: float) -> Option[int]
+  ensures { match result { Some(k) => k >= 0, None => true } }
+{
+  if !isValidDiscrete(d) || isNaN(p) || p < 0.0 || p > 1.0 then None
+  else
+    match d {
+      Binomial(n, prob) =>
+        if p == 0.0 then Some(0)
+        else if prob == 0.0 then Some(0)
+        else if prob == 1.0 then Some(n)
+        else if p == 1.0 then Some(n)
+        else Some(bisectDiscrete(d, p, 0, n)),
+      Poisson(lam) =>
+        if p == 0.0 || lam == 0.0 then Some(0)
+        else if p == 1.0 then None
+        else Some(bisectDiscrete(d, p, 0, expandPoissonHi(lam, p, 1, 60)))
+    }
+}

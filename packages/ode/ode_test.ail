@@ -1,0 +1,160 @@
+-- Tests and reference oracles for sunholo/ode.
+module sunholo/ode/ode_test
+
+import std/array (fromList, get as arrGet, length as arrLen)
+import std/math (absFloat, cos, exp, intToFloat, log, sin, PI)
+import std/result (Err, Ok)
+import ./quad (
+  InvalidInterval, InvalidSubdivisions,
+  adaptiveSimpson, gaussLegendre5, isValidEvenSubdivisions, isValidQuadTol, isValidSubdivisions, simpson, trapezoid
+)
+import ./ivp (
+  Completed, InvalidOdeConfig,
+  defaultOdeConfig, eulerStep, isValidOdeConfig, isValidStepCount, rk45DormandPrince, rk4Solve, rk4Step
+)
+
+pure func approx(a: float, b: float, tol: float) -> bool =
+  absFloat(a - b) <= tol
+
+pure func expDecay(t: float, y: Array[float]) -> Array[float] = #[-0.5 * arrGet(y, 0)]
+
+pure func linearTplusY(t: float, y: Array[float]) -> Array[float] = #[t + arrGet(y, 0)]
+
+pure func harmonicOsc(t: float, y: Array[float]) -> Array[float] {
+  let q = arrGet(y, 0)
+  let p = arrGet(y, 1)
+  fromList([p, 0.0 - q])
+}
+
+pure func vanDerPol(t: float, y: Array[float]) -> Array[float] {
+  let u = arrGet(y, 0)
+  let v = arrGet(y, 1)
+  fromList([v, (1.0 - u * u) * v - u])
+}
+
+pure func lotkaVolterra(t: float, y: Array[float]) -> Array[float] {
+  let x = arrGet(y, 0)
+  let z = arrGet(y, 1)
+  fromList([1.1 * x - 0.4 * x * z, 0.1 * x * z - 0.4 * z])
+}
+
+pure func lvInvariant(y: Array[float]) -> float {
+  let x = arrGet(y, 0)
+  let z = arrGet(y, 1)
+  0.1 * x - 0.4 * log(x) + 0.4 * z - 1.1 * log(z)
+}
+
+test "quadrature validators and error cases" {
+  isValidSubdivisions(1) && !isValidSubdivisions(0) &&
+  isValidEvenSubdivisions(2) && !isValidEvenSubdivisions(3) &&
+  isValidQuadTol(1e-6) && !isValidQuadTol(0.0) &&
+  (match trapezoid(sin, 0.0, 1.0, 0) { Err(InvalidSubdivisions(_)) => true, _ => false }) &&
+  (match simpson(sin, 0.0, 1.0, 3) { Err(InvalidSubdivisions(_)) => true, _ => false }) &&
+  (match adaptiveSimpson(sin, 0.0, 1.0, -1.0, 10) { Err(InvalidSubdivisions(_)) => true, _ => false }) &&
+  (match gaussLegendre5(sin, 0.0 / 0.0, 1.0) { Err(InvalidInterval(_)) => true, _ => false })
+}
+
+test "Python oracle: trapezoid, simpson, adaptiveSimpson, gaussLegendre5" {
+  let piVal = PI()
+  let trapOk = match trapezoid(sin, 0.0, piVal, 4) { Ok(v) => approx(v, 1.8961188979370398, 1e-12), Err(_) => false }
+  let simpOk = match simpson(sin, 0.0, piVal, 4) { Ok(v) => approx(v, 2.0045597549844207, 1e-12), Err(_) => false }
+  let adSinOk = match adaptiveSimpson(sin, 0.0, piVal, 1e-11, 20) { Ok(v) => approx(v, 2.0, 1e-10), Err(_) => false }
+  let adGaussOk = match adaptiveSimpson(\x. exp(0.0 - x * x), 0.0, 1.0, 1e-11, 20) { Ok(v) => approx(v, 0.7468241328124269, 1e-10), Err(_) => false }
+  let adAtanOk = match adaptiveSimpson(\x. 1.0 / (1.0 + x * x), 0.0, 1.0, 1e-11, 20) { Ok(v) => approx(v, 0.7853981633974483, 1e-10), Err(_) => false }
+  let adLogOk = match adaptiveSimpson(log, 1.0, 3.0, 1e-11, 20) { Ok(v) => approx(v, 1.2958368660043291, 1e-10), Err(_) => false }
+  let glPoly9Ok = match gaussLegendre5(\x. x * x * x * x * x * x * x * x * x - 3.0 * x * x * x * x + 2.0 * x + 1.0, 0.0, 2.0) { Ok(v) => approx(v, 89.2, 1e-11), Err(_) => false }
+  trapOk && simpOk && adSinOk && adGaussOk && adAtanOk && adLogOk && glPoly9Ok
+}
+
+test "Python oracle: single eulerStep and rk4Step on y' = t + y" {
+  let e1 = eulerStep(linearTplusY, 0.0, #[1.0], 0.2)
+  let r1 = rk4Step(linearTplusY, 0.0, #[1.0], 0.2)
+  let exact = 1.2428055163203395
+  approx(arrGet(e1, 0), 1.2, 1e-12) &&
+  approx(arrGet(r1, 0), 1.2428, 1e-12) &&
+  absFloat(arrGet(r1, 0) - exact) < 1e-5
+}
+
+test "Python oracle: exponential decay with rk4Solve and rk45DormandPrince (forward & backward)" {
+  let cfg = { defaultOdeConfig() | rtol: 1e-10, atol: 1e-12 }
+  let exact = 0.2706705664732254
+  let r4 = rk4Solve(expDecay, 0.0, 4.0, #[2.0], 200)
+  let r45 = rk45DormandPrince(expDecay, 0.0, 4.0, #[2.0], cfg)
+  let back = rk45DormandPrince(expDecay, 4.0, 0.0, #[exact], cfg)
+  isValidOdeConfig(cfg) && isValidStepCount(200) &&
+  (match rk4Solve(expDecay, 0.0, 1.0, #[1.0], 0) { Err(InvalidOdeConfig) => true, _ => false }) &&
+  (match r4 { Ok(s) => s.success && s.reason == Completed && arrLen(s.t) == 201 && approx(arrGet(arrGet(s.y, 200), 0), exact, 1e-9), Err(_) => false }) &&
+  (match r45 { Ok(s) => s.success && s.reason == Completed && approx(arrGet(arrGet(s.y, arrLen(s.y) - 1), 0), exact, 1e-9), Err(_) => false }) &&
+  (match back { Ok(s) => s.success && approx(arrGet(arrGet(s.y, arrLen(s.y) - 1), 0), 2.0, 1e-8), Err(_) => false })
+}
+
+test "analytical oracle: harmonic oscillator position and energy conservation" {
+  let cfg = { defaultOdeConfig() | rtol: 1e-10, atol: 1e-12, maxSteps: 20000 }
+  match rk45DormandPrince(harmonicOsc, 0.0, 10.0, #[1.0, 0.0], cfg) {
+    Ok(s) => {
+      let yf = arrGet(s.y, arrLen(s.y) - 1)
+      let q = arrGet(yf, 0)
+      let p = arrGet(yf, 1)
+      let energy = 0.5 * (q * q + p * p)
+      s.success &&
+      approx(q, -0.8390715290764524, 1e-8) &&
+      approx(p, 0.5440211108893698, 1e-8) &&
+      approx(energy, 0.5, 1e-8)
+    },
+    Err(_) => false
+  }
+}
+
+test "Python oracle: Van der Pol (mu=1) and Lotka-Volterra Hamiltonian conservation" {
+  let cfg = { defaultOdeConfig() | rtol: 1e-9, atol: 1e-11, maxSteps: 20000 }
+  let vdpOk = match rk45DormandPrince(vanDerPol, 0.0, 5.0, #[2.0, 0.0], cfg) {
+    Ok(s) => {
+      let yf = arrGet(s.y, arrLen(s.y) - 1)
+      s.success &&
+      approx(arrGet(yf, 0), -0.837077450294767, 1e-7) &&
+      approx(arrGet(yf, 1), 1.3070889377996766, 1e-7)
+    },
+    Err(_) => false
+  }
+  let lvOk = match rk45DormandPrince(lotkaVolterra, 0.0, 10.0, #[10.0, 5.0], cfg) {
+    Ok(s) => {
+      let yf = arrGet(s.y, arrLen(s.y) - 1)
+      let h0 = lvInvariant(#[10.0, 5.0])
+      let h1 = lvInvariant(yf)
+      s.success &&
+      approx(arrGet(yf, 0), 13.633639243921653, 1e-6) &&
+      approx(arrGet(yf, 1), 2.5519509711875497, 1e-6) &&
+      approx(h1, h0, 1e-7)
+    },
+    Err(_) => false
+  }
+  vdpOk && lvOk
+}
+
+property "gaussLegendre5 is exact for all cubic polynomials a*x^3 + b*x^2 + c*x + d" {
+  forall(ia: int, ib: int, ic: int) => {
+    let a = intToFloat((ia % 7) - 3)
+    let b = intToFloat((ib % 7) - 3)
+    let c = intToFloat((ic % 7) - 3)
+    let exact = a * 4.0 + b * (8.0 / 3.0) + c * 2.0
+    match gaussLegendre5(\x. a * x * x * x + b * x * x + c * x, 0.0, 2.0) {
+      Ok(v) => approx(v, exact, 1e-11),
+      Err(_) => false
+    }
+  }
+}
+
+property "quadrature linearity: int (f + g) == int f + int g" {
+  forall(ik: int, im: int) => {
+    let k = intToFloat((ik % 9) - 4)
+    let m = intToFloat((im % 9) - 4)
+    match (
+      simpson(\x. k * sin(x) + m * cos(x), 0.0, 1.5, 20),
+      simpson(sin, 0.0, 1.5, 20),
+      simpson(cos, 0.0, 1.5, 20)
+    ) {
+      (Ok(sBoth), Ok(sSin), Ok(sCos)) => approx(sBoth, k * sSin + m * sCos, 1e-12),
+      _ => false
+    }
+  }
+}

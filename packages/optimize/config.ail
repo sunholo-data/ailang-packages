@@ -1,0 +1,134 @@
+-- Shared configuration, result types, and pure vector/gradient helpers for sunholo/optimize.
+module sunholo/optimize/config
+
+import std/array (fromList, get as arrGet, length as arrLen, set as arrSet)
+import std/math (absFloat, isFinite, sqrt)
+import std/option (None, Option, Some)
+
+export type StopReason =
+  | ConvergedTol
+  | ConvergedGrad
+  | ConvergedBracket
+  | MaxIterations
+  | InvalidBracket
+  | InvalidConfig
+  | NonFiniteValue
+  | ZeroDerivative
+  | LineSearchFailed
+  deriving (Eq)
+
+export type OptConfig = {
+  tol: float,
+  gradTol: float,
+  maxIter: int,
+  stepSize: float,
+  fdEps: float
+}
+
+export type OptResult[a] = {
+  converged: bool,
+  x: a,
+  fx: float,
+  iterations: int,
+  reason: StopReason
+}
+
+-- Default optimizer configuration; override fields with `{ defaultOptConfig() | tol: 1e-10 }`.
+export pure func defaultOptConfig() -> OptConfig
+  ensures { result.tol > 0.0 && result.gradTol > 0.0 && result.maxIter > 0 && result.stepSize > 0.0 && result.fdEps > 0.0 }
+{
+  {
+    tol: 1e-8,
+    gradTol: 1e-6,
+    maxIter: 500,
+    stepSize: 0.01,
+    fdEps: 1e-6
+  }
+}
+
+-- Validate that all optimizer tolerances, step sizes, and iteration bounds are strictly positive.
+export pure func isValidConfig(cfg: OptConfig) -> bool
+  ensures { result == (cfg.tol > 0.0 && cfg.gradTol > 0.0 && cfg.maxIter > 0 && cfg.stepSize > 0.0 && cfg.fdEps > 0.0) }
+{
+  cfg.tol > 0.0 && cfg.gradTol > 0.0 && cfg.maxIter > 0 && cfg.stepSize > 0.0 && cfg.fdEps > 0.0
+}
+
+-- Validate a strictly ordered 1D search interval [a, b].
+export pure func isValidBracket(a: float, b: float) -> bool
+  ensures { result == (a < b) }
+{
+  a < b
+}
+
+-- Check opposite signs without multiplying (avoids overflow/underflow).
+export pure func hasOppositeSigns(fa: float, fb: float) -> bool
+  ensures { result == ((fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0)) }
+{
+  (fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0)
+}
+
+-- Safe float max helper (scalar Z3-verifiable).
+export pure func maxFloat(a: float, b: float) -> float
+  ensures { result >= a && result >= b }
+{
+  if a >= b then a else b
+}
+
+-- Tail-recursive dot product on equal-length Array[float].
+export pure func vecDot(a: Array[float], b: Array[float]) -> float
+  requires { arrLen(a) == arrLen(b) }
+  ensures { if arrLen(a) == 0 then result == 0.0 else true }
+{
+  vecDotLoop(a, b, 0, arrLen(a), 0.0)
+}
+
+pure func vecDotLoop(a: Array[float], b: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else vecDotLoop(a, b, i + 1, n, acc + arrGet(a, i) * arrGet(b, i))
+
+pure func vecMaxAbsLoop(a: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let v = absFloat(arrGet(a, i))
+    vecMaxAbsLoop(a, i + 1, n, if v > best then v else best)
+  }
+
+pure func vecScaledSumSqLoop(a: Array[float], invMax: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let s = arrGet(a, i) * invMax
+    vecScaledSumSqLoop(a, invMax, i + 1, n, acc + s * s)
+  }
+
+-- Overflow-safe Euclidean L2 norm over Array[float].
+export pure func vecNorm(a: Array[float]) -> float
+  ensures { result >= 0.0 }
+{
+  let n = arrLen(a)
+  if n == 0 then 0.0
+  else {
+    let mx = vecMaxAbsLoop(a, 0, n, 0.0)
+    if mx == 0.0 then 0.0
+    else if !isFinite(mx) then mx
+    else mx * sqrt(vecScaledSumSqLoop(a, 1.0 / mx, 0, n, 0.0))
+  }
+}
+
+pure func fdGradLoop(f: (Array[float]) -> float, x: Array[float], eps: float, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else {
+    let xi = arrGet(x, i)
+    let h = eps * maxFloat(1.0, absFloat(xi))
+    let fp = f(arrSet(x, i, xi + h))
+    let fm = f(arrSet(x, i, xi - h))
+    let gi = (fp - fm) / (2.0 * h)
+    fdGradLoop(f, x, eps, i - 1, gi :: acc)
+  }
+
+-- Central finite-difference gradient using step h_i = eps * max(1, |x_i|).
+export pure func finiteDiffGrad(f: (Array[float]) -> float, x: Array[float], eps: float) -> Array[float]
+  requires { eps > 0.0 }
+  ensures { arrLen(result) == arrLen(x) }
+{
+  fromList(fdGradLoop(f, x, eps, arrLen(x) - 1, []))
+}

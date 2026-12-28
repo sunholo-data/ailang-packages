@@ -1,0 +1,110 @@
+-- Offline pure unit tests for sunholo/bigquery/protocol.
+module sunholo/bigquery/protocol_test
+
+import std/json (decode)
+import std/list (length as listLength)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (contains, length)
+import pkg/sunholo/sql_builder/sql (
+  Col, Eq, Gte, Lit, Param, PInt, PText,
+  selectFrom, columns, whereExpr, andWhere, limit
+)
+import ./protocol (
+  BqNull, BqString, BqApiError, BqDecodeError,
+  defaultConfig, defaultQueryRequest, buildSqlQueryRequest,
+  buildJobsQueryHttp, buildGetQueryResultsHttp, buildDatasetsListHttp, buildTablesGetHttp,
+  decodeQueryResponse, decodeDatasetListResponse, decodeTableInfo, formatBqError
+)
+
+test "buildSqlQueryRequest rewrites Postgres $n params to BigQuery @pn named params" {
+  let q = limit(10,
+    andWhere(Gte(Col("age"), Param(PInt(21))),
+      andWhere(Eq(Col("tag"), Lit(PText("cost $1"))),
+        whereExpr(Eq(Col("note"), Param(PText("hello"))),
+          columns([Col("id"), Col("note")], selectFrom("users")))))) in
+  match buildSqlQueryRequest(q) {
+    Ok(qr) =>
+      (not qr.useLegacySql) &&
+      contains(qr.query, "@p1") &&
+      contains(qr.query, "@p2") &&
+      contains(qr.query, "'cost $1'") &&
+      listLength(qr.params) == 2,
+    Err(_) => false
+  }
+}
+
+test "HTTP request builders target BigQuery REST v2 endpoints with Bearer auth" {
+  let cfg = defaultConfig("my-proj", "ya29.tok") in
+  let qreq = defaultQueryRequest("SELECT 1") in
+  let postReq = buildJobsQueryHttp(cfg, qreq) in
+  let getJob = buildGetQueryResultsHttp(cfg, "job_123", Some("US"), Some(50), Some("pt1")) in
+  let listDs = buildDatasetsListHttp(cfg, Some(25), None) in
+  let getTbl = buildTablesGetHttp(cfg, "analytics", "events") in
+  postReq.method == "POST" &&
+  postReq.url == "https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/queries" &&
+  contains(postReq.body, "\"useLegacySql\":false") &&
+  getJob.method == "GET" &&
+  getJob.url == "https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/queries/job_123" &&
+  listLength(getJob.query) == 3 &&
+  listDs.url == "https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/datasets" &&
+  listLength(listDs.query) == 1 &&
+  getTbl.url == "https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/datasets/analytics/tables/events"
+}
+
+test "decodeQueryResponse parses TableSchema, TableRows, jobReference, and string totalRows" {
+  let raw = "{\"jobComplete\":true,\"totalRows\":\"2\",\"totalBytesProcessed\":\"1024\",\"jobReference\":{\"projectId\":\"p\",\"jobId\":\"j1\",\"location\":\"US\"},\"schema\":{\"fields\":[{\"name\":\"id\",\"type\":\"INT64\",\"mode\":\"REQUIRED\"},{\"name\":\"tag\",\"type\":\"STRING\"}]},\"rows\":[{\"f\":[{\"v\":\"1\"},{\"v\":\"alpha\"}]},{\"f\":[{\"v\":\"2\"},{\"v\":null}]}]}" in
+  match decode(raw) {
+    Err(_) => false,
+    Ok(j) =>
+      match decodeQueryResponse(j) {
+        Ok(qr) =>
+          qr.jobComplete &&
+          qr.totalRows == Some(2) &&
+          qr.totalBytesProcessed == Some("1024") &&
+          listLength(qr.schema.fields) == 2 &&
+          listLength(qr.rows) == 2 &&
+          (match qr.rows {
+            r1 :: r2 :: [] =>
+              r1.cells == [BqString("1"), BqString("alpha")] &&
+              r2.cells == [BqString("2"), BqNull],
+            _ => false
+          }),
+        Err(_) => false
+      }
+  }
+}
+
+test "decodeDatasetListResponse and decodeTableInfo parse REST v2 envelopes" {
+  let dsRaw = "{\"datasets\":[{\"id\":\"p:ds1\",\"datasetReference\":{\"projectId\":\"p\",\"datasetId\":\"ds1\"},\"location\":\"EU\"}],\"nextPageToken\":\"np\"}" in
+  let tblRaw = "{\"id\":\"p:ds1.t1\",\"tableReference\":{\"projectId\":\"p\",\"datasetId\":\"ds1\",\"tableId\":\"t1\"},\"numRows\":\"42\",\"numBytes\":\"512\",\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"FLOAT64\"}]}}" in
+  let dsOk = match decode(dsRaw) {
+    Ok(j) => match decodeDatasetListResponse(j) {
+      Ok(r) => listLength(r.datasets) == 1 && r.nextPageToken == Some("np"),
+      Err(_) => false
+    },
+    Err(_) => false
+  } in
+  let tblOk = match decode(tblRaw) {
+    Ok(j) => match decodeTableInfo(j) {
+      Ok(t) => t.datasetId == "ds1" && t.tableId == "t1" && t.numRows == Some("42") && listLength(t.schema.fields) == 1,
+      Err(_) => false
+    },
+    Err(_) => false
+  } in
+  dsOk && tblOk
+}
+
+test "decoders surface structured BigQuery API errors" {
+  let errRaw = "{\"error\":{\"code\":400,\"message\":\"Invalid query\",\"status\":\"INVALID_ARGUMENT\"}}" in
+  match decode(errRaw) {
+    Err(_) => false,
+    Ok(j) =>
+      match decodeQueryResponse(j) {
+        Err(BqApiError("INVALID_ARGUMENT", "Invalid query")) =>
+          length(formatBqError(BqApiError("INVALID_ARGUMENT", "Invalid query"))) > 0 &&
+          length(formatBqError(BqDecodeError("bad"))) > 0,
+        _ => false
+      }
+  }
+}

@@ -1,0 +1,110 @@
+-- Pure safe SQL literal/identifier escaping and CSV/Parquet SQL builders for DuckDB.
+--
+-- Zero effects (! {}). Build options records with the record-update idiom:
+--   let opts = { defaultCsvOptions() | delimiter: "\t", header: false }
+
+module sunholo/duckdb/sql
+
+import std/string (contains, fromCharCode, floatToStr, intToStr, length, replace, startsWith, endsWith, trim)
+import ./types (SqlLiteral, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText)
+
+-- Options for DuckDB CSV import/export/read helpers.
+export type CsvOptions = {
+  header: bool,
+  delimiter: string,
+  quote: string,
+  nullStr: string
+} deriving (Eq)
+
+-- Options for DuckDB Parquet export helpers.
+export type ParquetOptions = {
+  compression: string,
+  overwrite: bool
+} deriving (Eq)
+
+-- Standard RFC 4180 CSV options (header=true, comma delimiter, double-quote, empty null string).
+export pure func defaultCsvOptions() -> CsvOptions ! {}
+ensures { result.header && result.delimiter == "," && result.quote == "\"" && result.nullStr == "" } =
+  { header: true, delimiter: ",", quote: "\"", nullStr: "" }
+
+-- Standard Parquet options (zstd compression, allow overwrite).
+export pure func defaultParquetOptions() -> ParquetOptions ! {}
+ensures { result.compression == "zstd" && result.overwrite } =
+  { compression: "zstd", overwrite: true }
+
+-- Escape text for embedding inside a SQL single-quoted string literal:
+-- strips NUL bytes and doubles every single quote (' -> '').
+export pure func escapeSqlString(s: string) -> string ! {}
+ensures { not contains(result, fromCharCode(0)) } =
+  replace(replace(s, fromCharCode(0), ""), "'", "''")
+
+-- Wrap text as a safely escaped SQL single-quoted string literal ('...').
+export pure func quoteString(s: string) -> string ! {}
+ensures { startsWith(result, "'") && endsWith(result, "'") && length(result) >= 2 && not contains(result, fromCharCode(0)) } =
+  "'${escapeSqlString(s)}'"
+
+-- Quote a SQL identifier using double quotes, stripping NUL bytes and doubling embedded quotes (" -> "").
+export pure func quoteIdent(ident: string) -> string ! {}
+requires { ident != "" }
+ensures { startsWith(result, "\"") && endsWith(result, "\"") && length(result) >= 2 && not contains(result, fromCharCode(0)) } =
+  "\"${replace(replace(ident, fromCharCode(0), ""), "\"", "\"\"")}\""
+
+-- Render a typed SqlLiteral into safe DuckDB SQL syntax.
+export pure func formatLiteral(lit: SqlLiteral) -> string ! {}
+ensures { length(result) > 0 && not contains(result, fromCharCode(0)) } =
+  match lit {
+    SqlNull => "NULL",
+    SqlBool(b) => if b then "TRUE" else "FALSE",
+    SqlInt(n) => intToStr(n),
+    SqlFloat(x) => floatToStr(x),
+    SqlText(s) => quoteString(s)
+  }
+
+pure func boolSql(b: bool) -> string = if b then "true" else "false"
+
+pure func csvOptionsClause(opts: CsvOptions) -> string =
+  "FORMAT CSV, HEADER ${boolSql(opts.header)}, DELIM ${quoteString(opts.delimiter)}, QUOTE ${quoteString(opts.quote)}, NULLSTR ${quoteString(opts.nullStr)}"
+
+-- Build a COPY (<sourceSql>) TO '<path>' (...) statement for CSV export.
+export pure func buildCopyToCsvSql(sourceSql: string, path: string, opts: CsvOptions) -> string ! {}
+requires { trim(sourceSql) != "" && trim(path) != "" }
+ensures { startsWith(result, "COPY (") && contains(result, "FORMAT CSV") } =
+  "COPY (${trim(sourceSql)}) TO ${quoteString(path)} (${csvOptionsClause(opts)});"
+
+-- Build a COPY "<table>" FROM '<path>' (...) statement for CSV import into an existing table.
+export pure func buildCopyFromCsvSql(table: string, path: string, opts: CsvOptions) -> string ! {}
+requires { trim(table) != "" && trim(path) != "" }
+ensures { startsWith(result, "COPY ") && contains(result, "FROM ") && contains(result, "FORMAT CSV") } =
+  "COPY ${quoteIdent(table)} FROM ${quoteString(path)} (${csvOptionsClause(opts)});"
+
+-- Build a SELECT * FROM read_csv('<path>', ...) query expression.
+export pure func buildReadCsvSql(path: string, opts: CsvOptions) -> string ! {}
+requires { trim(path) != "" }
+ensures { contains(result, "read_csv(") } =
+  "SELECT * FROM read_csv(${quoteString(path)}, header=${boolSql(opts.header)}, delim=${quoteString(opts.delimiter)}, quote=${quoteString(opts.quote)}, nullstr=${quoteString(opts.nullStr)})"
+
+-- Build a CREATE [OR REPLACE] TABLE statement loading a CSV file via read_csv.
+export pure func buildCreateTableFromCsvSql(table: string, path: string, opts: CsvOptions) -> string ! {}
+requires { trim(table) != "" && trim(path) != "" }
+ensures { startsWith(result, "CREATE OR REPLACE TABLE ") && contains(result, "read_csv(") } =
+  "CREATE OR REPLACE TABLE ${quoteIdent(table)} AS ${buildReadCsvSql(path, opts)};"
+
+-- Build a COPY (<sourceSql>) TO '<path>' (FORMAT PARQUET, ...) statement.
+export pure func buildCopyToParquetSql(sourceSql: string, path: string, opts: ParquetOptions) -> string ! {}
+requires { trim(sourceSql) != "" && trim(path) != "" }
+ensures { startsWith(result, "COPY (") && contains(result, "FORMAT PARQUET") } =
+  let comp = if trim(opts.compression) == "" then "" else ", COMPRESSION ${quoteString(trim(opts.compression))}"
+  let ovw = if opts.overwrite then ", OVERWRITE_OR_IGNORE true" else ""
+  in "COPY (${trim(sourceSql)}) TO ${quoteString(path)} (FORMAT PARQUET${comp}${ovw});"
+
+-- Build a SELECT * FROM read_parquet('<path>') query expression.
+export pure func buildReadParquetSql(path: string) -> string ! {}
+requires { trim(path) != "" }
+ensures { contains(result, "read_parquet(") } =
+  "SELECT * FROM read_parquet(${quoteString(path)})"
+
+-- Build a CREATE OR REPLACE TABLE statement loading a Parquet file via read_parquet.
+export pure func buildCreateTableFromParquetSql(table: string, path: string) -> string ! {}
+requires { trim(table) != "" && trim(path) != "" }
+ensures { startsWith(result, "CREATE OR REPLACE TABLE ") && contains(result, "read_parquet(") } =
+  "CREATE OR REPLACE TABLE ${quoteIdent(table)} AS ${buildReadParquetSql(path)};"

@@ -1,0 +1,263 @@
+-- Pure parsing, validation, and .env helpers for sunholo/config
+--
+-- Zero effects required (! {}). Use directly for testing, .env text parsing,
+-- or validating values obtained from any source.
+
+module sunholo/config/parse
+
+import std/list (length as listLen, reverse as listRev)
+import std/map (fromList)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (
+  charAt,
+  contains,
+  endsWith,
+  find,
+  join,
+  length as strLen,
+  replace,
+  split,
+  startsWith,
+  stringToFloat,
+  stringToInt,
+  substring,
+  toLower,
+  trim
+)
+
+-- Parse a trimmed string as an integer with key context on error
+export pure func parseIntValue(name: string, raw: string) -> Result[int, string] ! {}
+ensures { not (trim(raw) == "") || (match result { Ok(_) => false, Err(_) => true }) }
+{
+  let t = trim(raw);
+  if t == "" then Err("Config var ${name} is empty")
+  else
+    match stringToInt(t) {
+      Some(n) => Ok(n),
+      None => Err("Config var ${name} is not a valid int: ${t}")
+    }
+}
+
+-- Parse a trimmed string as a float with key context on error
+export pure func parseFloatValue(name: string, raw: string) -> Result[float, string] ! {}
+ensures { not (trim(raw) == "") || (match result { Ok(_) => false, Err(_) => true }) }
+{
+  let t = trim(raw);
+  if t == "" then Err("Config var ${name} is empty")
+  else
+    match stringToFloat(t) {
+      Some(x) => Ok(x),
+      None => Err("Config var ${name} is not a valid float: ${t}")
+    }
+}
+
+-- Parse a boolean string (true/false, 1/0, yes/no, on/off; case-insensitive)
+export pure func parseBoolValue(name: string, raw: string) -> Result[bool, string] ! {}
+ensures { not (trim(raw) == "") || (match result { Ok(_) => false, Err(_) => true }) }
+{
+  let t = toLower(trim(raw));
+  if t == "" then Err("Config var ${name} is empty")
+  else if t == "true" || t == "1" || t == "yes" || t == "on" then Ok(true)
+  else if t == "false" || t == "0" || t == "no" || t == "off" then Ok(false)
+  else Err("Config var ${name} is not a valid bool: ${trim(raw)}")
+}
+
+pure func listContainsString(xs: [string], target: string) -> bool ! {} =
+  match xs {
+    [] => false,
+    x :: rest => if x == target then true else listContainsString(rest, target)
+  }
+
+-- Validate that a string value belongs to an explicit allowlist
+export pure func parseEnumValue(name: string, raw: string, allowed: [string]) -> Result[string, string] ! {}
+ensures { not (listLen(allowed) == 0) || (match result { Ok(_) => false, Err(_) => true }) }
+{
+  let t = trim(raw);
+  if listContainsString(allowed, t) then Ok(t)
+  else Err("Config var ${name} has invalid value '${t}'; expected one of: ${join(", ", allowed)}")
+}
+
+pure func collectCsvItems(parts: [string], accRev: [string]) -> [string] ! {} =
+  match parts {
+    [] => listRev(accRev),
+    p :: rest => {
+      let item = trim(p);
+      if item == "" then collectCsvItems(rest, accRev)
+      else collectCsvItems(rest, item :: accRev)
+    }
+  }
+
+-- Parse a comma-separated list, trimming whitespace and dropping empty items
+export pure func parseCsvListValue(raw: string) -> [string] ! {}
+ensures { not (trim(raw) == "") || listLen(result) == 0 }
+{
+  let t = trim(raw);
+  if t == "" then []
+  else collectCsvItems(split(t, ","), [])
+}
+
+pure func collectValidateAll(results: [Result[string, string]], oksRev: [string], errsRev: [string]) -> Result[[string], [string]] ! {} =
+  match results {
+    [] =>
+      match errsRev {
+        [] => Ok(listRev(oksRev)),
+        _ => Err(listRev(errsRev))
+      },
+    r :: rest =>
+      match r {
+        Ok(v) => collectValidateAll(rest, v :: oksRev, errsRev),
+        Err(e) => collectValidateAll(rest, oksRev, e :: errsRev)
+      }
+  }
+
+-- Collect all Ok values or ALL Err messages instead of failing on the first error
+export pure func validateAll(results: [Result[string, string]]) -> Result[[string], [string]] ! {}
+ensures { not (listLen(results) == 0) || (match result { Ok(xs) => listLen(xs) == 0, Err(_) => false }) }
+{
+  collectValidateAll(results, [], [])
+}
+
+-- Strip inline comment (" #...") from an unquoted .env value
+pure func stripInlineComment(value: string) -> string ! {} = {
+  let idxHash = find(value, " #");
+  let idxTabHash = find(value, "\t#");
+  let cut =
+    if idxHash >= 0 && idxTabHash >= 0 then (if idxHash < idxTabHash then idxHash else idxTabHash)
+    else if idxHash >= 0 then idxHash
+    else idxTabHash;
+  if cut >= 0 then trim(substring(value, 0, cut))
+  else trim(value)
+}
+
+-- Unescape common double-quoted .env escape sequences
+pure func unescapeDoubleQuoted(s: string, i: int, n: int, accRev: [string]) -> string ! {} =
+  if i >= n then join("", listRev(accRev))
+  else {
+    let ch = charAt(s, i);
+    if ch == "\\" && i + 1 < n then {
+      let next = charAt(s, i + 1);
+      let decoded =
+        if next == "n" then "\n"
+        else if next == "r" then "\r"
+        else if next == "t" then "\t"
+        else if next == "\"" then "\""
+        else if next == "\\" then "\\"
+        else "\\${next}";
+      unescapeDoubleQuoted(s, i + 2, n, decoded :: accRev)
+    } else
+      unescapeDoubleQuoted(s, i + 1, n, ch :: accRev)
+  }
+
+pure func findClosingQuote(s: string, quote: string, i: int, n: int, allowEscape: bool) -> Option[int] ! {} =
+  if i >= n then None
+  else {
+    let ch = charAt(s, i);
+    if allowEscape && ch == "\\" && i + 1 < n then
+      findClosingQuote(s, quote, i + 2, n, allowEscape)
+    else if ch == quote then
+      Some(i)
+    else
+      findClosingQuote(s, quote, i + 1, n, allowEscape)
+  }
+
+@allow_empty_ok("An empty .env assignment like EMPTY= legitimately parses as an empty string value")
+pure func parseDotenvValue(rawValue: string, lineNum: int) -> Result[string, string] ! {} = {
+  let t = trim(rawValue);
+  if t == "" then Ok("")
+  else if startsWith(t, "\"") then
+    match findClosingQuote(t, "\"", 1, strLen(t), true) {
+      None => Err("Invalid .env line ${show(lineNum)}: unclosed double quote"),
+      Some(endIdx) => {
+        let inner = substring(t, 1, endIdx);
+        let trailing = trim(substring(t, endIdx + 1, strLen(t)));
+        if trailing == "" || startsWith(trailing, "#") then
+          Ok(unescapeDoubleQuoted(inner, 0, strLen(inner), []))
+        else
+          Err("Invalid .env line ${show(lineNum)}: unexpected trailing characters after closing quote")
+      }
+    }
+  else if startsWith(t, "'") then
+    match findClosingQuote(t, "'", 1, strLen(t), false) {
+      None => Err("Invalid .env line ${show(lineNum)}: unclosed single quote"),
+      Some(endIdx) => {
+        let inner = substring(t, 1, endIdx);
+        let trailing = trim(substring(t, endIdx + 1, strLen(t)));
+        if trailing == "" || startsWith(trailing, "#") then
+          Ok(inner)
+        else
+          Err("Invalid .env line ${show(lineNum)}: unexpected trailing characters after closing quote")
+      }
+    }
+  else Ok(stripInlineComment(t))
+}
+
+pure func isValidEnvKeyChar(ch: string, isFirst: bool) -> bool ! {} =
+  contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", ch) ||
+  (not isFirst && contains("0123456789", ch))
+
+pure func isValidEnvKeyRec(key: string, i: int, n: int) -> bool ! {} =
+  if i >= n then true
+  else if isValidEnvKeyChar(charAt(key, i), i == 0) then
+    isValidEnvKeyRec(key, i + 1, n)
+  else false
+
+pure func isValidEnvKey(key: string) -> bool ! {} =
+  let n = strLen(key);
+  n > 0 && isValidEnvKeyRec(key, 0, n)
+
+pure func parseDotenvLines(lines: [string], lineNum: int, accRev: [(string, string)]) -> Result[[(string, string)], string] ! {} =
+  match lines {
+    [] => Ok(listRev(accRev)),
+    line :: rest => {
+      let trimmed = trim(line);
+      if trimmed == "" || startsWith(trimmed, "#") then
+        parseDotenvLines(rest, lineNum + 1, accRev)
+      else {
+        let body =
+          if startsWith(trimmed, "export ") then trim(substring(trimmed, 7, strLen(trimmed)))
+          else if startsWith(trimmed, "export\t") then trim(substring(trimmed, 7, strLen(trimmed)))
+          else trimmed;
+        let eqIdx = find(body, "=");
+        if eqIdx < 0 then
+          Err("Invalid .env line ${show(lineNum)}: missing '='")
+        else {
+          let key = trim(substring(body, 0, eqIdx));
+          if not isValidEnvKey(key) then
+            Err("Invalid .env line ${show(lineNum)}: invalid key '${key}'")
+          else {
+            let rawVal = substring(body, eqIdx + 1, strLen(body));
+            match parseDotenvValue(rawVal, lineNum) {
+              Ok(val) => parseDotenvLines(rest, lineNum + 1, (key, val) :: accRev),
+              Err(e) => Err(e)
+            }
+          }
+        }
+      }
+    }
+  }
+
+-- Pure .env text parser returning ordered (key, value) pairs (no FS effect needed).
+-- Supports blank lines, # comments, optional `export` prefix, single/double quotes
+-- (with \n, \r, \t, \", \\ escapes in double quotes), inline ` # comment` stripping
+-- on unquoted values, and CRLF/LF line endings.
+@allow_empty_ok("A blank or whitespace-only .env document legitimately parses to zero key-value pairs")
+export pure func parseDotenv(content: string) -> Result[[(string, string)], string] ! {}
+ensures { not (trim(content) == "") || (match result { Ok(xs) => listLen(xs) == 0, Err(_) => false }) }
+{
+  if trim(content) == "" then Ok([])
+  else {
+    let normalized = replace(replace(content, "\r\n", "\n"), "\r", "\n");
+    parseDotenvLines(split(normalized, "\n"), 1, [])
+  }
+}
+
+-- Pure .env text parser returning a Map[string, string] (later duplicate keys win).
+export pure func parseDotenvMap(content: string) -> Result[Map[string, string], string] ! {}
+ensures { not (trim(content) == "") || (match result { Ok(_) => true, Err(_) => false }) }
+{
+  match parseDotenv(content) {
+    Ok(pairs) => Ok(fromList(pairs)),
+    Err(e) => Err(e)
+  }
+}

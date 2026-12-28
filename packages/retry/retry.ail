@@ -1,0 +1,291 @@
+module sunholo/retry/retry
+
+import std/datetime (makeDateTime)
+import std/option (Some, None)
+import std/string (length as strLen, split, stringToInt, trim)
+
+-- Backoff curve applied across retry attempts (0-based).
+export type BackoffStrategy =
+  | Fixed
+  | Linear
+  | Exponential
+  deriving (Eq)
+
+-- Retry policy options. Override defaults with record-update syntax:
+--   { defaultPolicy() | maxAttempts: 5, jitterRatioPct: 25 }
+export type RetryPolicy = {
+  maxAttempts: int,
+  baseDelayMs: int,
+  maxDelayMs: int,
+  strategy: BackoffStrategy,
+  jitterRatioPct: int
+}
+
+-- Circuit-breaker state machine:
+--   Closed(consecutiveFailures)
+--   Open(openedAtMs)
+--   HalfOpen(probeSuccesses)
+export type CircuitState =
+  | Closed(int)
+  | Open(int)
+  | HalfOpen(int)
+  deriving (Eq)
+
+-- Circuit-breaker thresholds.
+export type CircuitConfig = {
+  failureThreshold: int,
+  recoveryTimeoutMs: int,
+  halfOpenSuccesses: int
+}
+
+-- Default exponential retry policy (4 attempts, 250ms base, 30s cap, no jitter).
+export pure func defaultPolicy() -> RetryPolicy ! {}
+ensures {
+  result.maxAttempts == 4 &&
+  result.baseDelayMs == 250 &&
+  result.maxDelayMs == 30000 &&
+  result.jitterRatioPct == 0
+}
+{
+  {
+    maxAttempts: 4,
+    baseDelayMs: 250,
+    maxDelayMs: 30000,
+    strategy: Exponential,
+    jitterRatioPct: 0
+  }
+}
+
+-- Default circuit-breaker config (trip at 5 failures, 30s recovery, 2 probes to close).
+export pure func defaultCircuitConfig() -> CircuitConfig ! {}
+ensures {
+  result.failureThreshold == 5 &&
+  result.recoveryTimeoutMs == 30000 &&
+  result.halfOpenSuccesses == 2
+}
+{
+  {
+    failureThreshold: 5,
+    recoveryTimeoutMs: 30000,
+    halfOpenSuccesses: 2
+  }
+}
+
+-- Initial healthy circuit-breaker state.
+export pure func newCircuitBreaker() -> CircuitState ! {}
+ensures { result == Closed(0) }
+{
+  Closed(0)
+}
+
+-- Clamp a delay duration into [0, maxMs].
+export pure func clampDelay(ms: int, maxMs: int) -> int ! {}
+requires { maxMs >= 0 }
+ensures { result >= 0 && result <= maxMs }
+{
+  if ms < 0 then 0
+  else if ms > maxMs then maxMs
+  else ms
+}
+
+func boundedExpLoop(cur: int, cap: int, steps: int) -> int ! {} {
+  if cur >= cap then cap
+  else if steps <= 0 then cur
+  else if cur > cap / 2 then cap
+  else boundedExpLoop(cur * 2, cap, steps - 1)
+}
+
+-- Compute bounded backoff delay in milliseconds for 0-based attempt index.
+-- Never overflows and always lies in [0, policy.maxDelayMs].
+export pure func delayMs(policy: RetryPolicy, attempt: int) -> int ! {}
+requires { policy.baseDelayMs >= 0 && policy.maxDelayMs >= 0 }
+ensures { result >= 0 && result <= policy.maxDelayMs }
+{
+  let a = if attempt < 0 then 0 else attempt;
+  let base = policy.baseDelayMs;
+  let cap = policy.maxDelayMs;
+  if base == 0 || cap == 0 then 0
+  else match policy.strategy {
+    Fixed => clampDelay(base, cap),
+    Linear =>
+      let mult = a + 1;
+      if mult > cap / base then cap
+      else clampDelay(base * mult, cap),
+    Exponential =>
+      if base >= cap then cap
+      else boundedExpLoop(base, cap, if a > 62 then 62 else a)
+  }
+}
+
+-- Deterministic non-negative pseudo-random value in [0, span] derived from seed & attempt.
+func detHash(seed: int, attempt: int) -> int ! {} {
+  let mixed = (seed * 6364136223846793005) + (attempt * 1442695040888963407) + 1;
+  let r = mixed % 1000000007;
+  if r < 0 then 0 - r else r
+}
+
+-- Compute backoff delay with deterministic symmetric jitter (±jitterRatioPct%)
+-- derived purely from seed and attempt (zero Rand effect). Always in [0, policy.maxDelayMs].
+export pure func jitteredDelayMs(policy: RetryPolicy, attempt: int, seed: int) -> int ! {}
+requires { policy.baseDelayMs >= 0 && policy.maxDelayMs >= 0 }
+ensures { result >= 0 && result <= policy.maxDelayMs }
+{
+  let d = delayMs(policy, attempt);
+  let pct =
+    if policy.jitterRatioPct < 0 then 0
+    else if policy.jitterRatioPct > 100 then 100
+    else policy.jitterRatioPct;
+  if pct == 0 || d == 0 then d
+  else
+    let delta = (d * pct) / 100;
+    let span = delta * 2 + 1;
+    let offset = (detHash(seed, attempt) % span) - delta;
+    clampDelay(d + offset, policy.maxDelayMs)
+}
+
+-- True iff the caller should retry after the given 0-based attempt.
+export pure func shouldRetry(policy: RetryPolicy, attempt: int, retryable: bool) -> bool ! {}
+ensures { result == (retryable && attempt >= 0 && attempt < policy.maxAttempts) }
+{
+  retryable && attempt >= 0 && attempt < policy.maxAttempts
+}
+
+-- True for transient HTTP status codes (408, 429, 500..599).
+export pure func isRetryableStatus(status: int) -> bool ! {}
+ensures { result == (status == 408 || status == 429 || (status >= 500 && status <= 599)) }
+{
+  status == 408 || status == 429 || (status >= 500 && status <= 599)
+}
+
+func monthNumber(mon: string) -> Option[int] ! {} {
+  if mon == "Jan" then Some(1)
+  else if mon == "Feb" then Some(2)
+  else if mon == "Mar" then Some(3)
+  else if mon == "Apr" then Some(4)
+  else if mon == "May" then Some(5)
+  else if mon == "Jun" then Some(6)
+  else if mon == "Jul" then Some(7)
+  else if mon == "Aug" then Some(8)
+  else if mon == "Sep" then Some(9)
+  else if mon == "Oct" then Some(10)
+  else if mon == "Nov" then Some(11)
+  else if mon == "Dec" then Some(12)
+  else None
+}
+
+func parseHms(s: string) -> Option[(int, int, int)] ! {} {
+  match split(s, ":") {
+    [hs, ms, ss] =>
+      match (stringToInt(hs), stringToInt(ms), stringToInt(ss)) {
+        (Some(h), Some(m), Some(sec)) =>
+          if h >= 0 && h <= 23 && m >= 0 && m <= 59 && sec >= 0 && sec <= 59 then
+            Some((h, m, sec))
+          else None,
+        _ => None
+      },
+    _ => None
+  }
+}
+
+-- Parse an HTTP Retry-After header value relative to nowMs (Unix ms UTC).
+-- Supports integer delta-seconds (e.g. "120") and RFC 9110 IMF-fixdate
+-- (e.g. "Wed, 21 Oct 2015 07:28:00 GMT"). Past dates clamp to Some(0).
+export pure func parseRetryAfterMs(header: string, nowMs: int) -> Option[int] ! {}
+ensures {
+  match result {
+    None => true,
+    Some(ms) => ms >= 0
+  }
+}
+{
+  let s = trim(header);
+  if strLen(s) == 0 then None
+  else match stringToInt(s) {
+    Some(secs) =>
+      if secs < 0 then None
+      else if secs > 0x7fffffffffffffff / 1000 then Some(0x7fffffffffffffff)
+      else Some(secs * 1000),
+    None =>
+      -- IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+      match split(s, " ") {
+        [_, dayS, monS, yearS, hmsS, "GMT"] =>
+          match (stringToInt(dayS), monthNumber(monS), stringToInt(yearS), parseHms(hmsS)) {
+            (Some(day), Some(mon), Some(year), Some((h, m, sec))) =>
+              if day >= 1 && day <= 31 && year >= 1970 then
+                let targetMs = makeDateTime(year, mon, day, h, m, sec);
+                let diff = targetMs - nowMs;
+                Some(if diff < 0 then 0 else diff)
+              else None,
+            _ => None
+          },
+        _ => None
+      }
+  }
+}
+
+-- Decide whether a request may proceed under the circuit breaker at nowMs.
+-- Transitions Open -> HalfOpen once recoveryTimeoutMs has elapsed.
+export pure func allowRequest(cfg: CircuitConfig, state: CircuitState, nowMs: int) -> (bool, CircuitState) ! {}
+ensures {
+  let (allowed, next) = result in
+  match state {
+    Closed(_) => allowed && next == state,
+    HalfOpen(_) => allowed && next == state,
+    Open(openedAt) =>
+      if nowMs - openedAt >= cfg.recoveryTimeoutMs then allowed && next == HalfOpen(0)
+      else !allowed && next == state
+  }
+}
+{
+  match state {
+    Closed(_) => (true, state),
+    HalfOpen(_) => (true, state),
+    Open(openedAt) =>
+      if nowMs - openedAt >= cfg.recoveryTimeoutMs then (true, HalfOpen(0))
+      else (false, state)
+  }
+}
+
+-- Record a successful request outcome.
+-- Resets Closed failures to 0; closes HalfOpen once halfOpenSuccesses is reached.
+export pure func recordSuccess(cfg: CircuitConfig, state: CircuitState) -> CircuitState ! {}
+ensures {
+  match state {
+    Closed(_) => result == Closed(0),
+    Open(_) => result == state,
+    HalfOpen(okCount) =>
+      if okCount + 1 >= cfg.halfOpenSuccesses then result == Closed(0)
+      else result == HalfOpen(okCount + 1)
+  }
+}
+{
+  match state {
+    Closed(_) => Closed(0),
+    Open(_) => state,
+    HalfOpen(okCount) =>
+      if okCount + 1 >= cfg.halfOpenSuccesses then Closed(0)
+      else HalfOpen(okCount + 1)
+  }
+}
+
+-- Record a failed request outcome at nowMs.
+-- Trips Closed -> Open at failureThreshold; immediately re-opens HalfOpen.
+export pure func recordFailure(cfg: CircuitConfig, state: CircuitState, nowMs: int) -> CircuitState ! {}
+ensures {
+  match state {
+    Closed(fails) =>
+      if fails + 1 >= cfg.failureThreshold then result == Open(nowMs)
+      else result == Closed(fails + 1),
+    HalfOpen(_) => result == Open(nowMs),
+    Open(_) => result == Open(nowMs)
+  }
+}
+{
+  match state {
+    Closed(fails) =>
+      if fails + 1 >= cfg.failureThreshold then Open(nowMs)
+      else Closed(fails + 1),
+    HalfOpen(_) => Open(nowMs),
+    Open(_) => Open(nowMs)
+  }
+}

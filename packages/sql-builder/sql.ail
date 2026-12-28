@@ -1,0 +1,441 @@
+-- Pure parameterized SQL AST and safe multi-dialect renderer (DuckDB, SQLite, Postgres).
+--
+-- Zero effects (! {}), zero external package dependencies.
+-- Identifiers and string literals strip NUL bytes and double embedded quotes.
+-- Bound values emit dialect placeholders ($1, $2 for Postgres/DuckDB; ? for SQLite).
+
+module sunholo/sql_builder/sql
+
+import std/list (foldl, length as listLength, map, reverse)
+import std/option (Option, Some, None)
+import std/string (contains, endsWith, floatToStr, fromCharCode, intToStr, join as strJoin, length, replace, startsWith)
+
+-- Target SQL dialect controlling placeholder syntax.
+export type Dialect = DuckDb | Sqlite | Postgres deriving (Eq)
+
+-- Typed SQL bound parameter or literal value.
+export type SqlParam =
+  | PNull
+  | PBool(bool)
+  | PInt(int)
+  | PFloat(float)
+  | PText(string)
+  deriving (Eq)
+
+-- Composable SQL expression AST.
+export type Expr =
+  | Col(string)
+  | QualifiedCol(string, string)
+  | Lit(SqlParam)
+  | Param(SqlParam)
+  | Eq(Expr, Expr)
+  | Neq(Expr, Expr)
+  | Lt(Expr, Expr)
+  | Lte(Expr, Expr)
+  | Gt(Expr, Expr)
+  | Gte(Expr, Expr)
+  | And(Expr, Expr)
+  | Or(Expr, Expr)
+  | Not(Expr)
+  | In(Expr, [SqlParam])
+  | IsNull(Expr)
+  | IsNotNull(Expr)
+  | Like(Expr, SqlParam)
+  | Between(Expr, SqlParam, SqlParam)
+  | UnsafeRaw(string)
+  deriving (Eq)
+
+export type JoinKind = InnerJoin | LeftJoin | RightJoin | FullJoin deriving (Eq)
+
+export type JoinClause = {
+  kind: JoinKind,
+  table: string,
+  onExpr: Expr
+} deriving (Eq)
+
+export type SortDir = Asc | Desc deriving (Eq)
+
+export type OrderClause = {
+  expr: Expr,
+  dir: SortDir
+} deriving (Eq)
+
+export type SelectQuery = {
+  isDistinct: bool,
+  cols: [Expr],
+  fromTable: string,
+  joins: [JoinClause],
+  whereClause: Option[Expr],
+  groupCols: [Expr],
+  havingClause: Option[Expr],
+  orderClauses: [OrderClause],
+  limitCount: Option[int],
+  offsetCount: Option[int]
+} deriving (Eq)
+
+export type InsertQuery = {
+  table: string,
+  assignments: [(string, SqlParam)]
+} deriving (Eq)
+
+export type UpdateQuery = {
+  table: string,
+  assignments: [(string, SqlParam)],
+  whereClause: Option[Expr]
+} deriving (Eq)
+
+export type DeleteQuery = {
+  table: string,
+  whereClause: Option[Expr]
+} deriving (Eq)
+
+-- Rendered SQL statement paired with its ordered parameter bindings.
+export type BuiltSql = {
+  sql: string,
+  params: [SqlParam]
+} deriving (Eq)
+
+-- ── Safe Quoting & Literal Formatting ───────────────────────────────────────
+
+-- Strip NUL bytes and double single quotes (' -> '') for safe embedding inside '...'.
+export pure func escapeString(s: string) -> string ! {}
+ensures { not contains(result, fromCharCode(0)) } =
+  replace(replace(s, fromCharCode(0), ""), "'", "''")
+
+-- Wrap text as a safely escaped SQL single-quoted literal ('...').
+export pure func quoteString(s: string) -> string ! {}
+ensures { startsWith(result, "'") && endsWith(result, "'") && length(result) >= 2 && not contains(result, fromCharCode(0)) } =
+  "'${escapeString(s)}'"
+
+-- Double-quote a SQL identifier, stripping NUL bytes and doubling embedded double quotes (" -> "").
+export pure func quoteIdent(ident: string) -> string ! {}
+requires { ident != "" }
+ensures { startsWith(result, "\"") && endsWith(result, "\"") && length(result) >= 2 && not contains(result, fromCharCode(0)) } =
+  "\"${replace(replace(ident, fromCharCode(0), ""), "\"", "\"\"")}\""
+
+-- Render a SqlParam directly as safe SQL literal text.
+export pure func renderLiteral(p: SqlParam) -> string ! {}
+ensures { length(result) > 0 && not contains(result, fromCharCode(0)) } =
+  match p {
+    PNull => "NULL",
+    PBool(b) => if b then "TRUE" else "FALSE",
+    PInt(n) => intToStr(n),
+    PFloat(x) => floatToStr(x),
+    PText(s) => quoteString(s)
+  }
+
+-- ── SELECT Builders ─────────────────────────────────────────────────────────
+
+export pure func selectFrom(table: string) -> SelectQuery ! {}
+requires { table != "" }
+ensures { result.fromTable == table && not result.isDistinct && result.limitCount == None && result.offsetCount == None } =
+  {
+    isDistinct: false,
+    cols: [],
+    fromTable: table,
+    joins: [],
+    whereClause: None,
+    groupCols: [],
+    havingClause: None,
+    orderClauses: [],
+    limitCount: None,
+    offsetCount: None
+  }
+
+export pure func distinct(q: SelectQuery) -> SelectQuery ! {}
+ensures { result.isDistinct && result.fromTable == q.fromTable } =
+  { q | isDistinct: true }
+
+export pure func columns(cols: [Expr], q: SelectQuery) -> SelectQuery ! {}
+ensures { result.cols == cols && result.fromTable == q.fromTable } =
+  { q | cols: cols }
+
+export pure func whereExpr(e: Expr, q: SelectQuery) -> SelectQuery ! {}
+ensures { result.whereClause == Some(e) && result.fromTable == q.fromTable } =
+  { q | whereClause: Some(e) }
+
+export pure func andWhere(e: Expr, q: SelectQuery) -> SelectQuery ! {}
+ensures { result.fromTable == q.fromTable && result.whereClause != None } =
+  match q.whereClause {
+    None => { q | whereClause: Some(e) },
+    Some(prev) => { q | whereClause: Some(And(prev, e)) }
+  }
+
+export pure func join(kind: JoinKind, table: string, onExpr: Expr, q: SelectQuery) -> SelectQuery ! {}
+requires { table != "" }
+ensures { listLength(result.joins) == listLength(q.joins) + 1 && result.fromTable == q.fromTable } =
+  { q | joins: q.joins ++ [{ kind: kind, table: table, onExpr: onExpr }] }
+
+export pure func groupBy(exprs: [Expr], q: SelectQuery) -> SelectQuery ! {}
+ensures { result.groupCols == exprs && result.fromTable == q.fromTable } =
+  { q | groupCols: exprs }
+
+export pure func having(e: Expr, q: SelectQuery) -> SelectQuery ! {}
+ensures { result.havingClause == Some(e) && result.fromTable == q.fromTable } =
+  { q | havingClause: Some(e) }
+
+export pure func orderBy(expr: Expr, dir: SortDir, q: SelectQuery) -> SelectQuery ! {}
+ensures { listLength(result.orderClauses) == listLength(q.orderClauses) + 1 && result.fromTable == q.fromTable } =
+  { q | orderClauses: q.orderClauses ++ [{ expr: expr, dir: dir }] }
+
+export pure func limit(n: int, q: SelectQuery) -> SelectQuery ! {}
+requires { n >= 0 }
+ensures { result.limitCount == Some(n) && result.fromTable == q.fromTable } =
+  { q | limitCount: Some(n) }
+
+export pure func offset(n: int, q: SelectQuery) -> SelectQuery ! {}
+requires { n >= 0 }
+ensures { result.offsetCount == Some(n) && result.fromTable == q.fromTable } =
+  { q | offsetCount: Some(n) }
+
+-- ── DML Builders ────────────────────────────────────────────────────────────
+
+export pure func insertInto(table: string, assignments: [(string, SqlParam)]) -> InsertQuery ! {}
+requires { table != "" && assignments != [] }
+ensures { result.table == table && listLength(result.assignments) == listLength(assignments) } =
+  { table: table, assignments: assignments }
+
+export pure func updateTable(table: string, assignments: [(string, SqlParam)]) -> UpdateQuery ! {}
+requires { table != "" && assignments != [] }
+ensures { result.table == table && result.whereClause == None && listLength(result.assignments) == listLength(assignments) } =
+  { table: table, assignments: assignments, whereClause: None }
+
+export pure func updateWhere(e: Expr, q: UpdateQuery) -> UpdateQuery ! {}
+ensures { result.table == q.table && result.whereClause == Some(e) } =
+  { q | whereClause: Some(e) }
+
+export pure func deleteFrom(table: string) -> DeleteQuery ! {}
+requires { table != "" }
+ensures { result.table == table && result.whereClause == None } =
+  { table: table, whereClause: None }
+
+export pure func deleteWhere(e: Expr, q: DeleteQuery) -> DeleteQuery ! {}
+ensures { result.table == q.table && result.whereClause == Some(e) } =
+  { q | whereClause: Some(e) }
+
+-- ── Stateful Parameterized Renderer ─────────────────────────────────────────
+
+type RenderState = {
+  dialect: Dialect,
+  paramsRev: [SqlParam],
+  count: int
+}
+
+pure func initState(d: Dialect) -> RenderState =
+  { dialect: d, paramsRev: [], count: 0 }
+
+pure func bindParam(st: RenderState, p: SqlParam) -> (string, RenderState) =
+  let nextCount = st.count + 1
+  let ph = match st.dialect {
+    Sqlite => "?",
+    Postgres => "$${intToStr(nextCount)}",
+    DuckDb => "$${intToStr(nextCount)}"
+  }
+  in (ph, { st | paramsRev: p :: st.paramsRev, count: nextCount })
+
+pure func bindParams(st: RenderState, ps: [SqlParam], accRev: [string]) -> ([string], RenderState) =
+  match ps {
+    [] => (reverse(accRev), st),
+    p :: rest =>
+      match bindParam(st, p) {
+        (ph, st2) => bindParams(st2, rest, ph :: accRev)
+      }
+  }
+
+pure func renderBin(st: RenderState, op: string, lhs: Expr, rhs: Expr) -> (string, RenderState) =
+  match renderExpr(st, lhs) {
+    (ls, st1) =>
+      match renderExpr(st1, rhs) {
+        (rs, st2) => ("(${ls} ${op} ${rs})", st2)
+      }
+  }
+
+pure func renderExpr(st: RenderState, e: Expr) -> (string, RenderState) =
+  match e {
+    Col(name) => (if name == "*" then "*" else quoteIdent(name), st),
+    QualifiedCol(tbl, col) => ("${quoteIdent(tbl)}.${if col == "*" then "*" else quoteIdent(col)}", st),
+    Lit(p) => (renderLiteral(p), st),
+    Param(p) => bindParam(st, p),
+    Eq(l, r) => renderBin(st, "=", l, r),
+    Neq(l, r) => renderBin(st, "<>", l, r),
+    Lt(l, r) => renderBin(st, "<", l, r),
+    Lte(l, r) => renderBin(st, "<=", l, r),
+    Gt(l, r) => renderBin(st, ">", l, r),
+    Gte(l, r) => renderBin(st, ">=", l, r),
+    And(l, r) => renderBin(st, "AND", l, r),
+    Or(l, r) => renderBin(st, "OR", l, r),
+    Not(inner) =>
+      match renderExpr(st, inner) {
+        (s, st1) => ("(NOT ${s})", st1)
+      },
+    In(target, vals) =>
+      match vals {
+        [] => ("(1 = 0)", st),
+        _ =>
+          match renderExpr(st, target) {
+            (ts, st1) =>
+              match bindParams(st1, vals, []) {
+                (phs, st2) => ("(${ts} IN (${strJoin(", ", phs)}))", st2)
+              }
+          }
+      },
+    IsNull(inner) =>
+      match renderExpr(st, inner) {
+        (s, st1) => ("(${s} IS NULL)", st1)
+      },
+    IsNotNull(inner) =>
+      match renderExpr(st, inner) {
+        (s, st1) => ("(${s} IS NOT NULL)", st1)
+      },
+    Like(target, pattern) =>
+      match renderExpr(st, target) {
+        (ts, st1) =>
+          match bindParam(st1, pattern) {
+            (ph, st2) => ("(${ts} LIKE ${ph})", st2)
+          }
+      },
+    Between(target, lo, hi) =>
+      match renderExpr(st, target) {
+        (ts, st1) =>
+          match bindParam(st1, lo) {
+            (phLo, st2) =>
+              match bindParam(st2, hi) {
+                (phHi, st3) => ("(${ts} BETWEEN ${phLo} AND ${phHi})", st3)
+              }
+          }
+      },
+    UnsafeRaw(rawSql) => (replace(rawSql, fromCharCode(0), ""), st)
+  }
+
+pure func renderExprList(st: RenderState, exprs: [Expr], accRev: [string]) -> ([string], RenderState) =
+  match exprs {
+    [] => (reverse(accRev), st),
+    e :: rest =>
+      match renderExpr(st, e) {
+        (s, st1) => renderExprList(st1, rest, s :: accRev)
+      }
+  }
+
+pure func joinKeyword(kind: JoinKind) -> string =
+  match kind {
+    InnerJoin => "INNER JOIN",
+    LeftJoin => "LEFT JOIN",
+    RightJoin => "RIGHT JOIN",
+    FullJoin => "FULL JOIN"
+  }
+
+pure func renderJoins(st: RenderState, joins: [JoinClause], accRev: [string]) -> ([string], RenderState) =
+  match joins {
+    [] => (reverse(accRev), st),
+    j :: rest =>
+      match renderExpr(st, j.onExpr) {
+        (onSql, st1) =>
+          let part = "${joinKeyword(j.kind)} ${quoteIdent(j.table)} ON ${onSql}"
+          in renderJoins(st1, rest, part :: accRev)
+      }
+  }
+
+pure func renderOrders(st: RenderState, orders: [OrderClause], accRev: [string]) -> ([string], RenderState) =
+  match orders {
+    [] => (reverse(accRev), st),
+    o :: rest =>
+      match renderExpr(st, o.expr) {
+        (s, st1) =>
+          let dirSql = match o.dir { Asc => "ASC", Desc => "DESC" }
+          in renderOrders(st1, rest, "${s} ${dirSql}" :: accRev)
+      }
+  }
+
+-- Count bound parameters inside a single Expr tree.
+export pure func countExprParams(e: Expr) -> int ! {}
+ensures { result >= 0 } =
+  match e {
+    Col(_) => 0,
+    QualifiedCol(_, _) => 0,
+    Lit(_) => 0,
+    Param(_) => 1,
+    Eq(l, r) => countExprParams(l) + countExprParams(r),
+    Neq(l, r) => countExprParams(l) + countExprParams(r),
+    Lt(l, r) => countExprParams(l) + countExprParams(r),
+    Lte(l, r) => countExprParams(l) + countExprParams(r),
+    Gt(l, r) => countExprParams(l) + countExprParams(r),
+    Gte(l, r) => countExprParams(l) + countExprParams(r),
+    And(l, r) => countExprParams(l) + countExprParams(r),
+    Or(l, r) => countExprParams(l) + countExprParams(r),
+    Not(inner) => countExprParams(inner),
+    In(t, vals) => if vals == [] then 0 else countExprParams(t) + listLength(vals),
+    IsNull(inner) => countExprParams(inner),
+    IsNotNull(inner) => countExprParams(inner),
+    Like(t, _) => countExprParams(t) + 1,
+    Between(t, _, _) => countExprParams(t) + 2,
+    UnsafeRaw(_) => 0
+  }
+
+-- Render a SelectQuery into parameterized SQL and ordered bindings.
+export pure func buildSelect(dialect: Dialect, q: SelectQuery) -> BuiltSql ! {}
+requires { q.fromTable != "" }
+ensures { startsWith(result.sql, "SELECT ") && not contains(result.sql, fromCharCode(0)) } =
+  let st0 = initState(dialect)
+  let (colParts, st1) = match q.cols { [] => (["*"], st0), cs => renderExprList(st0, cs, []) }
+  let distinctSql = if q.isDistinct then "DISTINCT " else ""
+  let headSql = "SELECT ${distinctSql}${strJoin(", ", colParts)} FROM ${quoteIdent(q.fromTable)}"
+  let (joinParts, st2) = renderJoins(st1, q.joins, [])
+  let (whereSql, st3) = match q.whereClause {
+    None => ("", st2),
+    Some(e) => match renderExpr(st2, e) { (s, stNext) => (" WHERE ${s}", stNext) }
+  }
+  let (groupSql, st4) = match q.groupCols {
+    [] => ("", st3),
+    gs => match renderExprList(st3, gs, []) { (parts, stNext) => (" GROUP BY ${strJoin(", ", parts)}", stNext) }
+  }
+  let (havingSql, st5) = match q.havingClause {
+    None => ("", st4),
+    Some(e) => match renderExpr(st4, e) { (s, stNext) => (" HAVING ${s}", stNext) }
+  }
+  let (orderSql, st6) = match q.orderClauses {
+    [] => ("", st5),
+    os => match renderOrders(st5, os, []) { (parts, stNext) => (" ORDER BY ${strJoin(", ", parts)}", stNext) }
+  }
+  let limitSql = match q.limitCount { None => "", Some(n) => " LIMIT ${intToStr(if n < 0 then 0 else n)}" }
+  let offsetSql = match q.offsetCount { None => "", Some(n) => " OFFSET ${intToStr(if n < 0 then 0 else n)}" }
+  let joinSql = if joinParts == [] then "" else " ${strJoin(" ", joinParts)}"
+  in { sql: "${headSql}${joinSql}${whereSql}${groupSql}${havingSql}${orderSql}${limitSql}${offsetSql}", params: reverse(st6.paramsRev) }
+
+pure func renderAssignments(st: RenderState, items: [(string, SqlParam)], accRev: [string]) -> ([string], RenderState) =
+  match items {
+    [] => (reverse(accRev), st),
+    (col, v) :: rest =>
+      match bindParam(st, v) {
+        (ph, st1) => renderAssignments(st1, rest, "${quoteIdent(col)} = ${ph}" :: accRev)
+      }
+  }
+
+-- Render an InsertQuery into parameterized SQL and ordered bindings.
+export pure func buildInsert(dialect: Dialect, q: InsertQuery) -> BuiltSql ! {}
+requires { q.table != "" && q.assignments != [] }
+ensures { startsWith(result.sql, "INSERT INTO ") && listLength(result.params) == listLength(q.assignments) && not contains(result.sql, fromCharCode(0)) } =
+  let cols = map(\(c, _v). quoteIdent(c), q.assignments)
+  let vals = map(\(_c, v). v, q.assignments)
+  let (phs, st1) = bindParams(initState(dialect), vals, [])
+  in { sql: "INSERT INTO ${quoteIdent(q.table)} (${strJoin(", ", cols)}) VALUES (${strJoin(", ", phs)})", params: reverse(st1.paramsRev) }
+
+-- Render an UpdateQuery into parameterized SQL and ordered bindings.
+export pure func buildUpdate(dialect: Dialect, q: UpdateQuery) -> BuiltSql ! {}
+requires { q.table != "" && q.assignments != [] }
+ensures { startsWith(result.sql, "UPDATE ") && listLength(result.params) >= listLength(q.assignments) && not contains(result.sql, fromCharCode(0)) } =
+  let (sets, st1) = renderAssignments(initState(dialect), q.assignments, [])
+  let (whereSql, st2) = match q.whereClause {
+    None => ("", st1),
+    Some(e) => match renderExpr(st1, e) { (s, stNext) => (" WHERE ${s}", stNext) }
+  }
+  in { sql: "UPDATE ${quoteIdent(q.table)} SET ${strJoin(", ", sets)}${whereSql}", params: reverse(st2.paramsRev) }
+
+-- Render a DeleteQuery into parameterized SQL and ordered bindings.
+export pure func buildDelete(dialect: Dialect, q: DeleteQuery) -> BuiltSql ! {}
+requires { q.table != "" }
+ensures { startsWith(result.sql, "DELETE FROM ") && not contains(result.sql, fromCharCode(0)) } =
+  let (whereSql, st1) = match q.whereClause {
+    None => ("", initState(dialect)),
+    Some(e) => match renderExpr(initState(dialect), e) { (s, stNext) => (" WHERE ${s}", stNext) }
+  }
+  in { sql: "DELETE FROM ${quoteIdent(q.table)}${whereSql}", params: reverse(st1.paramsRev) }

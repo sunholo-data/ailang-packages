@@ -1,0 +1,147 @@
+module sunholo/ml_preprocess/ml_preprocess_test
+
+import std/array (fromList, get, length as arrLen, toList)
+import std/list (length as listLen)
+import std/math (absFloat)
+import std/option (None, Some)
+import ./scalers (
+  ImputeConstant, ImputeMean, ImputeMedian,
+  fitImputer, fitMinMax, fitOneHot, fitRobust, fitStandard,
+  inverseMinMax, inverseRobust, inverseStandard, l2Normalize,
+  transformImputer, transformMinMax, transformOneHot, transformOneHotBatch,
+  transformRobust, transformStandard
+)
+import ./pca (pcaFitTransform)
+
+pure func approx(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+pure func listApprox(xs: [float], ys: [float], tol: float) -> bool =
+  match (xs, ys) {
+    ([], []) => true,
+    (x :: xr, y :: yr) => approx(x, y, tol) && listApprox(xr, yr, tol),
+    _ => false
+  }
+
+test "frozen oracle StandardScaler, MinMaxScaler, RobustScaler" {
+  let xs = fromList([10.0, 20.0, 30.0, 40.0, 50.0])
+  assert match fitStandard(xs) {
+    Some(sc) =>
+      approx(sc.meanVal, 30.0, 1.0e-15)
+      && approx(sc.stdVal, 14.142135623730951, 1.0e-12)
+      && listApprox(toList(transformStandard(sc, xs)), [-1.414213562373095, -0.7071067811865475, 0.0, 0.7071067811865475, 1.414213562373095], 1.0e-12)
+      && listApprox(toList(inverseStandard(sc, transformStandard(sc, xs))), toList(xs), 1.0e-12),
+    None => false
+  }
+  assert match fitMinMax(xs, -1.0, 1.0) {
+    Some(sc) =>
+      listApprox(toList(transformMinMax(sc, xs)), [-1.0, -0.5, 0.0, 0.5, 1.0], 1.0e-15)
+      && listApprox(toList(inverseMinMax(sc, transformMinMax(sc, xs))), toList(xs), 1.0e-12),
+    None => false
+  }
+  assert match fitRobust(xs) {
+    Some(sc) =>
+      approx(sc.medianVal, 30.0, 1.0e-15)
+      && approx(sc.iqrVal, 20.0, 1.0e-15)
+      && listApprox(toList(transformRobust(sc, xs)), [-1.0, -0.5, 0.0, 0.5, 1.0], 1.0e-15)
+      && listApprox(toList(inverseRobust(sc, transformRobust(sc, xs))), toList(xs), 1.0e-12),
+    None => false
+  }
+  -- Constant feature and invalid params
+  let c = fromList([5.0, 5.0, 5.0])
+  assert match fitStandard(c) { Some(sc) => toList(transformStandard(sc, c)) == [0.0, 0.0, 0.0], None => false }
+  assert match fitMinMax(xs, 2.0, 1.0) { None => true, Some(_) => false }
+  let empty: Array[float] = fromList([])
+  assert match fitStandard(empty) { None => true, Some(_) => false }
+  assert match fitRobust(empty) { None => true, Some(_) => false }
+}
+
+test "SimpleImputer, OneHotEncoder, and l2Normalize" {
+  let obs = fromList([Some(2.0), None, Some(4.0), Some(12.0)])
+  assert match fitImputer(obs, ImputeMean) {
+    Some(imp) => approx(imp.fillValue, 6.0, 1.0e-15) && toList(transformImputer(imp, obs)) == [2.0, 6.0, 4.0, 12.0],
+    None => false
+  }
+  assert match fitImputer(obs, ImputeMedian) {
+    Some(imp) => approx(imp.fillValue, 4.0, 1.0e-15),
+    None => false
+  }
+  assert match fitImputer(fromList([None, None]), ImputeConstant(-1.0)) {
+    Some(imp) => toList(transformImputer(imp, fromList([None, Some(3.0)]))) == [-1.0, 3.0],
+    None => false
+  }
+  assert match fitImputer(fromList([None, None]), ImputeMean) { None => true, Some(_) => false }
+
+  let enc = fitOneHot(["dog", "cat", "bird", "cat"])
+  assert enc.categories == ["bird", "cat", "dog"]
+  assert toList(transformOneHot(enc, "cat")) == [0.0, 1.0, 0.0]
+  assert toList(transformOneHot(enc, "unknown")) == [0.0, 0.0, 0.0]
+  assert listLen(transformOneHotBatch(enc, ["bird", "dog"])) == 2
+
+  assert listApprox(toList(l2Normalize(fromList([3.0, 4.0]))), [0.6, 0.8], 1.0e-15)
+  assert toList(l2Normalize(fromList([0.0, 0.0]))) == [0.0, 0.0]
+}
+
+test "frozen oracle 2D PCA matches exact eigendecomposition" {
+  let rows = [
+    fromList([2.5, 2.4]), fromList([0.5, 0.7]), fromList([2.2, 2.9]), fromList([1.9, 2.2]), fromList([3.1, 3.0]),
+    fromList([2.3, 2.7]), fromList([2.0, 1.6]), fromList([1.0, 1.1]), fromList([1.5, 1.6]), fromList([1.1, 0.9])
+  ]
+  let ok = match pcaFitTransform(rows, 2, 200) {
+    None => false,
+    Some(p) =>
+      approx(get(p.explainedVariance, 0), 1.2840277121727839, 1.0e-8)
+      && approx(get(p.explainedVariance, 1), 0.04908339893832725, 1.0e-8)
+      && match p.components {
+        [ev1, _] =>
+          approx(get(ev1, 0), 0.6778733985280117, 1.0e-7)
+          && approx(get(ev1, 1), 0.735178655544408, 1.0e-7),
+        _ => false
+      }
+      && match p.transformed {
+        t0 :: _ => approx(get(t0, 0), 0.8279701862010878, 1.0e-7),
+        [] => false
+      }
+  }
+  assert ok
+  -- Ragged and invalid
+  assert match pcaFitTransform([fromList([1.0, 2.0]), fromList([1.0])], 1, 50) { None => true, Some(_) => false }
+  assert match pcaFitTransform(rows, 3, 50) { None => true, Some(_) => false }
+  assert match pcaFitTransform(rows, 0, 50) { None => true, Some(_) => false }
+}
+
+-- Property: StandardScaler round-trip recovers input for non-constant series
+pure func propStandardRoundTrip(offset: float) -> bool
+  properties [forall(offset: float) => stdRoundTripCheck(offset)]
+{
+  stdRoundTripCheck(offset)
+}
+
+pure func stdRoundTripCheck(offset: float) -> bool {
+  let s = if absFloat(offset) > 1.0e4 then 0.0 else offset
+  let xs = fromList([1.0 + s, 2.5 + s, 7.0 + s, 9.5 + s])
+  match fitStandard(xs) {
+    Some(sc) => listApprox(toList(inverseStandard(sc, transformStandard(sc, xs))), toList(xs), 1.0e-8),
+    None => false
+  }
+}
+
+-- Property: MinMaxScaler maps fitted data into [0.0, 1.0] and round-trips
+pure func propMinMaxBoundsAndRoundTrip(scale: float) -> bool
+  properties [forall(scale: float) => mmCheck(scale)]
+{
+  mmCheck(scale)
+}
+
+pure func mmCheck(scale: float) -> bool {
+  let k = if scale == 0.0 || absFloat(scale) > 1.0e4 || absFloat(scale) < 1.0e-4 then 3.0 else absFloat(scale)
+  let xs = fromList([-2.0 * k, 0.0, 1.5 * k, 5.0 * k])
+  match fitMinMax(xs, 0.0, 1.0) {
+    Some(sc) => {
+      let tr = transformMinMax(sc, xs)
+      let inv = inverseMinMax(sc, tr)
+      get(tr, 0) >= -1.0e-12 && get(tr, 3) <= 1.0 + 1.0e-12
+      && listApprox(toList(inv), toList(xs), 1.0e-8)
+    },
+    None => false
+  }
+}

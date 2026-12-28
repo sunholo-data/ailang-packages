@@ -1,0 +1,124 @@
+-- Pure POSIX glob matcher supporting '*', '**', '?', and character classes '[abc]'/'[!a-z]'.
+module sunholo/path/glob
+
+import std/list (drop, length as listLen, reverse)
+import std/string (charAt, charCode, length)
+
+-- Parse a character class starting right after '[' at index idx.
+-- Returns (matched, nextPatternIdxAfterBracket) or (false, -1) if unclosed.
+pure func matchCharClass(pat: string, idx: int, target: string, negated: bool, first: bool, matched: bool) -> (bool, int) {
+  let n = length(pat)
+  if idx >= n then (false, -1)
+  else {
+    let ch = charAt(pat, idx)
+    if ch == "]" && not first then
+      (if negated then not matched else matched, idx + 1)
+    else if idx + 2 < n && charAt(pat, idx + 1) == "-" && charAt(pat, idx + 2) != "]" then {
+      let lo = charCode(ch)
+      let hi = charCode(charAt(pat, idx + 2))
+      let tc = charCode(target)
+      let hit = tc >= lo && tc <= hi
+      matchCharClass(pat, idx + 3, target, negated, false, matched || hit)
+    } else {
+      let hit = ch == target
+      matchCharClass(pat, idx + 1, target, negated, false, matched || hit)
+    }
+  }
+}
+
+-- Segment/character-level glob matcher.
+-- When crossSlash is true, '*' matches '/' as well (used by fnmatch-style or '**').
+pure func matchAt(pat: string, pi: int, text: string, ti: int, crossSlash: bool) -> bool {
+  let pn = length(pat)
+  let tn = length(text)
+  if pi >= pn then ti >= tn
+  else {
+    let pc = charAt(pat, pi)
+    if pc == "*" then {
+      let isDouble = pi + 1 < pn && charAt(pat, pi + 1) == "*"
+      if isDouble then {
+        -- Collapse consecutive '*' stars.
+        let nextPi = skipStars(pat, pi + 2)
+        -- Handle "**/" matching zero directory segments as well.
+        if nextPi < pn && charAt(pat, nextPi) == "/" then
+          matchAt(pat, nextPi + 1, text, ti, crossSlash)
+            || (ti < tn && matchAt(pat, pi, text, ti + 1, crossSlash))
+        else
+          matchAt(pat, nextPi, text, ti, crossSlash)
+            || (ti < tn && matchAt(pat, pi, text, ti + 1, crossSlash))
+      } else {
+        -- Single '*': matches any char except '/' (unless crossSlash is true).
+        matchAt(pat, pi + 1, text, ti, crossSlash)
+          || (ti < tn && (crossSlash || charAt(text, ti) != "/") && matchAt(pat, pi, text, ti + 1, crossSlash))
+      }
+    } else if ti >= tn then false
+    else {
+      let tc = charAt(text, ti)
+      if pc == "?" then
+        (crossSlash || tc != "/") && matchAt(pat, pi + 1, text, ti + 1, crossSlash)
+      else if pc == "[" then {
+        let (neg, startIdx) =
+          if pi + 1 < pn && (charAt(pat, pi + 1) == "!" || charAt(pat, pi + 1) == "^") then
+            (true, pi + 2)
+          else (false, pi + 1)
+        let (ok, afterIdx) = matchCharClass(pat, startIdx, tc, neg, true, false)
+        if afterIdx < 0 then
+          -- Malformed unclosed '[' matches literal '['.
+          tc == "[" && matchAt(pat, pi + 1, text, ti + 1, crossSlash)
+        else
+          ok && (crossSlash || tc != "/") && matchAt(pat, afterIdx, text, ti + 1, crossSlash)
+      } else
+        pc == tc && matchAt(pat, pi + 1, text, ti + 1, crossSlash)
+    }
+  }
+}
+
+pure func skipStars(pat: string, pi: int) -> int =
+  if pi < length(pat) && charAt(pat, pi) == "*" then skipStars(pat, pi + 1) else pi
+
+-- Match a POSIX path against a glob pattern:
+-- - `*` matches zero or more non-`/` characters
+-- - `**` matches zero or more characters including `/` (`**/` matches zero or more dirs)
+-- - `?` matches any single non-`/` character
+-- - `[abc]`, `[a-z]`, `[!a-z]` match single character classes
+export pure func globMatch(pattern: string, path: string) -> bool
+  ensures { if pattern == path && not containsGlobMeta(pattern) then result else true }
+{
+  matchAt(pattern, 0, path, 0, false)
+}
+
+-- Match a string using fnmatch semantics where `*` and `?` match `/` too.
+export pure func fnmatch(pattern: string, text: string) -> bool
+  ensures { if pattern == text && not containsGlobMeta(pattern) then result else true }
+{
+  matchAt(pattern, 0, text, 0, true)
+}
+
+-- True if pattern contains glob metacharacters ('*', '?', '[').
+export pure func containsGlobMeta(pattern: string) -> bool
+  ensures { if length(pattern) == 0 then result == false else true }
+{
+  scanMeta(pattern, 0)
+}
+
+pure func scanMeta(s: string, i: int) -> bool =
+  if i >= length(s) then false
+  else {
+    let ch = charAt(s, i)
+    if ch == "*" || ch == "?" || ch == "[" then true else scanMeta(s, i + 1)
+  }
+
+-- Filter a list of paths keeping only those matching `pattern`.
+export pure func globFilter(pattern: string, paths: [string]) -> [string]
+  ensures { listLen(result) <= listLen(paths) }
+{
+  globFilterLoop(pattern, paths, [])
+}
+
+pure func globFilterLoop(pattern: string, paths: [string], acc: [string]) -> [string] =
+  match paths {
+    [] => reverse(acc),
+    p :: rest =>
+      if globMatch(pattern, p) then globFilterLoop(pattern, rest, p :: acc)
+      else globFilterLoop(pattern, rest, acc)
+  }

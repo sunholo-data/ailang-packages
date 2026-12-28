@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.1.0
+
+Initial release of `sunholo/ndarray`:
+- Pure row-major 2D dense `Matrix = { rows: int, cols: int, data: Array[float] }` and typed `ShapeError` ADT (`InvalidDim`, `OutOfBounds`, `ShapeMismatch`, `RaggedRows`, `NotSquare`, `EmptyInput`).
+- Constructors and conversions: `zeros`, `ones`, `fill`, `eye`, `diag`, `fromRows`, `toRows`, `fromFlat`.
+- Accessors and shape transforms: `get`, `set`, `row`, `col`, `slice`, `reshape`, `transpose`.
+- Elementwise and scalar ops: `add`, `sub`, `mulElem`, `scale`.
+- Linear algebra and reductions (tail-recursive over `Array[float]`): `dot`, `matvec`, `matmul`, `trace`, overflow-safe `frobeniusNorm`, `rowSums`, `colSums`, `rowMeans`, `colMeans`, `outer`.
+- Scalar Z3-verifiable shape/index helpers: `validDims`, `inBounds`, `flatIndex`, `isValidMatrix`.
+- Frozen Python reference oracle tests and algebraic property tests (`(A^T)^T == A`, `I * A == A`, linearity, transpose of product).

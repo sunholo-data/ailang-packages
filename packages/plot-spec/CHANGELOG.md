@@ -1,0 +1,8 @@
+# Changelog
+
+## 0.1.0
+
+Initial release of `sunholo/plot_spec`:
+- Declarative chart ADT (`sunholo/plot_spec/spec`): `MarkType` (`Point | Line | Bar | Area | Box | Rect`), `Datum` (`XY | Category | BinRange | BoxStats | HeatCell`), `Series`, `AxisSpec`, `LegendSpec`, `PlotTheme` (`defaultTheme`), `PlotSpec`, convenience builders (`scatter`, `scatterSeries`, `linePlot`, `barChart`, `histogram`, `boxPlot`, `heatmap`), and immutable modifiers (`withTitle`, `withSize`, `withXLabel`, `withYLabel`, `withPalette`, `withTheme`, `withLegend`, `addLayer`).
+- Vega-Lite v5 JSON serializer (`sunholo/plot_spec/vegalite`): `markName`, `toVegaLite`, `toVegaLiteJson` using `std/json` and `sunholo/color/convert.toHex`.
+- Frozen JSON schema/structure oracle tests and round-trip/dimension property tests.

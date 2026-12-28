@@ -1,0 +1,177 @@
+-- Pure Principal Component Analysis (PCA) via centered sample covariance
+-- and deterministic power iteration with Hotelling deflation.
+--
+-- All inner loops are tail-recursive over flat Array[float] buffers.
+module sunholo/ml_preprocess/pca
+
+import std/array (fromList, get, length as arrLen, make)
+import std/list (length as listLen, reverse)
+import std/math (absFloat, intToFloat, sqrt)
+import std/option (None, Option, Some)
+
+export type PcaResult = {
+  mean: Array[float],
+  components: [Array[float]],
+  explainedVariance: Array[float],
+  transformed: [Array[float]]
+}
+
+pure func allSameLen(rows: [Array[float]], d: int) -> bool =
+  match rows {
+    [] => true,
+    r :: rest => arrLen(r) == d && allSameLen(rest, d)
+  }
+
+pure func colSumLoop(rows: Array[Array[float]], j: int, nRows: int, i: int, acc: float) -> float =
+  if i >= nRows then acc
+  else colSumLoop(rows, j, nRows, i + 1, acc + get(get(rows, i), j))
+
+pure func computeMeansLoop(rows: Array[Array[float]], nRows: int, d: int, j: int, acc: [float]) -> [float] =
+  if j >= d then reverse(acc)
+  else {
+    let m = colSumLoop(rows, j, nRows, 0, 0.0) / intToFloat(nRows)
+    computeMeansLoop(rows, nRows, d, j + 1, m :: acc)
+  }
+
+pure func centerRowLoop(r: Array[float], meanVec: Array[float], d: int, j: int, acc: [float]) -> [float] =
+  if j >= d then reverse(acc)
+  else centerRowLoop(r, meanVec, d, j + 1, (get(r, j) - get(meanVec, j)) :: acc)
+
+pure func centerRowsLoop(rows: Array[Array[float]], meanVec: Array[float], nRows: int, d: int, i: int, acc: [Array[float]]) -> [Array[float]] =
+  if i >= nRows then reverse(acc)
+  else centerRowsLoop(rows, meanVec, nRows, d, i + 1, fromList(centerRowLoop(get(rows, i), meanVec, d, 0, [])) :: acc)
+
+pure func covEntryLoop(centered: Array[Array[float]], nRows: int, a: int, b: int, i: int, acc: float) -> float =
+  if i >= nRows then acc
+  else {
+    let row = get(centered, i)
+    covEntryLoop(centered, nRows, a, b, i + 1, acc + get(row, a) * get(row, b))
+  }
+
+pure func buildCovLoop(centered: Array[Array[float]], nRows: int, d: int, idx: int, total: int, denom: float, acc: [float]) -> [float] =
+  if idx >= total then reverse(acc)
+  else {
+    let a = idx / d
+    let b = idx % d
+    let c = covEntryLoop(centered, nRows, a, b, 0, 0.0) / denom
+    buildCovLoop(centered, nRows, d, idx + 1, total, denom, c :: acc)
+  }
+
+pure func matVecRow(cov: Array[float], v: Array[float], row: int, d: int, j: int, acc: float) -> float =
+  if j >= d then acc
+  else matVecRow(cov, v, row, d, j + 1, acc + get(cov, row * d + j) * get(v, j))
+
+pure func matVecLoop(cov: Array[float], v: Array[float], d: int, i: int, acc: [float]) -> [float] =
+  if i >= d then reverse(acc)
+  else matVecLoop(cov, v, d, i + 1, matVecRow(cov, v, i, d, 0, 0.0) :: acc)
+
+pure func dotLoop(a: Array[float], b: Array[float], d: int, i: int, acc: float) -> float =
+  if i >= d then acc
+  else dotLoop(a, b, d, i + 1, acc + get(a, i) * get(b, i))
+
+pure func normalizeVecLoop(v: Array[float], norm: float, d: int, i: int, acc: [float]) -> [float] =
+  if i >= d then reverse(acc)
+  else normalizeVecLoop(v, norm, d, i + 1, (get(v, i) / norm) :: acc)
+
+pure func maxAbsSignLoop(v: Array[float], d: int, i: int, bestAbs: float, bestSign: float) -> float =
+  if i >= d then bestSign
+  else {
+    let x = get(v, i)
+    let ax = absFloat(x)
+    if ax > bestAbs then maxAbsSignLoop(v, d, i + 1, ax, if x < 0.0 then -1.0 else 1.0)
+    else maxAbsSignLoop(v, d, i + 1, bestAbs, bestSign)
+  }
+
+pure func flipVecLoop(v: Array[float], s: float, d: int, i: int, acc: [float]) -> [float] =
+  if i >= d then reverse(acc)
+  else flipVecLoop(v, s, d, i + 1, (get(v, i) * s) :: acc)
+
+pure func canonicalizeSign(v: Array[float], d: int) -> Array[float] {
+  let s = maxAbsSignLoop(v, d, 0, -1.0, 1.0)
+  if s < 0.0 then fromList(flipVecLoop(v, -1.0, d, 0, [])) else v
+}
+
+pure func initVecLoop(d: int, i: int, invNorm: float, acc: [float]) -> [float] =
+  if i >= d then reverse(acc)
+  else initVecLoop(d, i + 1, invNorm, (intToFloat(i + 1) * invNorm) :: acc)
+
+pure func powerIterLoop(cov: Array[float], v: Array[float], d: int, rem: int) -> Array[float] =
+  if rem <= 0 then canonicalizeSign(v, d)
+  else {
+    let w = fromList(matVecLoop(cov, v, d, 0, []))
+    let norm = sqrt(dotLoop(w, w, d, 0, 0.0))
+    if norm <= 1.0e-15 then canonicalizeSign(v, d)
+    else {
+      let nextV = fromList(normalizeVecLoop(w, norm, d, 0, []))
+      let overlap = absFloat(dotLoop(v, nextV, d, 0, 0.0))
+      if overlap >= 1.0 - 1.0e-14 then canonicalizeSign(nextV, d)
+      else powerIterLoop(cov, nextV, d, rem - 1)
+    }
+  }
+
+pure func deflateLoop(cov: Array[float], v: Array[float], lam: float, d: int, idx: int, total: int, acc: [float]) -> [float] =
+  if idx >= total then reverse(acc)
+  else {
+    let a = idx / d
+    let b = idx % d
+    let val = get(cov, idx) - lam * get(v, a) * get(v, b)
+    deflateLoop(cov, v, lam, d, idx + 1, total, val :: acc)
+  }
+
+pure func extractComponents(cov: Array[float], d: int, rem: int, maxIter: int, comps: [Array[float]], vars: [float]) -> ([Array[float]], [float]) =
+  if rem <= 0 then (reverse(comps), reverse(vars))
+  else {
+    let initRaw = make(d, 0.0)
+    let rawNorm = sqrt(intToFloat(d * (d + 1) * (2 * d + 1)) / 6.0)
+    let v0 = if rawNorm > 0.0 then fromList(initVecLoop(d, 0, 1.0 / rawNorm, [])) else initRaw
+    let ev = powerIterLoop(cov, v0, d, maxIter)
+    let av = fromList(matVecLoop(cov, ev, d, 0, []))
+    let lam = dotLoop(ev, av, d, 0, 0.0)
+    let lamSafe = if lam < 0.0 then 0.0 else lam
+    let nextCov = fromList(deflateLoop(cov, ev, lamSafe, d, 0, d * d, []))
+    extractComponents(nextCov, d, rem - 1, maxIter, ev :: comps, lamSafe :: vars)
+  }
+
+pure func projectOneRow(row: Array[float], comps: [Array[float]], d: int, acc: [float]) -> [float] =
+  match comps {
+    [] => reverse(acc),
+    c :: rest => projectOneRow(row, rest, d, dotLoop(row, c, d, 0, 0.0) :: acc)
+  }
+
+pure func projectRows(centered: [Array[float]], comps: [Array[float]], d: int, acc: [Array[float]]) -> [Array[float]] =
+  match centered {
+    [] => reverse(acc),
+    r :: rest => projectRows(rest, comps, d, fromList(projectOneRow(r, comps, d, [])) :: acc)
+  }
+
+-- Fit PCA on row-major observations and project onto top nComponents eigenvectors.
+-- Uses sample covariance (N - 1) and deterministic power iteration with Hotelling deflation.
+-- Eigenvectors are sign-canonicalized (largest-magnitude entry is non-negative).
+-- Returns None for empty/ragged input, nRows < 2, d == 0, invalid nComponents, or maxIter < 1.
+export pure func pcaFitTransform(rows: [Array[float]], nComponents: int, maxIter: int) -> Option[PcaResult]
+  ensures { match result { Some(p) => listLen(p.components) == nComponents && arrLen(p.explainedVariance) == nComponents && listLen(p.transformed) == listLen(rows) && nComponents >= 1 && maxIter >= 1, None => true } }
+{
+  match rows {
+    [] => None,
+    first :: _ => {
+      let nRows = listLen(rows)
+      let d = arrLen(first)
+      if nRows < 2 || d == 0 || nComponents < 1 || nComponents > d || maxIter < 1 || (not allSameLen(rows, d)) then None
+      else {
+        let rowsArr = fromList(rows)
+        let meanVec = fromList(computeMeansLoop(rowsArr, nRows, d, 0, []))
+        let centeredList = centerRowsLoop(rowsArr, meanVec, nRows, d, 0, [])
+        let centeredArr = fromList(centeredList)
+        let cov = fromList(buildCovLoop(centeredArr, nRows, d, 0, d * d, intToFloat(nRows - 1), []))
+        let (comps, vars) = extractComponents(cov, d, nComponents, maxIter, [], [])
+        let proj = projectRows(centeredList, comps, d, [])
+        Some({
+          mean: meanVec,
+          components: comps,
+          explainedVariance: fromList(vars),
+          transformed: proj
+        })
+      }
+    }
+  }
+}

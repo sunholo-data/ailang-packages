@@ -1,0 +1,265 @@
+-- Pure feature scalers, imputer, one-hot encoder, and L2 normalization.
+--
+-- Builds on sunholo/stats_desc/summary for moments, median, and IQR.
+-- All numeric loops are tail-recursive over Array[float] for VM/WASM efficiency.
+module sunholo/ml_preprocess/scalers
+
+import std/array (fromList, get, length as arrLen)
+import std/list (length as listLen, map as listMap, reverse, sortBy)
+import std/math (sqrt)
+import std/option (None, Option, Some)
+import pkg/sunholo/stats_desc/summary (iqr, mean, median, stdDev)
+
+export type StandardScaler = {
+  meanVal: float,
+  stdVal: float
+} deriving (Eq)
+
+export type MinMaxScaler = {
+  minVal: float,
+  maxVal: float,
+  outMin: float,
+  outMax: float
+} deriving (Eq)
+
+export type RobustScaler = {
+  medianVal: float,
+  iqrVal: float
+} deriving (Eq)
+
+export type ImputeStrategy =
+  | ImputeMean
+  | ImputeMedian
+  | ImputeConstant(float)
+  deriving (Eq)
+
+export type SimpleImputer = {
+  fillValue: float
+} deriving (Eq)
+
+export type OneHotEncoder = {
+  categories: [string]
+} deriving (Eq)
+
+-- Fit a StandardScaler using population mean and stdDev (matching sklearn).
+-- Returns None when xs is empty.
+export pure func fitStandard(xs: Array[float]) -> Option[StandardScaler]
+  ensures { match result { Some(sc) => arrLen(xs) > 0 && sc.stdVal >= 0.0, None => arrLen(xs) == 0 } }
+{
+  match (mean(xs), stdDev(xs)) {
+    (Some(m), Some(s)) => Some({ meanVal: m, stdVal: s }),
+    _ => None
+  }
+}
+
+pure func transformStdLoop(xs: Array[float], i: int, n: int, m: float, s: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if s == 0.0 then 0.0 else (get(xs, i) - m) / s
+    transformStdLoop(xs, i + 1, n, m, s, v :: acc)
+  }
+
+-- Transform values using a fitted StandardScaler. Constant features map to 0.0.
+export pure func transformStandard(sc: StandardScaler, xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(transformStdLoop(xs, 0, arrLen(xs), sc.meanVal, sc.stdVal, []))
+}
+
+pure func invStdLoop(xs: Array[float], i: int, n: int, m: float, s: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else invStdLoop(xs, i + 1, n, m, s, (get(xs, i) * s + m) :: acc)
+
+-- Inverse-transform standardized values back to original scale.
+export pure func inverseStandard(sc: StandardScaler, xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(invStdLoop(xs, 0, arrLen(xs), sc.meanVal, sc.stdVal, []))
+}
+
+pure func minMaxLoop(xs: Array[float], i: int, n: int, lo: float, hi: float) -> (float, float) =
+  if i >= n then (lo, hi)
+  else {
+    let x = get(xs, i)
+    minMaxLoop(xs, i + 1, n, if x < lo then x else lo, if x > hi then x else hi)
+  }
+
+-- Fit a MinMaxScaler mapping [min(xs), max(xs)] linearly into [outMin, outMax].
+-- Returns None when xs is empty or outMin >= outMax.
+export pure func fitMinMax(xs: Array[float], outMin: float, outMax: float) -> Option[MinMaxScaler]
+  ensures { match result { Some(sc) => arrLen(xs) > 0 && sc.minVal <= sc.maxVal && sc.outMin < sc.outMax, None => true } }
+{
+  let n = arrLen(xs)
+  if n == 0 || outMin >= outMax then None
+  else {
+    let first = get(xs, 0)
+    let (lo, hi) = minMaxLoop(xs, 1, n, first, first)
+    Some({ minVal: lo, maxVal: hi, outMin: outMin, outMax: outMax })
+  }
+}
+
+pure func transformMmLoop(xs: Array[float], i: int, n: int, sc: MinMaxScaler, span: float, outSpan: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if span == 0.0 then sc.outMin else sc.outMin + ((get(xs, i) - sc.minVal) / span) * outSpan
+    transformMmLoop(xs, i + 1, n, sc, span, outSpan, v :: acc)
+  }
+
+-- Transform values using a fitted MinMaxScaler. Constant features map to outMin.
+export pure func transformMinMax(sc: MinMaxScaler, xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(transformMmLoop(xs, 0, arrLen(xs), sc, sc.maxVal - sc.minVal, sc.outMax - sc.outMin, []))
+}
+
+pure func invMmLoop(xs: Array[float], i: int, n: int, sc: MinMaxScaler, span: float, outSpan: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if outSpan == 0.0 then sc.minVal else sc.minVal + ((get(xs, i) - sc.outMin) / outSpan) * span
+    invMmLoop(xs, i + 1, n, sc, span, outSpan, v :: acc)
+  }
+
+-- Inverse-transform MinMax-scaled values back to original scale.
+export pure func inverseMinMax(sc: MinMaxScaler, xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(invMmLoop(xs, 0, arrLen(xs), sc, sc.maxVal - sc.minVal, sc.outMax - sc.outMin, []))
+}
+
+-- Fit a RobustScaler using median and Type-7 IQR from sunholo/stats_desc.
+-- Returns None when xs is empty.
+export pure func fitRobust(xs: Array[float]) -> Option[RobustScaler]
+  ensures { match result { Some(sc) => arrLen(xs) > 0 && sc.iqrVal >= 0.0, None => arrLen(xs) == 0 } }
+{
+  match (median(xs), iqr(xs)) {
+    (Some(m), Some(q)) => Some({ medianVal: m, iqrVal: q }),
+    _ => None
+  }
+}
+
+pure func transformRobLoop(xs: Array[float], i: int, n: int, m: float, q: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if q == 0.0 then get(xs, i) - m else (get(xs, i) - m) / q
+    transformRobLoop(xs, i + 1, n, m, q, v :: acc)
+  }
+
+-- Transform values using a fitted RobustScaler. Zero-IQR features are centered only.
+export pure func transformRobust(sc: RobustScaler, xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(transformRobLoop(xs, 0, arrLen(xs), sc.medianVal, sc.iqrVal, []))
+}
+
+pure func invRobLoop(xs: Array[float], i: int, n: int, m: float, q: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let v = if q == 0.0 then get(xs, i) + m else get(xs, i) * q + m
+    invRobLoop(xs, i + 1, n, m, q, v :: acc)
+  }
+
+-- Inverse-transform Robust-scaled values back to original scale.
+export pure func inverseRobust(sc: RobustScaler, xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(invRobLoop(xs, 0, arrLen(xs), sc.medianVal, sc.iqrVal, []))
+}
+
+pure func collectObserved(xs: Array[Option[float]], i: int, n: int, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else match get(xs, i) {
+    Some(v) => collectObserved(xs, i + 1, n, v :: acc),
+    None => collectObserved(xs, i + 1, n, acc)
+  }
+
+-- Fit a SimpleImputer over Array[Option[float]].
+-- ImputeConstant succeeds even when all entries are None; mean/median return None if none observed.
+export pure func fitImputer(xs: Array[Option[float]], strategy: ImputeStrategy) -> Option[SimpleImputer]
+  ensures { match (strategy, result) { (ImputeConstant(c), Some(imp)) => imp.fillValue == c, _ => true } }
+{
+  match strategy {
+    ImputeConstant(c) => Some({ fillValue: c }),
+    ImputeMean => match mean(fromList(collectObserved(xs, 0, arrLen(xs), []))) {
+      Some(m) => Some({ fillValue: m }),
+      None => None
+    },
+    ImputeMedian => match median(fromList(collectObserved(xs, 0, arrLen(xs), []))) {
+      Some(m) => Some({ fillValue: m }),
+      None => None
+    }
+  }
+}
+
+pure func transformImpLoop(xs: Array[Option[float]], i: int, n: int, fill: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else {
+    let v = match get(xs, i) { Some(x) => x, None => fill }
+    transformImpLoop(xs, i + 1, n, fill, v :: acc)
+  }
+
+-- Impute missing (None) entries with the fitted fillValue.
+export pure func transformImputer(imp: SimpleImputer, xs: Array[Option[float]]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  fromList(transformImpLoop(xs, 0, arrLen(xs), imp.fillValue, []))
+}
+
+pure func cmpStr(a: string, b: string) -> int =
+  if a < b then -1 else if a > b then 1 else 0
+
+pure func dedupSorted(xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => reverse(acc),
+    x :: rest => match acc {
+      prev :: _ => if x == prev then dedupSorted(rest, acc) else dedupSorted(rest, x :: acc),
+      [] => dedupSorted(rest, [x])
+    }
+  }
+
+-- Fit a deterministic OneHotEncoder with sorted unique category labels.
+export pure func fitOneHot(vals: [string]) -> OneHotEncoder
+  ensures { (vals == []) == (result.categories == []) }
+{
+  { categories: dedupSorted(sortBy(cmpStr, vals), []) }
+}
+
+pure func oneHotLoop(cats: [string], target: string, acc: [float]) -> [float] =
+  match cats {
+    [] => reverse(acc),
+    c :: rest => oneHotLoop(rest, target, (if c == target then 1.0 else 0.0) :: acc)
+  }
+
+-- Encode a single category as a one-hot float vector (all zeros for unknown categories).
+export pure func transformOneHot(enc: OneHotEncoder, val: string) -> Array[float]
+  ensures { arrLen(result) == listLen(enc.categories) }
+{
+  fromList(oneHotLoop(enc.categories, val, []))
+}
+
+-- Encode a batch of categorical values with a fitted OneHotEncoder.
+export pure func transformOneHotBatch(enc: OneHotEncoder, vals: [string]) -> [Array[float]]
+  ensures { listLen(result) == listLen(vals) }
+{
+  listMap(\v. transformOneHot(enc, v), vals)
+}
+
+pure func sqNormLoop(xs: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let x = get(xs, i)
+    sqNormLoop(xs, i + 1, n, acc + x * x)
+  }
+
+pure func scaleLoop(xs: Array[float], i: int, n: int, norm: float, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else scaleLoop(xs, i + 1, n, norm, (get(xs, i) / norm) :: acc)
+
+-- L2-normalize a vector to unit Euclidean norm. Zero vectors are returned unchanged.
+export pure func l2Normalize(xs: Array[float]) -> Array[float]
+  ensures { arrLen(result) == arrLen(xs) }
+{
+  let n = arrLen(xs)
+  let norm = sqrt(sqNormLoop(xs, 0, n, 0.0))
+  if norm <= 0.0 then xs
+  else fromList(scaleLoop(xs, 0, n, norm, []))
+}

@@ -1,0 +1,360 @@
+-- Pure survival analysis built on sunholo/special_math and Core-1 std/math.
+--
+-- Includes:
+--   - kaplanMeier / kaplanMeierWith: step curve, Greenwood SE, log-log (default)
+--     or linear 95% CIs, and medianSurvival.
+--   - logRankTest: two-group Mantel-Haenszel log-rank test with hypergeometric
+--     variance and chi2(1) p-value via incGammaQ.
+--   - coxPh1d: 1-covariate Cox proportional hazards with Breslow tie handling
+--     via mean-centered, overflow-guarded Newton-Raphson.
+module sunholo/survival/survival
+
+import std/array (fromList, get, length)
+import std/list (reverse, sortBy)
+import std/math (absFloat, exp, intToFloat, isFinite, log, sqrt)
+import std/option (None, Option, Some)
+import pkg/sunholo/special_math/gamma (incGammaQ)
+import pkg/sunholo/special_math/normal (normalCdf)
+
+export type SurvObs = {
+  time: float,
+  event: bool
+} deriving (Eq)
+
+export type KmPoint = {
+  time: float,
+  nRisk: int,
+  nEvent: int,
+  nCensor: int,
+  survival: float,
+  stdErr: float,
+  ciLower: float,
+  ciUpper: float
+} deriving (Eq)
+
+export type KmResult = {
+  curve: Array[KmPoint],
+  medianSurvival: Option[float]
+}
+
+export type LogRankResult = {
+  chi2: float,
+  pValue: float,
+  df: int,
+  observedA: float,
+  expectedA: float,
+  observedB: float,
+  expectedB: float
+} deriving (Eq)
+
+export type CoxPhResult = {
+  beta: float,
+  se: float,
+  hazardRatio: float,
+  zStat: float,
+  pValue: float,
+  converged: bool,
+  iterations: int
+} deriving (Eq)
+
+pure func z95() -> float = 1.959963984540054
+
+-- Clamp probability into [0.0, 1.0].
+export pure func clampUnit(x: float) -> float
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  if x < 0.0 then 0.0 else if x > 1.0 then 1.0 else x
+}
+
+pure func validateObsLoop(obs: Array[SurvObs], i: int, n: int) -> bool =
+  if i >= n then true
+  else {
+    let o = get(obs, i)
+    if !isFinite(o.time) || o.time < 0.0 then false
+    else validateObsLoop(obs, i + 1, n)
+  }
+
+pure func allValidObs(obs: Array[SurvObs]) -> bool =
+  validateObsLoop(obs, 0, length(obs))
+
+pure func obsToList(obs: Array[SurvObs], i: int, n: int, acc: [SurvObs]) -> [SurvObs] =
+  if i >= n then reverse(acc)
+  else obsToList(obs, i + 1, n, get(obs, i) :: acc)
+
+pure func cmpObsAsc(a: SurvObs, b: SurvObs) -> int =
+  if a.time < b.time then -1 else if a.time > b.time then 1 else 0
+
+pure func consumeTimeGroup(xs: [SurvObs], t: float, d: int, c: int) -> (int, int, [SurvObs]) =
+  match xs {
+    [] => (d, c, []),
+    h :: rest =>
+      if h.time == t then
+        if h.event then consumeTimeGroup(rest, t, d + 1, c)
+        else consumeTimeGroup(rest, t, d, c + 1)
+      else (d, c, xs)
+  }
+
+pure func kmCi(surv: float, se: float, gw: float, useLogLog: bool) -> (float, float) =
+  if surv <= 0.0 then (0.0, 0.0)
+  else if surv >= 1.0 || se <= 0.0 then (1.0, 1.0)
+  else if useLogLog then {
+    let seLL = sqrt(gw) / absFloat(log(surv))
+    let lll = log(-log(surv))
+    let lo = clampUnit(exp(-exp(lll + z95() * seLL)))
+    let hi = clampUnit(exp(-exp(lll - z95() * seLL)))
+    (lo, hi)
+  } else {
+    let lo = clampUnit(surv - z95() * se)
+    let hi = clampUnit(surv + z95() * se)
+    (lo, hi)
+  }
+
+pure func kmLoop(xs: [SurvObs], nRisk: int, surv: float, gw: float, useLogLog: bool, med: Option[float], acc: [KmPoint]) -> (Array[KmPoint], Option[float]) =
+  match xs {
+    [] => (fromList(reverse(acc)), med),
+    h :: _ => {
+      let t = h.time
+      let (d, c, rest) = consumeTimeGroup(xs, t, 0, 0)
+      let nextNRisk = nRisk - d - c
+      if d == 0 then
+        kmLoop(rest, nextNRisk, surv, gw, useLogLog, med, acc)
+      else {
+        let nextSurv = if d >= nRisk then 0.0 else surv * (1.0 - intToFloat(d) / intToFloat(nRisk))
+        let nextGw = if d >= nRisk then gw
+                     else gw + intToFloat(d) / (intToFloat(nRisk) * intToFloat(nRisk - d))
+        let se = if nextSurv <= 0.0 then 0.0 else nextSurv * sqrt(nextGw)
+        let (ciLo, ciHi) = kmCi(nextSurv, se, nextGw, useLogLog)
+        let nextMed = match med {
+          Some(_) => med,
+          None => if nextSurv <= 0.5 then Some(t) else None
+        }
+        let pt = {
+          time: t,
+          nRisk: nRisk,
+          nEvent: d,
+          nCensor: c,
+          survival: nextSurv,
+          stdErr: se,
+          ciLower: ciLo,
+          ciUpper: ciHi
+        }
+        kmLoop(rest, nextNRisk, nextSurv, nextGw, useLogLog, nextMed, pt :: acc)
+      }
+    }
+  }
+
+-- Kaplan-Meier survival curve with selectable 95% CI type (true = log-log, false = linear).
+-- Returns None on empty input or negative/non-finite times.
+export pure func kaplanMeierWith(obs: Array[SurvObs], useLogLog: bool) -> Option[KmResult]
+  ensures { match result { Some(r) => length(r.curve) <= length(obs), None => true } }
+{
+  let n = length(obs)
+  if n == 0 || !allValidObs(obs) then None
+  else {
+    let sorted = sortBy(cmpObsAsc, obsToList(obs, 0, n, []))
+    let (curve, med) = kmLoop(sorted, n, 1.0, 0.0, useLogLog, None, [])
+    Some({ curve: curve, medianSurvival: med })
+  }
+}
+
+-- Kaplan-Meier survival curve with Greenwood standard errors and log-log 95% CIs
+-- (matches R survival::survfit default conf.type="log-log").
+export pure func kaplanMeier(obs: Array[SurvObs]) -> Option[KmResult]
+  ensures { match result { Some(r) => length(r.curve) <= length(obs), None => true } }
+{
+  kaplanMeierWith(obs, true)
+}
+
+type TaggedObs = {
+  time: float,
+  event: bool,
+  isA: bool
+}
+
+pure func tagObs(obs: Array[SurvObs], isA: bool, i: int, n: int, acc: [TaggedObs]) -> [TaggedObs] =
+  if i >= n then acc
+  else {
+    let o = get(obs, i)
+    tagObs(obs, isA, i + 1, n, { time: o.time, event: o.event, isA: isA } :: acc)
+  }
+
+pure func cmpTaggedAsc(a: TaggedObs, b: TaggedObs) -> int =
+  if a.time < b.time then -1 else if a.time > b.time then 1 else 0
+
+pure func consumeTagged(xs: [TaggedObs], t: float, dA: int, cA: int, dB: int, cB: int) -> (int, int, int, int, [TaggedObs]) =
+  match xs {
+    [] => (dA, cA, dB, cB, []),
+    h :: rest =>
+      if h.time == t then
+        if h.isA then
+          if h.event then consumeTagged(rest, t, dA + 1, cA, dB, cB)
+          else consumeTagged(rest, t, dA, cA + 1, dB, cB)
+        else
+          if h.event then consumeTagged(rest, t, dA, cA, dB + 1, cB)
+          else consumeTagged(rest, t, dA, cA, dB, cB + 1)
+      else (dA, cA, dB, cB, xs)
+  }
+
+pure func logRankLoop(xs: [TaggedObs], nA: int, nB: int, oA: float, eA: float, oB: float, eB: float, varSum: float) -> Option[LogRankResult] =
+  match xs {
+    [] =>
+      if varSum <= 0.0 then None
+      else {
+        let diff = oA - eA
+        let chi2 = (diff * diff) / varSum
+        Some({
+          chi2: chi2,
+          pValue: incGammaQ(0.5, 0.5 * chi2),
+          df: 1,
+          observedA: oA,
+          expectedA: eA,
+          observedB: oB,
+          expectedB: eB
+        })
+      },
+    h :: _ => {
+      let t = h.time
+      let (dA, cA, dB, cB, rest) = consumeTagged(xs, t, 0, 0, 0, 0)
+      let d = dA + dB
+      let n = nA + nB
+      if d == 0 then
+        logRankLoop(rest, nA - cA, nB - cB, oA, eA, oB, eB, varSum)
+      else {
+        let nf = intToFloat(n)
+        let df = intToFloat(d)
+        let nAf = intToFloat(nA)
+        let nBf = intToFloat(nB)
+        let eAi = df * nAf / nf
+        let eBi = df * nBf / nf
+        let vi = if n > 1 then (nAf * nBf * df * intToFloat(n - d)) / (nf * nf * intToFloat(n - 1)) else 0.0
+        logRankLoop(rest, nA - dA - cA, nB - dB - cB, oA + intToFloat(dA), eA + eAi, oB + intToFloat(dB), eB + eBi, varSum + vi)
+      }
+    }
+  }
+
+-- Two-group Mantel-Haenszel log-rank test with hypergeometric variance.
+-- Returns None if either group is empty, has negative/non-finite times, or variance is 0.
+export pure func logRankTest(groupA: Array[SurvObs], groupB: Array[SurvObs]) -> Option[LogRankResult]
+  ensures { match result { Some(r) => r.chi2 >= 0.0 && r.pValue >= 0.0 && r.pValue <= 1.0 && r.df == 1, None => true } }
+{
+  let nA = length(groupA)
+  let nB = length(groupB)
+  if nA == 0 || nB == 0 || !allValidObs(groupA) || !allValidObs(groupB) then None
+  else {
+    let pooled = tagObs(groupB, false, 0, nB, tagObs(groupA, true, 0, nA, []))
+    let sorted = sortBy(cmpTaggedAsc, pooled)
+    logRankLoop(sorted, nA, nB, 0.0, 0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+type CoxRow = {
+  time: float,
+  event: bool,
+  xc: float
+}
+
+pure func sumXLoop(xs: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else sumXLoop(xs, i + 1, n, acc + get(xs, i))
+
+pure func allFiniteX(xs: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if !isFinite(get(xs, i)) then false
+  else allFiniteX(xs, i + 1, n)
+
+pure func buildCoxRows(obs: Array[SurvObs], xs: Array[float], meanX: float, i: int, n: int, acc: [CoxRow]) -> [CoxRow] =
+  if i >= n then acc
+  else {
+    let o = get(obs, i)
+    buildCoxRows(obs, xs, meanX, i + 1, n, { time: o.time, event: o.event, xc: get(xs, i) - meanX } :: acc)
+  }
+
+pure func cmpCoxDesc(a: CoxRow, b: CoxRow) -> int =
+  if a.time > b.time then -1 else if a.time < b.time then 1 else 0
+
+pure func maxEta(rows: [CoxRow], beta: float, cur: float) -> float =
+  match rows {
+    [] => cur,
+    r :: rest => {
+      let eta = beta * r.xc
+      maxEta(rest, beta, if eta > cur then eta else cur)
+    }
+  }
+
+-- Consume all tied observations at time t in descending order, updating running risk sums.
+pure func consumeCoxTie(rows: [CoxRow], t: float, beta: float, shift: float, s0: float, s1: float, s2: float, d: int, evSumX: float) -> (float, float, float, int, float, [CoxRow]) =
+  match rows {
+    [] => (s0, s1, s2, d, evSumX, []),
+    r :: rest =>
+      if r.time == t then {
+        let w = exp(beta * r.xc - shift)
+        let ns0 = s0 + w
+        let ns1 = s1 + w * r.xc
+        let ns2 = s2 + w * r.xc * r.xc
+        let nd = if r.event then d + 1 else d
+        let nEvSum = if r.event then evSumX + r.xc else evSumX
+        consumeCoxTie(rest, t, beta, shift, ns0, ns1, ns2, nd, nEvSum)
+      } else (s0, s1, s2, d, evSumX, rows)
+  }
+
+pure func scoreInfoLoop(rows: [CoxRow], beta: float, shift: float, s0: float, s1: float, s2: float, uAcc: float, infoAcc: float) -> (float, float) =
+  match rows {
+    [] => (uAcc, infoAcc),
+    r :: _ => {
+      let (ns0, ns1, ns2, d, evSumX, rest) = consumeCoxTie(rows, r.time, beta, shift, s0, s1, s2, 0, 0.0)
+      if d == 0 || ns0 <= 0.0 then
+        scoreInfoLoop(rest, beta, shift, ns0, ns1, ns2, uAcc, infoAcc)
+      else {
+        let mu = ns1 / ns0
+        let df = intToFloat(d)
+        let v = ns2 / ns0 - mu * mu
+        scoreInfoLoop(rest, beta, shift, ns0, ns1, ns2, uAcc + (evSumX - df * mu), infoAcc + df * (if v < 0.0 then 0.0 else v))
+      }
+    }
+  }
+
+pure func coxNewtonLoop(rows: [CoxRow], beta: float, iter: int, maxIters: int) -> Option[CoxPhResult] =
+  match rows {
+    [] => None,
+    first :: rest => {
+      let shift = maxEta(rest, beta, beta * first.xc)
+      let (u, info) = scoreInfoLoop(rows, beta, shift, 0.0, 0.0, 0.0, 0.0, 0.0)
+      if !isFinite(info) || info <= 0.0 then None
+      else {
+        let rawStep = u / info
+        let step = if rawStep > 5.0 then 5.0 else if rawStep < -5.0 then -5.0 else rawStep
+        let nextBeta = beta + step
+        if absFloat(step) < 1.0e-12 || iter >= maxIters then {
+          let converged = absFloat(step) < 1.0e-10
+          let se = 1.0 / sqrt(info)
+          let z = nextBeta / se
+          let pVal = clampUnit(2.0 * normalCdf(-absFloat(z)))
+          Some({
+            beta: nextBeta,
+            se: se,
+            hazardRatio: exp(nextBeta),
+            zStat: z,
+            pValue: pVal,
+            converged: converged,
+            iterations: iter
+          })
+        } else
+          coxNewtonLoop(rows, nextBeta, iter + 1, maxIters)
+      }
+    }
+  }
+
+-- 1-covariate Cox proportional hazards regression with Breslow tie handling.
+-- Returns None on length mismatch, < 2 observations, invalid times/covariates,
+-- zero events, or singular Fisher information.
+export pure func coxPh1d(obs: Array[SurvObs], x: Array[float]) -> Option[CoxPhResult]
+  ensures { match result { Some(r) => r.se > 0.0 && r.hazardRatio >= 0.0 && r.pValue >= 0.0 && r.pValue <= 1.0 && r.iterations >= 1, None => true } }
+{
+  let n = length(obs)
+  if n < 2 || n != length(x) || !allValidObs(obs) || !allFiniteX(x, 0, n) then None
+  else {
+    let meanX = sumXLoop(x, 0, n, 0.0) / intToFloat(n)
+    let sortedDesc = sortBy(cmpCoxDesc, buildCoxRows(obs, x, meanX, 0, n, []))
+    coxNewtonLoop(sortedDesc, 0.0, 1, 100)
+  }
+}

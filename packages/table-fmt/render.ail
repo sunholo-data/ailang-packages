@@ -1,0 +1,435 @@
+module sunholo/table_fmt/render
+
+import std/list as List
+import std/math (maxInt)
+import std/option (Some, None)
+import std/string (concat, contains, join, length as strLen, repeat)
+import ./types (
+  TableAlign, AlignLeft, AlignCenter, AlignRight,
+  TableStyle, Markdown, Ascii, UnicodeBox, Simple, Html, Latex,
+  RenderOptions, defaultRenderOptions, alignFor
+)
+import ./escape (escapeHtml, escapeLatex, escapeMarkdown)
+
+-- Pad text to at least width code points according to TableAlign.
+-- Never truncates text longer than width.
+export pure func padCell(text: string, width: int, align: TableAlign) -> string ! {}
+ensures {
+  strLen(result) >= strLen(text) &&
+  strLen(result) >= (if width > 0 then width else 0)
+}
+{
+  let gap = maxInt(0, width - strLen(text));
+  if gap == 0 then text
+  else match align {
+    AlignLeft => "${text}${repeat(" ", gap)}",
+    AlignRight => "${repeat(" ", gap)}${text}",
+    AlignCenter =>
+      let leftGap = gap / 2;
+      let rightGap = gap - leftGap;
+      "${repeat(" ", leftGap)}${text}${repeat(" ", rightGap)}"
+  }
+}
+
+-- Number of columns required to cover header and every data row.
+pure func tableColCount(headers: [string], rows: [[string]]) -> int ! {} {
+  let start = List.length(headers);
+  List.foldl(\acc row. maxInt(acc, List.length(row)), start, rows)
+}
+
+-- Normalize a single row to ncols entries, filling missing trailing positions with missingCell.
+pure func normalizeRow(row: [string], ncols: int, missingCell: string) -> [string] ! {} {
+  let len = List.length(row);
+  if len >= ncols then List.take(ncols, row)
+  else List.concat(row, List.map(\_. missingCell, List.range(len, ncols)))
+}
+
+-- Compute max Unicode code-point width per column across optional header and all rows.
+export pure func columnWidths(
+  headers: [string],
+  rows: [[string]],
+  showHeader: bool,
+  missingCell: string
+) -> [int] ! {}
+ensures { List.all(\w. w >= 0, result) }
+{
+  let ncols = if showHeader then tableColCount(headers, rows)
+              else List.foldl(\acc row. maxInt(acc, List.length(row)), 0, rows);
+  if ncols == 0 then []
+  else
+    let allRows = if showHeader then headers :: rows else rows;
+    let init = List.map(\_. 0, List.range(0, ncols));
+  List.foldl(
+    \widths row. {
+      let norm = normalizeRow(row, ncols, missingCell);
+      List.zipWith(\w cell. maxInt(w, strLen(cell)), widths, norm)
+    },
+    init,
+    allRows
+  )
+}
+
+pure func clampPad(p: int) -> int ! {} {
+  if p < 0 then 0 else p
+}
+
+-- Format one row's cells padded to widths with opts alignments and side padding.
+pure func formatPaddedCells(
+  row: [string],
+  widths: [int],
+  opts: RenderOptions
+) -> [string] ! {} {
+  let side = repeat(" ", clampPad(opts.padding));
+  let norm = normalizeRow(row, List.length(widths), opts.missingCell);
+  List.map(
+    \pair. match pair {
+      (ci, cell) =>
+        let w = match List.nth(widths, ci) { Some(v) => v, None => 0 } in
+        "${side}${padCell(cell, w, alignFor(opts, ci))}${side}"
+    },
+    List.enumerate(norm)
+  )
+}
+
+-- Format a single Markdown separator cell of width at least 3.
+pure func markdownSepCell(width: int, align: TableAlign, side: string) -> string ! {} {
+  let effW = maxInt(width, 3);
+  let body = match align {
+    AlignLeft => repeat("-", effW),
+    AlignRight => "${repeat("-", effW - 1)}:",
+    AlignCenter => ":${repeat("-", effW - 2)}:"
+  };
+  "${side}${body}${side}"
+}
+
+pure func renderMarkdownWith(
+  opts: RenderOptions,
+  headers: [string],
+  rows: [[string]]
+) -> string ! {} {
+  let escHeaders = List.map(escapeMarkdown, headers);
+  let escRows = List.map(\r. List.map(escapeMarkdown, r), rows);
+  let ncols = if opts.showHeader then tableColCount(escHeaders, escRows)
+              else List.foldl(\acc r. maxInt(acc, List.length(r)), 0, escRows);
+  if ncols == 0 then ""
+  else
+    let baseWidths = columnWidths(escHeaders, escRows, opts.showHeader, opts.missingCell);
+    let widths = if opts.markdownPad then
+      List.map(\w. maxInt(w, 3), baseWidths)
+    else
+      List.map(\_. 3, baseWidths);
+    let side = repeat(" ", clampPad(opts.padding));
+    let fmtRow = \r. {
+      let cells = if opts.markdownPad then
+        formatPaddedCells(r, widths, opts)
+      else
+        List.map(\c. "${side}${c}${side}", normalizeRow(r, ncols, opts.missingCell));
+      "|${join("|", cells)}|"
+    };
+    let sepCells = List.map(
+      \pair. match pair {
+        (ci, w) => markdownSepCell(w, alignFor(opts, ci), side)
+      },
+      List.enumerate(widths)
+    );
+    let sepLine = "|${join("|", sepCells)}|";
+    let bodyLines = List.map(fmtRow, escRows);
+    let lines = if opts.showHeader then
+      fmtRow(escHeaders) :: sepLine :: bodyLines
+    else
+      sepLine :: bodyLines;
+    join("\n", lines)
+}
+
+pure func borderLine(
+  widths: [int],
+  pad: int,
+  leftCh: string,
+  fillCh: string,
+  midCh: string,
+  rightCh: string
+) -> string ! {} {
+  let segs = List.map(\w. repeat(fillCh, w + 2 * pad), widths);
+  "${leftCh}${join(midCh, segs)}${rightCh}"
+}
+
+pure func renderGridWith(
+  opts: RenderOptions,
+  headers: [string],
+  rows: [[string]],
+  topLeft: string,
+  topFill: string,
+  topMid: string,
+  topRight: string,
+  hdrFill: string,
+  hdrLeft: string,
+  hdrMid: string,
+  hdrRight: string,
+  botLeft: string,
+  botFill: string,
+  botMid: string,
+  botRight: string,
+  vBar: string
+) -> string ! {} {
+  let ncols = if opts.showHeader then tableColCount(headers, rows)
+              else List.foldl(\acc r. maxInt(acc, List.length(r)), 0, rows);
+  if ncols == 0 then ""
+  else
+    let pad = clampPad(opts.padding);
+    let widths = columnWidths(headers, rows, opts.showHeader, opts.missingCell);
+    let topBorder = borderLine(widths, pad, topLeft, topFill, topMid, topRight);
+    let hdrBorder = borderLine(widths, pad, hdrLeft, hdrFill, hdrMid, hdrRight);
+    let botBorder = borderLine(widths, pad, botLeft, botFill, botMid, botRight);
+    let fmtRow = \r. "${vBar}${join(vBar, formatPaddedCells(r, widths, opts))}${vBar}";
+    let bodyLines = List.map(fmtRow, rows);
+    let allLines = if opts.showHeader then
+      List.concat([topBorder, fmtRow(headers), hdrBorder], List.concat(bodyLines, [botBorder]))
+    else
+      List.concat([topBorder], List.concat(bodyLines, [botBorder]));
+    join("\n", allLines)
+}
+
+pure func renderSimpleWith(
+  opts: RenderOptions,
+  headers: [string],
+  rows: [[string]]
+) -> string ! {} {
+  let ncols = if opts.showHeader then tableColCount(headers, rows)
+              else List.foldl(\acc r. maxInt(acc, List.length(r)), 0, rows);
+  if ncols == 0 then ""
+  else
+    let widths = columnWidths(headers, rows, opts.showHeader, opts.missingCell);
+    let fmtRow = \r. {
+      let norm = normalizeRow(r, ncols, opts.missingCell);
+      let cells = List.map(
+        \pair. match pair {
+          (ci, cell) =>
+            let w = match List.nth(widths, ci) { Some(v) => v, None => 0 } in
+            padCell(cell, w, alignFor(opts, ci))
+        },
+        List.enumerate(norm)
+      );
+      join("  ", cells)
+    };
+    let bodyLines = List.map(fmtRow, rows);
+    let lines = if opts.showHeader then
+      let underline = join("  ", List.map(\w. repeat("-", w), widths));
+      fmtRow(headers) :: underline :: bodyLines
+    else
+      bodyLines;
+    join("\n", lines)
+}
+
+pure func htmlAlignAttr(align: TableAlign) -> string ! {} {
+  match align {
+    AlignLeft => "",
+    AlignCenter => " style=\"text-align: center\"",
+    AlignRight => " style=\"text-align: right\""
+  }
+}
+
+pure func renderHtmlRow(
+  tag: string,
+  row: [string],
+  ncols: int,
+  opts: RenderOptions
+) -> string ! {} {
+  let norm = normalizeRow(row, ncols, opts.missingCell);
+  let cells = List.map(
+    \pair. match pair {
+      (ci, cell) =>
+        let attr = htmlAlignAttr(alignFor(opts, ci)) in
+        "<${tag}${attr}>${escapeHtml(cell)}</${tag}>"
+    },
+    List.enumerate(norm)
+  );
+  "<tr>${concat(cells)}</tr>"
+}
+
+pure func renderHtmlWith(
+  opts: RenderOptions,
+  headers: [string],
+  rows: [[string]]
+) -> string ! {} {
+  let openTag = if opts.htmlClass == "" then "<table>"
+                else "<table class=\"${escapeHtml(opts.htmlClass)}\">";
+  let ncols = if opts.showHeader then tableColCount(headers, rows)
+              else List.foldl(\acc r. maxInt(acc, List.length(r)), 0, rows);
+  if ncols == 0 then "${openTag}</table>"
+  else
+    let headPart = if opts.showHeader then
+      ["<thead>", renderHtmlRow("th", headers, ncols, opts), "</thead>"]
+    else
+      [];
+    let bodyRows = List.map(\r. renderHtmlRow("td", r, ncols, opts), rows);
+    let bodyPart = List.concat(["<tbody>"], List.concat(bodyRows, ["</tbody>"]));
+    let lines = List.concat([openTag], List.concat(headPart, List.concat(bodyPart, ["</table>"])));
+    join("\n", lines)
+}
+
+pure func latexAlignChar(align: TableAlign) -> string ! {} {
+  match align {
+    AlignLeft => "l",
+    AlignCenter => "c",
+    AlignRight => "r"
+  }
+}
+
+pure func renderLatexRow(row: [string], ncols: int, missingCell: string) -> string ! {} {
+  let norm = normalizeRow(row, ncols, missingCell);
+  let cells = List.map(escapeLatex, norm);
+  "${join(" & ", cells)} \\\\"
+}
+
+pure func renderLatexWith(
+  opts: RenderOptions,
+  headers: [string],
+  rows: [[string]]
+) -> string ! {} {
+  let ncols = if opts.showHeader then tableColCount(headers, rows)
+              else List.foldl(\acc r. maxInt(acc, List.length(r)), 0, rows);
+  let colSpec = concat(List.map(\ci. latexAlignChar(alignFor(opts, ci)), List.range(0, ncols)));
+  let headLines = if opts.showHeader && ncols > 0 then
+    ["\\hline", renderLatexRow(headers, ncols, opts.missingCell), "\\hline"]
+  else
+    ["\\hline"];
+  let bodyLines = if ncols > 0 then
+    List.map(\r. renderLatexRow(r, ncols, opts.missingCell), rows)
+  else
+    [];
+  let innerLines = List.concat(
+    ["\\begin{tabular}{${colSpec}}"],
+    List.concat(headLines, List.concat(bodyLines, ["\\hline", "\\end{tabular}"]))
+  );
+  let hasWrapper = opts.latexCaption != "" || opts.latexLabel != "";
+  if !hasWrapper then
+    join("\n", innerLines)
+  else
+    let capLine = if opts.latexCaption != "" then ["\\caption{${escapeLatex(opts.latexCaption)}}"] else [];
+    let lblLine = if opts.latexLabel != "" then ["\\label{${escapeLatex(opts.latexLabel)}}"] else [];
+    let wrapped = List.concat(
+      ["\\begin{table}"],
+      List.concat(capLine, List.concat(lblLine, List.concat(innerLines, ["\\end{table}"])))
+    );
+    join("\n", wrapped)
+}
+
+-- Render a table with explicit RenderOptions.
+export pure func renderTableWith(
+  opts: RenderOptions,
+  headers: [string],
+  rows: [[string]]
+) -> string ! {}
+ensures {
+  match opts.style {
+    Html => contains(result, "<table") && contains(result, "</table>"),
+    Latex => contains(result, "\\begin{tabular}") && contains(result, "\\end{tabular}"),
+    Markdown =>
+      if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+      else if opts.showHeader && List.length(headers) > 0 then contains(result, "|")
+      else true,
+    Ascii =>
+      if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+      else if opts.showHeader && List.length(headers) > 0 then contains(result, "+") && contains(result, "|")
+      else true,
+    UnicodeBox =>
+      if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+      else if opts.showHeader && List.length(headers) > 0 then contains(result, "┌") && contains(result, "┘")
+      else true,
+    Simple =>
+      if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+      else if opts.showHeader && List.length(headers) > 0 then contains(result, "\n")
+      else true
+  }
+}
+{
+  match opts.style {
+    Markdown => renderMarkdownWith(opts, headers, rows),
+    Ascii => renderGridWith(
+      opts, headers, rows,
+      "+", "-", "+", "+",
+      "=", "+", "+", "+",
+      "+", "-", "+", "+",
+      "|"
+    ),
+    UnicodeBox => renderGridWith(
+      opts, headers, rows,
+      "┌", "─", "┬", "┐",
+      "─", "├", "┼", "┤",
+      "└", "─", "┴", "┘",
+      "│"
+    ),
+    Simple => renderSimpleWith(opts, headers, rows),
+    Html => renderHtmlWith(opts, headers, rows),
+    Latex => renderLatexWith(opts, headers, rows)
+  }
+}
+
+-- Render a table using defaultRenderOptions() (GFM Markdown).
+export pure func renderTable(headers: [string], rows: [[string]]) -> string ! {}
+ensures {
+  if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+  else if List.length(headers) > 0 then contains(result, "|") && contains(result, "---")
+  else true
+}
+{
+  renderTableWith(defaultRenderOptions(), headers, rows)
+}
+
+-- Render as GFM Markdown pipe table.
+export pure func renderMarkdown(headers: [string], rows: [[string]]) -> string ! {}
+ensures {
+  if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+  else if List.length(headers) > 0 then contains(result, "|") && contains(result, "---")
+  else true
+}
+{
+  renderTableWith({ defaultRenderOptions() | style: Markdown }, headers, rows)
+}
+
+-- Render as ASCII grid table (+---+---+, === header separator).
+export pure func renderAscii(headers: [string], rows: [[string]]) -> string ! {}
+ensures {
+  if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+  else if List.length(headers) > 0 then contains(result, "+") && contains(result, "=")
+  else true
+}
+{
+  renderTableWith({ defaultRenderOptions() | style: Ascii }, headers, rows)
+}
+
+-- Render as Unicode box-drawing table (┌─┬─┐, ├─┼─┤, └─┴─┘).
+export pure func renderUnicodeBox(headers: [string], rows: [[string]]) -> string ! {}
+ensures {
+  if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+  else if List.length(headers) > 0 then contains(result, "┌") && contains(result, "┘")
+  else true
+}
+{
+  renderTableWith({ defaultRenderOptions() | style: UnicodeBox }, headers, rows)
+}
+
+-- Render as minimalist underline table (two-space column gutter).
+export pure func renderSimple(headers: [string], rows: [[string]]) -> string ! {}
+ensures {
+  if List.length(headers) == 0 && List.length(rows) == 0 then result == ""
+  else if List.length(headers) > 0 then contains(result, "\n")
+  else true
+}
+{
+  renderTableWith({ defaultRenderOptions() | style: Simple }, headers, rows)
+}
+
+-- Render as HTML <table> with escaped cell text.
+export pure func renderHtml(headers: [string], rows: [[string]]) -> string ! {}
+ensures { contains(result, "<table") && contains(result, "</table>") }
+{
+  renderTableWith({ defaultRenderOptions() | style: Html }, headers, rows)
+}
+
+-- Render as LaTeX tabular environment with escaped cell text.
+export pure func renderLatex(headers: [string], rows: [[string]]) -> string ! {}
+ensures { contains(result, "\\begin{tabular}") && contains(result, "\\end{tabular}") }
+{
+  renderTableWith({ defaultRenderOptions() | style: Latex }, headers, rows)
+}

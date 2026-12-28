@@ -1,0 +1,421 @@
+-- Pure multivariate numerical optimization over Array[float]:
+-- Nelder-Mead simplex, Armijo gradient descent, and quasi-Newton BFGS.
+module sunholo/optimize/multivar
+
+import std/array (fromList, get as arrGet, length as arrLen, set as arrSet)
+import std/list (length as listLen, sortBy)
+import std/math (absFloat, intToFloat, isFinite)
+import std/option (None, Option, Some)
+import ./config (
+  ConvergedGrad, ConvergedTol, InvalidConfig, LineSearchFailed, MaxIterations,
+  NonFiniteValue, OptConfig, OptResult,
+  finiteDiffGrad, isValidConfig, maxFloat, vecDot, vecNorm
+)
+
+-- ---------------------------------------------------------------------------
+-- Pure vector/matrix helpers (tail-recursive over Array[float])
+-- ---------------------------------------------------------------------------
+
+pure func vecAddScaledLoop(a: Array[float], alpha: float, b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else vecAddScaledLoop(a, alpha, b, i - 1, (arrGet(a, i) + alpha * arrGet(b, i)) :: acc)
+
+pure func vecAddScaled(a: Array[float], alpha: float, b: Array[float]) -> Array[float] =
+  fromList(vecAddScaledLoop(a, alpha, b, arrLen(a) - 1, []))
+
+pure func vecSubLoop(a: Array[float], b: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else vecSubLoop(a, b, i - 1, (arrGet(a, i) - arrGet(b, i)) :: acc)
+
+pure func vecSub(a: Array[float], b: Array[float]) -> Array[float] =
+  fromList(vecSubLoop(a, b, arrLen(a) - 1, []))
+
+pure func vecNegLoop(a: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else vecNegLoop(a, i - 1, (0.0 - arrGet(a, i)) :: acc)
+
+pure func vecNeg(a: Array[float]) -> Array[float] =
+  fromList(vecNegLoop(a, arrLen(a) - 1, []))
+
+pure func vecAllFiniteLoop(a: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if !isFinite(arrGet(a, i)) then false
+  else vecAllFiniteLoop(a, i + 1, n)
+
+pure func vecAllFinite(a: Array[float]) -> bool =
+  vecAllFiniteLoop(a, 0, arrLen(a))
+
+pure func vecDistInfLoop(a: Array[float], b: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let d = absFloat(arrGet(a, i) - arrGet(b, i))
+    vecDistInfLoop(a, b, i + 1, n, if d > best then d else best)
+  }
+
+pure func vecDistInf(a: Array[float], b: Array[float]) -> float =
+  vecDistInfLoop(a, b, 0, arrLen(a), 0.0)
+
+pure func evalGrad(
+  f: (Array[float]) -> float,
+  gradOpt: Option[(Array[float]) -> Array[float]],
+  x: Array[float],
+  fdEps: float
+) -> Array[float] =
+  match gradOpt {
+    Some(g) => g(x),
+    None => finiteDiffGrad(f, x, fdEps)
+  }
+
+-- ---------------------------------------------------------------------------
+-- Nelder-Mead simplex minimization
+-- ---------------------------------------------------------------------------
+
+type Vertex = { x: Array[float], fx: float }
+
+pure func cmpVertex(a: Vertex, b: Vertex) -> int =
+  if a.fx < b.fx then -1 else if a.fx > b.fx then 1 else 0
+
+pure func buildSimplexLoop(f: (Array[float]) -> float, x0: Array[float], i: int, acc: [Vertex]) -> [Vertex] =
+  if i < 0 then acc
+  else {
+    let xi = arrGet(x0, i)
+    let delta = if xi != 0.0 then 0.05 * xi else 0.00025
+    let v = arrSet(x0, i, xi + delta)
+    buildSimplexLoop(f, x0, i - 1, { x: v, fx: f(v) } :: acc)
+  }
+
+pure func sumVerticesExceptLast(vs: [Vertex], idx: int, n: int, acc: Array[float]) -> Array[float] =
+  match vs {
+    [] => acc,
+    v :: rest =>
+      if idx >= n then acc
+      else sumVerticesExceptLast(rest, idx + 1, n, vecAddScaled(acc, 1.0, v.x))
+  }
+
+pure func scaleVecLoop(s: float, a: Array[float], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else scaleVecLoop(s, a, i - 1, (s * arrGet(a, i)) :: acc)
+
+pure func scaleVec(s: float, a: Array[float]) -> Array[float] =
+  fromList(scaleVecLoop(s, a, arrLen(a) - 1, []))
+
+pure func replaceLast(vs: [Vertex], newV: Vertex) -> [Vertex] =
+  match vs {
+    [] => [],
+    [_] => [newV],
+    h :: t => h :: replaceLast(t, newV)
+  }
+
+pure func shrinkSimplex(f: (Array[float]) -> float, best: Vertex, vs: [Vertex], sigma: float) -> [Vertex] =
+  match vs {
+    [] => [],
+    v :: rest => {
+      let xNew = vecAddScaled(best.x, sigma, vecSub(v.x, best.x))
+      { x: xNew, fx: f(xNew) } :: shrinkSimplex(f, best, rest, sigma)
+    }
+  }
+
+pure func maxSpread(best: Vertex, vs: [Vertex], maxX: float, maxF: float) -> (float, float) =
+  match vs {
+    [] => (maxX, maxF),
+    v :: rest => {
+      let dx = vecDistInf(v.x, best.x)
+      let df = absFloat(v.fx - best.fx)
+      maxSpread(best, rest, maxFloat(maxX, dx), maxFloat(maxF, df))
+    }
+  }
+
+pure func secondWorstAndWorst(vs: [Vertex], best: Vertex) -> (Vertex, Vertex) =
+  match vs {
+    [] => (best, best),
+    [w] => (best, w),
+    [sw, w] => (sw, w),
+    _ :: rest => secondWorstAndWorst(rest, best)
+  }
+
+pure func nelderMeadLoop(
+  f: (Array[float]) -> float,
+  simplex: [Vertex],
+  n: int,
+  tol: float,
+  iter: int,
+  maxIter: int
+) -> OptResult[Array[float]] = {
+  let sorted = sortBy(cmpVertex, simplex)
+  match sorted {
+    [] => { converged: false, x: #[], fx: 0.0, iterations: iter, reason: InvalidConfig },
+    best :: rest => {
+      if !isFinite(best.fx) || !vecAllFinite(best.x) then
+        { converged: false, x: best.x, fx: best.fx, iterations: iter, reason: NonFiniteValue }
+      else {
+        let (dx, df) = maxSpread(best, rest, 0.0, 0.0)
+        if dx <= tol && df <= tol then
+          { converged: true, x: best.x, fx: best.fx, iterations: iter, reason: ConvergedTol }
+        else if iter >= maxIter then
+          { converged: false, x: best.x, fx: best.fx, iterations: iter, reason: MaxIterations }
+        else {
+          let (sw, worst) = secondWorstAndWorst(rest, best)
+          let zeroVec = scaleVec(0.0, best.x)
+          let centroid = scaleVec(1.0 / intToFloat(n), sumVerticesExceptLast(sorted, 0, n, zeroVec))
+          let xr = vecAddScaled(centroid, 1.0, vecSub(centroid, worst.x))
+          let fr = f(xr)
+          if !isFinite(fr) then
+            { converged: false, x: best.x, fx: best.fx, iterations: iter + 1, reason: NonFiniteValue }
+          else if fr >= best.fx && fr < sw.fx then
+            nelderMeadLoop(f, replaceLast(sorted, { x: xr, fx: fr }), n, tol, iter + 1, maxIter)
+          else if fr < best.fx then {
+            let xe = vecAddScaled(centroid, 2.0, vecSub(xr, centroid))
+            let fe = f(xe)
+            let chosen = if isFinite(fe) && fe < fr then { x: xe, fx: fe } else { x: xr, fx: fr }
+            nelderMeadLoop(f, replaceLast(sorted, chosen), n, tol, iter + 1, maxIter)
+          } else if fr < worst.fx then {
+            let xc = vecAddScaled(centroid, 0.5, vecSub(xr, centroid))
+            let fc = f(xc)
+            if isFinite(fc) && fc <= fr then
+              nelderMeadLoop(f, replaceLast(sorted, { x: xc, fx: fc }), n, tol, iter + 1, maxIter)
+            else
+              nelderMeadLoop(f, best :: shrinkSimplex(f, best, rest, 0.5), n, tol, iter + 1, maxIter)
+          } else {
+            let xic = vecAddScaled(centroid, 0.5, vecSub(worst.x, centroid))
+            let fic = f(xic)
+            if isFinite(fic) && fic < worst.fx then
+              nelderMeadLoop(f, replaceLast(sorted, { x: xic, fx: fic }), n, tol, iter + 1, maxIter)
+            else
+              nelderMeadLoop(f, best :: shrinkSimplex(f, best, rest, 0.5), n, tol, iter + 1, maxIter)
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Derivative-free Nelder-Mead simplex minimization over Array[float].
+export pure func nelderMead(f: (Array[float]) -> float, x0: Array[float], cfg: OptConfig) -> OptResult[Array[float]]
+  ensures { if cfg.maxIter > 0 then result.iterations <= cfg.maxIter else !result.converged && result.iterations == 0 }
+{
+  let n = arrLen(x0)
+  if !isValidConfig(cfg) || n == 0 then
+    { converged: false, x: x0, fx: 0.0, iterations: 0, reason: InvalidConfig }
+  else if !vecAllFinite(x0) then
+    { converged: false, x: x0, fx: 0.0, iterations: 0, reason: NonFiniteValue }
+  else {
+    let f0 = f(x0)
+    if !isFinite(f0) then
+      { converged: false, x: x0, fx: f0, iterations: 0, reason: NonFiniteValue }
+    else {
+      let simplex = { x: x0, fx: f0 } :: buildSimplexLoop(f, x0, n - 1, [])
+      nelderMeadLoop(f, simplex, n, cfg.tol, 0, cfg.maxIter)
+    }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Armijo backtracking line search
+-- ---------------------------------------------------------------------------
+
+pure func armijoLoop(
+  f: (Array[float]) -> float,
+  x: Array[float],
+  fx: float,
+  dir: Array[float],
+  slope: float,
+  alpha: float,
+  btLeft: int
+) -> Option[(float, Array[float], float)] =
+  if btLeft <= 0 then None
+  else {
+    let xNew = vecAddScaled(x, alpha, dir)
+    let fNew = f(xNew)
+    if isFinite(fNew) && fNew <= fx + 1.0e-4 * alpha * slope then
+      Some((alpha, xNew, fNew))
+    else
+      armijoLoop(f, x, fx, dir, slope, alpha * 0.5, btLeft - 1)
+  }
+
+-- ---------------------------------------------------------------------------
+-- Gradient Descent with Armijo backtracking line search
+-- ---------------------------------------------------------------------------
+
+pure func gdLoop(
+  f: (Array[float]) -> float,
+  gradOpt: Option[(Array[float]) -> Array[float]],
+  x: Array[float],
+  fx: float,
+  g: Array[float],
+  cfg: OptConfig,
+  iter: int
+) -> OptResult[Array[float]] = {
+  let gNorm = vecNorm(g)
+  if !isFinite(fx) || !isFinite(gNorm) || !vecAllFinite(x) then
+    { converged: false, x: x, fx: fx, iterations: iter, reason: NonFiniteValue }
+  else if gNorm <= cfg.gradTol then
+    { converged: true, x: x, fx: fx, iterations: iter, reason: ConvergedGrad }
+  else if iter >= cfg.maxIter then
+    { converged: false, x: x, fx: fx, iterations: iter, reason: MaxIterations }
+  else {
+    let dir = vecNeg(g)
+    let slope = 0.0 - gNorm * gNorm
+    match armijoLoop(f, x, fx, dir, slope, 1.0, 50) {
+      None => { converged: false, x: x, fx: fx, iterations: iter + 1, reason: LineSearchFailed },
+      Some((_, xNew, fNew)) => {
+        let gNew = evalGrad(f, gradOpt, xNew, cfg.fdEps)
+        if vecDistInf(xNew, x) <= cfg.tol * maxFloat(1.0, vecNorm(xNew)) && vecNorm(gNew) <= cfg.gradTol then
+          { converged: true, x: xNew, fx: fNew, iterations: iter + 1, reason: ConvergedTol }
+        else
+          gdLoop(f, gradOpt, xNew, fNew, gNew, cfg, iter + 1)
+      }
+    }
+  }
+}
+
+-- Gradient descent with Armijo backtracking line search.
+-- Pass None for gradOpt to use central finite differences, or Some(grad) for an exact gradient.
+export pure func gradientDescent(
+  f: (Array[float]) -> float,
+  x0: Array[float],
+  gradOpt: Option[(Array[float]) -> Array[float]],
+  cfg: OptConfig
+) -> OptResult[Array[float]]
+  ensures { if cfg.maxIter > 0 then result.iterations <= cfg.maxIter else !result.converged && result.iterations == 0 }
+{
+  if !isValidConfig(cfg) || arrLen(x0) == 0 then
+    { converged: false, x: x0, fx: 0.0, iterations: 0, reason: InvalidConfig }
+  else if !vecAllFinite(x0) then
+    { converged: false, x: x0, fx: 0.0, iterations: 0, reason: NonFiniteValue }
+  else {
+    let fx0 = f(x0)
+    if !isFinite(fx0) then
+      { converged: false, x: x0, fx: fx0, iterations: 0, reason: NonFiniteValue }
+    else
+      gdLoop(f, gradOpt, x0, fx0, evalGrad(f, gradOpt, x0, cfg.fdEps), cfg, 0)
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Quasi-Newton BFGS with inverse Hessian approximation
+-- ---------------------------------------------------------------------------
+
+pure func identityFlatLoop(n: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / n
+    let c = idx % n
+    identityFlatLoop(n, idx - 1, (if r == c then 1.0 else 0.0) :: acc)
+  }
+
+pure func identityFlat(n: int) -> Array[float] =
+  fromList(identityFlatLoop(n, n * n - 1, []))
+
+pure func matRowDot(h: Array[float], rowBase: int, v: Array[float], k: int, n: int, acc: float) -> float =
+  if k >= n then acc
+  else matRowDot(h, rowBase, v, k + 1, n, acc + arrGet(h, rowBase + k) * arrGet(v, k))
+
+pure func hMatVecLoop(h: Array[float], v: Array[float], n: int, r: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else hMatVecLoop(h, v, n, r - 1, matRowDot(h, r * n, v, 0, n, 0.0) :: acc)
+
+pure func hMatVec(h: Array[float], v: Array[float], n: int) -> Array[float] =
+  fromList(hMatVecLoop(h, v, n, n - 1, []))
+
+pure func bfgsUpdateLoop(
+  h: Array[float],
+  s: Array[float],
+  hy: Array[float],
+  rho: float,
+  scaleSS: float,
+  n: int,
+  idx: int,
+  acc: [float]
+) -> [float] =
+  if idx < 0 then acc
+  else {
+    let i = idx / n
+    let j = idx % n
+    let si = arrGet(s, i)
+    let sj = arrGet(s, j)
+    let hyi = arrGet(hy, i)
+    let hyj = arrGet(hy, j)
+    let val = arrGet(h, idx) + scaleSS * si * sj - rho * (si * hyj + hyi * sj)
+    bfgsUpdateLoop(h, s, hy, rho, scaleSS, n, idx - 1, val :: acc)
+  }
+
+pure func bfgsUpdateInvHess(h: Array[float], s: Array[float], y: Array[float], n: int) -> Array[float] = {
+  let ys = vecDot(y, s)
+  let yNorm = vecNorm(y)
+  let sNorm = vecNorm(s)
+  if !isFinite(ys) || ys <= 1.0e-12 * yNorm * sNorm then h
+  else {
+    let rho = 1.0 / ys
+    let hy = hMatVec(h, y, n)
+    let yHy = vecDot(y, hy)
+    let scaleSS = (1.0 + rho * yHy) * rho
+    fromList(bfgsUpdateLoop(h, s, hy, rho, scaleSS, n, n * n - 1, []))
+  }
+}
+
+pure func bfgsLoop(
+  f: (Array[float]) -> float,
+  gradOpt: Option[(Array[float]) -> Array[float]],
+  x: Array[float],
+  fx: float,
+  g: Array[float],
+  h: Array[float],
+  n: int,
+  cfg: OptConfig,
+  iter: int
+) -> OptResult[Array[float]] = {
+  let gNorm = vecNorm(g)
+  if !isFinite(fx) || !isFinite(gNorm) || !vecAllFinite(x) then
+    { converged: false, x: x, fx: fx, iterations: iter, reason: NonFiniteValue }
+  else if gNorm <= cfg.gradTol then
+    { converged: true, x: x, fx: fx, iterations: iter, reason: ConvergedGrad }
+  else if iter >= cfg.maxIter then
+    { converged: false, x: x, fx: fx, iterations: iter, reason: MaxIterations }
+  else {
+    let p0 = vecNeg(hMatVec(h, g, n))
+    let slope0 = vecDot(g, p0)
+    let (p, slope, hBase) =
+      if !isFinite(slope0) || slope0 >= 0.0 then
+        (vecNeg(g), 0.0 - gNorm * gNorm, identityFlat(n))
+      else
+        (p0, slope0, h)
+    match armijoLoop(f, x, fx, p, slope, 1.0, 50) {
+      None => { converged: false, x: x, fx: fx, iterations: iter + 1, reason: LineSearchFailed },
+      Some((_, xNew, fNew)) => {
+        let gNew = evalGrad(f, gradOpt, xNew, cfg.fdEps)
+        if !vecAllFinite(gNew) then
+          { converged: false, x: xNew, fx: fNew, iterations: iter + 1, reason: NonFiniteValue }
+        else {
+          let s = vecSub(xNew, x)
+          let y = vecSub(gNew, g)
+          let hNew = bfgsUpdateInvHess(hBase, s, y, n)
+          bfgsLoop(f, gradOpt, xNew, fNew, gNew, hNew, n, cfg, iter + 1)
+        }
+      }
+    }
+  }
+}
+
+-- Quasi-Newton BFGS minimization over Array[float].
+-- Pass None for gradOpt to use central finite differences, or Some(grad) for an exact gradient.
+export pure func bfgs(
+  f: (Array[float]) -> float,
+  x0: Array[float],
+  gradOpt: Option[(Array[float]) -> Array[float]],
+  cfg: OptConfig
+) -> OptResult[Array[float]]
+  ensures { if cfg.maxIter > 0 then result.iterations <= cfg.maxIter else !result.converged && result.iterations == 0 }
+{
+  let n = arrLen(x0)
+  if !isValidConfig(cfg) || n == 0 then
+    { converged: false, x: x0, fx: 0.0, iterations: 0, reason: InvalidConfig }
+  else if !vecAllFinite(x0) then
+    { converged: false, x: x0, fx: 0.0, iterations: 0, reason: NonFiniteValue }
+  else {
+    let fx0 = f(x0)
+    if !isFinite(fx0) then
+      { converged: false, x: x0, fx: fx0, iterations: 0, reason: NonFiniteValue }
+    else
+      bfgsLoop(f, gradOpt, x0, fx0, evalGrad(f, gradOpt, x0, cfg.fdEps), identityFlat(n), n, cfg, 0)
+  }
+}

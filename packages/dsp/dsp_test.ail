@@ -1,0 +1,216 @@
+module sunholo/dsp/dsp_test
+
+import std/array (fromList, get, length, sum)
+import std/math (absFloat, sqrt)
+import std/option (None, Option, Some)
+import ./conv (Full, Same, Valid, convolve, correlate, filterFir)
+import ./biquad (BiquadCoeffs, bandpassBiquad, biquadMagnitude, filterBiquad, highpassBiquad, isBiquadStable, lowpassBiquad, notchBiquad)
+import ./signal (dcRemove, normalizePeak, peakAmplitude, peakDb, resampleLinear, rms, zeroCrossingRate)
+
+pure func near(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+pure func arraysNear(a: Array[float], b: Array[float], i: int, tol: float) -> bool =
+  if length(a) != length(b) then false
+  else if i >= length(a) then true
+  else if near(get(a, i), get(b, i), tol) then arraysNear(a, b, i + 1, tol)
+  else false
+
+pure func optNear(o: Option[float], target: float, tol: float) -> bool =
+  match o {
+    Some(v) => near(v, target, tol),
+    None => false
+  }
+
+pure func isNoneF(o: Option[float]) -> bool =
+  match o {
+    None => true,
+    Some(_) => false
+  }
+
+pure func coeffsNear(c: BiquadCoeffs, b0: float, b1: float, b2: float, a1: float, a2: float, tol: float) -> bool =
+  near(c.b0, b0, tol) && near(c.b1, b1, tol) && near(c.b2, b2, tol)
+  && near(c.a1, a1, tol) && near(c.a2, a2, tol)
+
+-- Frozen Python reference oracles for convolution, correlation, and FIR filtering
+test "frozen oracle convolve and correlate modes" {
+  let a = fromList([1.0, 2.0, 3.0, 4.0])
+  let b = fromList([0.5, -1.0, 2.0])
+  assert arraysNear(convolve(a, b, Full), fromList([0.5, 0.0, 1.5, 3.0, 2.0, 8.0]), 0, 1.0e-15)
+  assert arraysNear(convolve(a, b, Same), fromList([0.0, 1.5, 3.0, 2.0]), 0, 1.0e-15)
+  assert arraysNear(convolve(a, b, Valid), fromList([1.5, 3.0]), 0, 1.0e-15)
+
+  assert arraysNear(correlate(a, b, Full), fromList([2.0, 3.0, 4.5, 6.0, -2.5, 2.0]), 0, 1.0e-15)
+  assert arraysNear(correlate(a, b, Same), fromList([3.0, 4.5, 6.0, -2.5]), 0, 1.0e-15)
+  assert arraysNear(correlate(a, b, Valid), fromList([4.5, 6.0]), 0, 1.0e-15)
+
+  -- Commutativity of full convolution
+  assert arraysNear(convolve(a, b, Full), convolve(b, a, Full), 0, 1.0e-15)
+
+  -- Empty inputs
+  let empty: Array[float] = fromList([])
+  assert length(convolve(empty, b, Full)) == 0
+  assert length(correlate(a, empty, Same)) == 0
+}
+
+test "frozen oracle filterFir" {
+  let h = fromList([0.25, 0.5, 0.25])
+  let x = fromList([1.0, 2.0, 3.0, 4.0, 5.0])
+  assert arraysNear(filterFir(h, x), fromList([0.25, 1.0, 2.0, 3.0, 4.0]), 0, 1.0e-15)
+  assert arraysNear(filterFir(fromList([]), x), fromList([0.0, 0.0, 0.0, 0.0, 0.0]), 0, 1.0e-15)
+  assert length(filterFir(h, fromList([]))) == 0
+}
+
+-- Frozen Python RBJ Audio EQ Cookbook coefficients and impulse responses
+test "frozen oracle RBJ biquad coefficients, responses, and impulse" {
+  let qBt = 1.0 / sqrt(2.0)
+  let imp = fromList([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+  let lpOk = match lowpassBiquad(1000.0, 48000.0, qBt) {
+    None => false,
+    Some(c) =>
+      isBiquadStable(c)
+      && coeffsNear(c, 0.0039161266605473831, 0.0078322533210947662, 0.0039161266605473831, -1.815341082704568, 0.83100558934675761, 1.0e-12)
+      && optNear(biquadMagnitude(c, 0.0, 48000.0), 1.0, 1.0e-12)
+      && optNear(biquadMagnitude(c, 1000.0, 48000.0), qBt, 1.0e-12)
+      && optNear(biquadMagnitude(c, 24000.0, 48000.0), 0.0, 1.0e-12)
+      && arraysNear(filterBiquad(c, imp), fromList([
+        0.0039161266605473831, 0.014941358933061076, 0.027785466219663317,
+        0.038023745544844945, 0.045936189674716077, 0.051791907223756449
+      ]), 0, 1.0e-12)
+  }
+  assert lpOk
+
+  let hpOk = match highpassBiquad(1000.0, 48000.0, qBt) {
+    None => false,
+    Some(c) =>
+      isBiquadStable(c)
+      && coeffsNear(c, 0.9115866680128315, -1.823173336025663, 0.9115866680128315, -1.815341082704568, 0.83100558934675761, 1.0e-12)
+      && optNear(biquadMagnitude(c, 0.0, 48000.0), 0.0, 1.0e-12)
+      && optNear(biquadMagnitude(c, 1000.0, 48000.0), qBt, 1.0e-12)
+      && optNear(biquadMagnitude(c, 24000.0, 48000.0), 1.0, 1.0e-12)
+      && arraysNear(filterBiquad(c, imp), fromList([
+        0.9115866680128315, -0.16833260713619991, -0.15152804557293048,
+        -0.13518974891097671, -0.11949485234471571, -0.10458047766567231
+      ]), 0, 1.0e-12)
+  }
+  assert hpOk
+
+  let bpOk = match bandpassBiquad(1000.0, 48000.0, 2.0) {
+    None => false,
+    Some(c) =>
+      isBiquadStable(c)
+      && coeffsNear(c, 0.031600378776413744, 0.0, -0.031600378776413744, -1.9202296564369381, 0.93679924244717261, 1.0e-12)
+      && optNear(biquadMagnitude(c, 0.0, 48000.0), 0.0, 1.0e-12)
+      && optNear(biquadMagnitude(c, 1000.0, 48000.0), 1.0, 1.0e-12)
+      && optNear(biquadMagnitude(c, 24000.0, 48000.0), 0.0, 1.0e-12)
+  }
+  assert bpOk
+
+  let ntOk = match notchBiquad(1000.0, 48000.0, 5.0) {
+    None => false,
+    Some(c) =>
+      isBiquadStable(c)
+      && coeffsNear(c, 0.98711555651272187, -1.9573412921733744, 0.98711555651272187, -1.9573412921733744, 0.97423111302544352, 1.0e-12)
+      && optNear(biquadMagnitude(c, 0.0, 48000.0), 1.0, 1.0e-12)
+      && optNear(biquadMagnitude(c, 1000.0, 48000.0), 0.0, 1.0e-11)
+      && optNear(biquadMagnitude(c, 24000.0, 48000.0), 1.0, 1.0e-12)
+  }
+  assert ntOk
+
+  -- Invalid parameter rejection
+  let badSr = match lowpassBiquad(1000.0, 0.0, qBt) { None => true, Some(_) => false }
+  let badFcLo = match highpassBiquad(0.0, 48000.0, qBt) { None => true, Some(_) => false }
+  let badFcHi = match bandpassBiquad(24000.0, 48000.0, 1.0) { None => true, Some(_) => false }
+  let badQ = match notchBiquad(1000.0, 48000.0, -1.0) { None => true, Some(_) => false }
+  assert badSr && badFcLo && badFcHi && badQ
+}
+
+test "frozen oracle signal metrics, normalizePeak, resampleLinear, and dcRemove" {
+  let sig = fromList([1.0, -2.0, 3.0, -4.0, 2.0])
+  assert optNear(rms(sig), 2.6076809620810595, 1.0e-12)
+  assert optNear(peakAmplitude(sig), 4.0, 1.0e-15)
+  assert optNear(peakDb(sig), 12.041199826559248, 1.0e-12)
+  assert optNear(zeroCrossingRate(sig), 1.0, 1.0e-15)
+
+  -- Constant positive signal has ZCR 0 and DC removal yields zeros
+  let c = fromList([5.0, 5.0, 5.0, 5.0])
+  assert optNear(zeroCrossingRate(c), 0.0, 1.0e-15)
+  assert arraysNear(dcRemove(c), fromList([0.0, 0.0, 0.0, 0.0]), 0, 1.0e-15)
+  assert near(sum(dcRemove(sig)), 0.0, 1.0e-14)
+
+  -- Peak normalization
+  let normOk = match normalizePeak(sig, 0.5) {
+    Some(ns) => arraysNear(ns, fromList([0.125, -0.25, 0.375, -0.5, 0.25]), 0, 1.0e-15),
+    None => false
+  }
+  assert normOk
+
+  -- Resample linear
+  let rsOk = match resampleLinear(fromList([0.0, 10.0, 20.0]), 5) {
+    Some(out) => arraysNear(out, fromList([0.0, 5.0, 10.0, 15.0, 20.0]), 0, 1.0e-15),
+    None => false
+  }
+  assert rsOk
+  let rs1 = match resampleLinear(fromList([7.0]), 3) {
+    Some(out) => arraysNear(out, fromList([7.0, 7.0, 7.0]), 0, 1.0e-15),
+    None => false
+  }
+  assert rs1
+  let rsOut1 = match resampleLinear(fromList([7.0, 9.0]), 1) {
+    Some(out) => arraysNear(out, fromList([7.0]), 0, 1.0e-15),
+    None => false
+  }
+  assert rsOut1
+
+  -- Boundary / invalid cases
+  let empty: Array[float] = fromList([])
+  assert isNoneF(rms(empty))
+  assert isNoneF(peakAmplitude(empty))
+  assert isNoneF(peakDb(empty))
+  assert isNoneF(peakDb(fromList([0.0, 0.0])))
+  assert isNoneF(zeroCrossingRate(fromList([1.0])))
+  let badNormZero = match normalizePeak(fromList([0.0, 0.0]), 1.0) { None => true, Some(_) => false }
+  let badNormNeg = match normalizePeak(sig, -1.0) { None => true, Some(_) => false }
+  let badRs = match resampleLinear(sig, 0) { None => true, Some(_) => false }
+  assert badNormZero && badNormNeg && badRs
+}
+
+-- Property: every RBJ lowpass/highpass/bandpass/notch filter with valid (fc, sr, q) is Jury-stable
+pure func propBiquadStableCheck(frac: float) -> bool = {
+  let sr = 48000.0
+  let r = if frac != frac || absFloat(frac) > 100.0 then 0.1 else 0.02 + (absFloat(frac) * 0.004)
+  let fc = sr * (if r >= 0.48 then 0.4 else r)
+  let q = 0.7071067811865476
+  let okLp = match lowpassBiquad(fc, sr, q) { Some(c) => isBiquadStable(c), None => false }
+  let okHp = match highpassBiquad(fc, sr, q) { Some(c) => isBiquadStable(c), None => false }
+  let okBp = match bandpassBiquad(fc, sr, q) { Some(c) => isBiquadStable(c), None => false }
+  let okNt = match notchBiquad(fc, sr, q) { Some(c) => isBiquadStable(c), None => false }
+  okLp && okHp && okBp && okNt
+}
+
+pure func propBiquadStable(frac: float) -> bool
+  properties [forall(frac: float) => propBiquadStableCheck(frac)]
+{
+  propBiquadStableCheck(frac)
+}
+
+-- Property: RMS <= peakAmplitude for any non-empty signal and ZCR is in [0, 1]
+pure func propRmsLePeakAndZcrBoundsCheck(s: float) -> bool = {
+  let v = if s != s || absFloat(s) > 1.0e5 then 1.0 else s
+  let sig = fromList([v, -2.0 * v + 1.0, 0.5 * v, -1.0])
+  let okRms = match (rms(sig), peakAmplitude(sig)) {
+    (Some(r), Some(p)) => r >= 0.0 && r <= p + 1.0e-12,
+    _ => false
+  }
+  let okZcr = match zeroCrossingRate(sig) {
+    Some(z) => z >= 0.0 && z <= 1.0,
+    None => false
+  }
+  okRms && okZcr
+}
+
+pure func propRmsLePeakAndZcrBounds(s: float) -> bool
+  properties [forall(s: float) => propRmsLePeakAndZcrBoundsCheck(s)]
+{
+  propRmsLePeakAndZcrBoundsCheck(s)
+}

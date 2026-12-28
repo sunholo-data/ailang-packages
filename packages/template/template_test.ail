@@ -1,0 +1,151 @@
+module sunholo/template/template_test
+
+import std/map (fromList)
+import std/option (None, Some)
+import std/result (Err, Ok)
+import std/string (contains)
+import ./types (
+  FDefault, FLower, FTrim, FUpper, TBool, TFloat, TInt, TList, TMap, TNull,
+  TStr, formatError, isTruthy, lookupPath, tplTypeName, valueToString
+)
+import ./parser (parse)
+import ./render (applyFilter, escapeHtml, render, renderString)
+
+test "escaped vs raw variables and dotted path lookup" {
+  let ctx = fromList([
+    ("user", TMap(fromList([
+      ("name", TStr("Ada")),
+      ("role", TStr("admin"))
+    ]))),
+    ("html", TStr("<script>alert(\"x\")</script>")),
+    ("count", TInt(42)),
+    ("ratio", TFloat(0.5)),
+    ("ok", TBool(true)),
+    ("empty", TNull)
+  ])
+  let src = "{{user.name}} ({{user.role}}): {{html}} | raw={{{html}}} | {{count}} {{ok}} [{{empty}}] [{{user.missing}}]"
+  assert renderString(src, ctx) == Ok("Ada (admin): &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; | raw=<script>alert(\"x\")</script> | 42 true [] []")
+}
+
+test "sections, inverted sections, and scope fallback" {
+  let ctx = fromList([
+    ("site", TStr("Sunholo")),
+    ("items", TList([
+      TMap(fromList([("name", TStr("a"))])),
+      TMap(fromList([("name", TStr("b"))]))
+    ])),
+    ("none", TList([]))
+  ])
+  let src = "{{#items}}{{name}}@{{site}};{{/items}}{{^items}}EMPTY{{/items}}|{{^none}}NONE{{/none}}"
+  assert renderString(src, ctx) == Ok("a@Sunholo;b@Sunholo;|NONE")
+
+  let scalarCtx = fromList([("items", TList([TStr("x"), TStr("y"), TStr("z")]))])
+  assert renderString("{{#items}}[{{.}}]{{/items}}", scalarCtx) == Ok("[x][y][z]")
+
+  let flagCtx = fromList([("show", TBool(true)), ("hide", TBool(false))])
+  assert renderString("{{#show}}YES{{/show}}{{#hide}}NO{{/hide}}{{^hide}}HIDDEN{{/hide}}", flagCtx) == Ok("YESHIDDEN")
+}
+
+test "if/else conditionals and comments" {
+  let ctx = fromList([
+    ("loggedIn", TBool(true)),
+    ("isAdmin", TBool(false)),
+    ("zero", TInt(0)),
+    ("nonempty", TStr("hi"))
+  ])
+  let src = "{{! ignored }}A:{{#if loggedIn}}yes{{else}}no{{/if}} B:{{#if isAdmin}}adm{{else}}usr{{/if}} C:{{#if zero}}t{{else}}f{{/if}} D:{{#if nonempty}}ok{{/if}}"
+  assert renderString(src, ctx) == Ok("A:yes B:usr C:f D:ok")
+}
+
+test "built-in filters and non-double-escaping escapeHtml" {
+  let ctx = fromList([
+    ("name", TStr("  Ada Lovelace  ")),
+    ("tag", TStr("<b>hi</b>")),
+    ("blank", TStr(""))
+  ])
+  let src = "{{name | trim | upper}}|{{name | trim | lower}}|{{missing | default(\"anon\")}}|{{blank | default(\"n/a\") | upper}}|{{tag | escapeHtml}}|{{{tag | escapeHtml}}}"
+  assert renderString(src, ctx) == Ok("ADA LOVELACE|ada lovelace|anon|N/A|&lt;b&gt;hi&lt;/b&gt;|&lt;b&gt;hi&lt;/b&gt;")
+
+  assert applyFilter(FUpper, "ab") == "AB"
+  assert applyFilter(FLower, "AB") == "ab"
+  assert applyFilter(FTrim, "  hi  ") == "hi"
+  assert applyFilter(FDefault("x"), "") == "x"
+  assert applyFilter(FDefault("x"), "y") == "y"
+}
+
+test "parse errors report 1-based line and col" {
+  assert match parse("ok\n{{unclosed") {
+    Err(e) => e.line == 2 && e.col == 1 && formatError(e) != "",
+    Ok(_) => false
+  }
+  assert match parse("{{#items}}hello") {
+    Err(e) => e.line >= 1 && contains(e.message, "unclosed"),
+    Ok(_) => false
+  }
+  assert match parse("{{#items}}hi{{/other}}") {
+    Err(e) => e.line == 1 && contains(e.message, "mismatched"),
+    Ok(_) => false
+  }
+  assert match parse("{{name | bogus}}") {
+    Err(e) => e.line == 1 && contains(e.message, "unknown filter"),
+    Ok(_) => false
+  }
+  assert match parse("{{else}}") {
+    Err(e) => e.line == 1,
+    Ok(_) => false
+  }
+  assert match parse("{{}}") {
+    Err(e) => e.line == 1,
+    Ok(_) => false
+  }
+}
+
+test "value helpers" {
+  assert tplTypeName(TNull) == "null"
+  assert tplTypeName(TInt(1)) == "int"
+  assert isTruthy(TBool(true)) && (not isTruthy(TBool(false)))
+  assert not isTruthy(TNull)
+  assert not isTruthy(TStr(""))
+  assert not isTruthy(TInt(0))
+  assert isTruthy(TInt(1))
+  assert valueToString(TNull) == ""
+  assert valueToString(TStr("ok")) == "ok"
+  let m = TMap(fromList([("a", TMap(fromList([("b", TInt(7))])))]))
+  assert match lookupPath(m, ["a", "b"]) { Some(TInt(7)) => true, _ => false }
+  assert match lookupPath(m, ["a", "c"]) { None => true, _ => false }
+}
+
+-- Safety property: default {{x}} always escapes HTML angle brackets and quotes
+pure func propDefaultEscapesXss(payload: string) -> bool
+  properties [forall(payload: string) => defaultEscapeCheck(payload)]
+{
+  defaultEscapeCheck(payload)
+}
+
+pure func defaultEscapeCheck(payload: string) -> bool {
+  let ctx = fromList([("x", TStr(payload))])
+  match renderString("{{x}}", ctx) {
+    Ok(out) =>
+      (not contains(out, "<"))
+      && (not contains(out, ">"))
+      && (not contains(out, "\""))
+      && (not contains(out, "'"))
+      && (out == escapeHtml(payload)),
+    Err(_) => false
+  }
+}
+
+-- Safety property: default() filter output is also HTML-escaped in {{...}}
+pure func propEscapeHtmlIdempotent(s: string) -> bool
+  properties [forall(s: string) => escapeIdemCheck(s)]
+{
+  escapeIdemCheck(s)
+}
+
+pure func escapeIdemCheck(s: string) -> bool {
+  let ctx = fromList([("x", TStr(s))])
+  match (renderString("{{x | escapeHtml}}", ctx), renderString("{{{x | escapeHtml}}}", ctx)) {
+    (Ok(a), Ok(b)) => a == b && a == escapeHtml(s),
+    _ => false
+  }
+}

@@ -1,0 +1,405 @@
+module sunholo/semver/semver
+
+import std/list (foldl, length as listLen, reverse)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charCode, chars, compare as strCmp, join, length as strLen, split, startsWith, stringToInt, stripPrefix, substring, trim)
+
+-- Parsed Semantic Version 2.0.0 record.
+export type SemVer = {
+  major: int,
+  minor: int,
+  patch: int,
+  prerelease: [string],
+  build: [string]
+} deriving (Eq)
+
+-- Structured SemVer parse/validation errors.
+export type SemVerError =
+  | InvalidVersion(string)
+  | InvalidRange(string)
+  deriving (Eq)
+
+-- True iff major, minor, and patch are all non-negative.
+export pure func isValid(v: SemVer) -> bool ! {}
+ensures { result == (v.major >= 0 && v.minor >= 0 && v.patch >= 0) }
+{
+  v.major >= 0 && v.minor >= 0 && v.patch >= 0
+}
+
+-- Construct a release SemVer (no prerelease or build) from non-negative components.
+export pure func makeVersion(major: int, minor: int, patch: int) -> Result[SemVer, SemVerError] ! {}
+ensures {
+  (match result { Ok(_) => true, Err(_) => false }) == (major >= 0 && minor >= 0 && patch >= 0)
+}
+{
+  if major < 0 || minor < 0 || patch < 0 then
+    Err(InvalidVersion("version components must be non-negative"))
+  else
+    Ok({ major: major, minor: minor, patch: patch, prerelease: [], build: [] })
+}
+
+func isDigitCode(code: int) -> bool ! {} {
+  code >= 48 && code <= 57
+}
+
+func isIdentCode(code: int) -> bool ! {} {
+  (code >= 48 && code <= 57) ||
+  (code >= 65 && code <= 90) ||
+  (code >= 97 && code <= 122) ||
+  code == 45
+}
+
+func allCharsMatch(cs: [string], pred: (int -> bool)) -> bool ! {} {
+  match cs {
+    [] => true,
+    c :: rest => pred(charCode(c)) && allCharsMatch(rest, pred)
+  }
+}
+
+func isAllDigits(s: string) -> bool ! {} {
+  strLen(s) > 0 && allCharsMatch(chars(s), isDigitCode)
+}
+
+func isValidIdent(s: string) -> bool ! {} {
+  strLen(s) > 0 && allCharsMatch(chars(s), isIdentCode)
+}
+
+func parseNonNegStrict(s: string) -> Option[int] ! {} {
+  if !isAllDigits(s) then None
+  else if strLen(s) > 1 && startsWith(s, "0") then None
+  else stringToInt(s)
+}
+
+func parsePreIdent(s: string) -> bool ! {} {
+  if !isValidIdent(s) then false
+  else if isAllDigits(s) && strLen(s) > 1 && startsWith(s, "0") then false
+  else true
+}
+
+func validateIdents(ids: [string], check: (string -> bool)) -> bool ! {} {
+  match ids {
+    [] => true,
+    x :: rest => check(x) && validateIdents(rest, check)
+  }
+}
+
+func splitFirst(s: string, sep: string) -> (string, Option[string]) ! {} {
+  let n = strLen(s);
+  splitFirstLoop(s, sep, 0, n)
+}
+
+func splitFirstLoop(s: string, sep: string, i: int, n: int) -> (string, Option[string]) ! {} {
+  if i >= n then (s, None)
+  else if substring(s, i, i + 1) == sep then
+    (substring(s, 0, i), Some(substring(s, i + 1, n)))
+  else
+    splitFirstLoop(s, sep, i + 1, n)
+}
+
+-- Strictly parse a SemVer 2.0.0 string (no leading 'v', no leading zeros).
+@allow_empty_ok("absent build metadata or prerelease legitimately yields an empty identifier list")
+export pure func parse(raw: string) -> Result[SemVer, SemVerError] ! {}
+ensures { strLen(raw) != 0 || (match result { Err(_) => true, Ok(_) => false }) }
+{
+  if strLen(raw) == 0 then
+    Err(InvalidVersion("empty version string"))
+  else
+    let (withoutBuild, buildOpt) = splitFirst(raw, "+");
+    let buildResult = match buildOpt {
+      None => Ok([]),
+      Some(b) =>
+        let parts = split(b, ".");
+        if strLen(b) > 0 && validateIdents(parts, isValidIdent) then Ok(parts)
+        else Err(InvalidVersion("invalid build metadata in '${raw}'"))
+    };
+    match buildResult {
+      Err(e) => Err(e),
+      Ok(buildIds) =>
+        let (core, preOpt) = splitFirst(withoutBuild, "-");
+        let preResult = match preOpt {
+          None => Ok([]),
+          Some(p) =>
+            let parts = split(p, ".");
+            if strLen(p) > 0 && validateIdents(parts, parsePreIdent) then Ok(parts)
+            else Err(InvalidVersion("invalid prerelease identifier in '${raw}'"))
+        };
+        match preResult {
+          Err(e) => Err(e),
+          Ok(preIds) =>
+            match split(core, ".") {
+              [mjS, mnS, ptS] =>
+                match (parseNonNegStrict(mjS), parseNonNegStrict(mnS), parseNonNegStrict(ptS)) {
+                  (Some(mj), Some(mn), Some(pt)) =>
+                    Ok({ major: mj, minor: mn, patch: pt, prerelease: preIds, build: buildIds }),
+                  _ => Err(InvalidVersion("invalid numeric core in '${raw}'"))
+                },
+              _ => Err(InvalidVersion("expected MAJOR.MINOR.PATCH in '${raw}'"))
+            }
+        }
+    }
+}
+
+-- Format a SemVer back into canonical SemVer 2.0.0 string notation.
+export pure func format(v: SemVer) -> string ! {}
+ensures { strLen(result) >= 5 }
+{
+  let core = "${show(v.major)}.${show(v.minor)}.${show(v.patch)}";
+  let withPre = match v.prerelease {
+    [] => core,
+    ps => "${core}-${join(".", ps)}"
+  };
+  match v.build {
+    [] => withPre,
+    bs => "${withPre}+${join(".", bs)}"
+  }
+}
+
+func cmpInt(a: int, b: int) -> int ! {}
+ensures { result == -1 || result == 0 || result == 1 }
+{
+  if a < b then -1 else if a > b then 1 else 0
+}
+
+func cmpIdent(a: string, b: string) -> int ! {}
+ensures { result == -1 || result == 0 || result == 1 }
+{
+  let aNum = isAllDigits(a);
+  let bNum = isAllDigits(b);
+  if aNum && bNum then
+    match (stringToInt(a), stringToInt(b)) {
+      (Some(ai), Some(bi)) => cmpInt(ai, bi),
+      _ => strCmp(a, b)
+    }
+  else if aNum then -1
+  else if bNum then 1
+  else strCmp(a, b)
+}
+
+func cmpPreList(xs: [string], ys: [string]) -> int ! {} {
+  match (xs, ys) {
+    ([], []) => 0,
+    ([], _) => -1,
+    (_, []) => 1,
+    (x :: xt, y :: yt) =>
+      let c = cmpIdent(x, y);
+      if c != 0 then c else cmpPreList(xt, yt)
+  }
+}
+
+func cmpPrerelease(a: [string], b: [string]) -> int ! {} {
+  match (a, b) {
+    ([], []) => 0,
+    ([], _) => 1,
+    (_, []) => -1,
+    (_, _) => cmpPreList(a, b)
+  }
+}
+
+-- Compare two SemVer values according to SemVer 2.0.0 §11 precedence rules.
+-- Returns -1 (a < b), 0 (a == b), or 1 (a > b). Build metadata is ignored.
+export pure func compare(a: SemVer, b: SemVer) -> int ! {}
+ensures { result == -1 || result == 0 || result == 1 }
+{
+  let cm = cmpInt(a.major, b.major);
+  if cm != 0 then cm
+  else
+    let cn = cmpInt(a.minor, b.minor);
+    if cn != 0 then cn
+    else
+      let cp = cmpInt(a.patch, b.patch);
+      if cp != 0 then cp
+      else cmpPrerelease(a.prerelease, b.prerelease)
+}
+
+-- Increment major version and reset minor, patch, prerelease, and build.
+export pure func bumpMajor(v: SemVer) -> SemVer ! {}
+requires { v.major >= 0 && v.major < 0x7fffffffffffffff }
+ensures {
+  result.major == v.major + 1 &&
+  result.minor == 0 &&
+  result.patch == 0 &&
+  listLen(result.prerelease) == 0 &&
+  listLen(result.build) == 0
+}
+{
+  { major: v.major + 1, minor: 0, patch: 0, prerelease: [], build: [] }
+}
+
+-- Increment minor version and reset patch, prerelease, and build.
+export pure func bumpMinor(v: SemVer) -> SemVer ! {}
+requires { v.major >= 0 && v.minor >= 0 && v.minor < 0x7fffffffffffffff }
+ensures {
+  result.major == v.major &&
+  result.minor == v.minor + 1 &&
+  result.patch == 0 &&
+  listLen(result.prerelease) == 0 &&
+  listLen(result.build) == 0
+}
+{
+  { major: v.major, minor: v.minor + 1, patch: 0, prerelease: [], build: [] }
+}
+
+-- Increment patch version and clear prerelease and build.
+export pure func bumpPatch(v: SemVer) -> SemVer ! {}
+requires { v.major >= 0 && v.minor >= 0 && v.patch >= 0 && v.patch < 0x7fffffffffffffff }
+ensures {
+  result.major == v.major &&
+  result.minor == v.minor &&
+  result.patch == v.patch + 1 &&
+  listLen(result.prerelease) == 0 &&
+  listLen(result.build) == 0
+}
+{
+  { major: v.major, minor: v.minor, patch: v.patch + 1, prerelease: [], build: [] }
+}
+
+func sameTuple(a: SemVer, b: SemVer) -> bool ! {} {
+  a.major == b.major && a.minor == b.minor && a.patch == b.patch
+}
+
+func matchesOp(op: string, v: SemVer, target: SemVer) -> bool ! {} {
+  let c = compare(v, target);
+  if op == "=" || op == "" then c == 0
+  else if op == ">" then c > 0
+  else if op == ">=" then c >= 0
+  else if op == "<" then c < 0
+  else if op == "<=" then c <= 0
+  else false
+}
+
+func upperForCaret(t: SemVer) -> SemVer ! {} {
+  if t.major > 0 then { major: t.major + 1, minor: 0, patch: 0, prerelease: [], build: [] }
+  else if t.minor > 0 then { major: 0, minor: t.minor + 1, patch: 0, prerelease: [], build: [] }
+  else { major: 0, minor: 0, patch: t.patch + 1, prerelease: [], build: [] }
+}
+
+func upperForTilde(t: SemVer) -> SemVer ! {} {
+  { major: t.major, minor: t.minor + 1, patch: 0, prerelease: [], build: [] }
+}
+
+func preAllowed(v: SemVer, t: SemVer) -> bool ! {} {
+  match v.prerelease {
+    [] => true,
+    _ =>
+      match t.prerelease {
+        [] => false,
+        _ => sameTuple(v, t)
+      }
+  }
+}
+
+func parseLooseTarget(raw: string) -> Result[SemVer, SemVerError] ! {} {
+  let s = stripPrefix(raw, "v");
+  parse(s)
+}
+
+func matchComparator(v: SemVer, rawToken: string) -> bool ! {} {
+  let tok = trim(rawToken);
+  if strLen(tok) == 0 || tok == "*" || tok == "x" || tok == "X" then
+    match v.prerelease { [] => true, _ => false }
+  else if startsWith(tok, ">=") then
+    match parseLooseTarget(stripPrefix(tok, ">=")) {
+      Ok(t) => preAllowed(v, t) && compare(v, t) >= 0,
+      Err(_) => false
+    }
+  else if startsWith(tok, "<=") then
+    match parseLooseTarget(stripPrefix(tok, "<=")) {
+      Ok(t) => preAllowed(v, t) && compare(v, t) <= 0,
+      Err(_) => false
+    }
+  else if startsWith(tok, ">") then
+    match parseLooseTarget(stripPrefix(tok, ">")) {
+      Ok(t) => preAllowed(v, t) && compare(v, t) > 0,
+      Err(_) => false
+    }
+  else if startsWith(tok, "<") then
+    match parseLooseTarget(stripPrefix(tok, "<")) {
+      Ok(t) => preAllowed(v, t) && compare(v, t) < 0,
+      Err(_) => false
+    }
+  else if startsWith(tok, "=") then
+    match parseLooseTarget(stripPrefix(tok, "=")) {
+      Ok(t) => compare(v, t) == 0,
+      Err(_) => false
+    }
+  else if startsWith(tok, "^") then
+    match parseLooseTarget(stripPrefix(tok, "^")) {
+      Ok(t) => preAllowed(v, t) && compare(v, t) >= 0 && compare(v, upperForCaret(t)) < 0,
+      Err(_) => false
+    }
+  else if startsWith(tok, "~") then
+    match parseLooseTarget(stripPrefix(tok, "~")) {
+      Ok(t) => preAllowed(v, t) && compare(v, t) >= 0 && compare(v, upperForTilde(t)) < 0,
+      Err(_) => false
+    }
+  else
+    match parseLooseTarget(tok) {
+      Ok(t) => compare(v, t) == 0,
+      Err(_) => false
+    }
+}
+
+func tokenizeAndGroup(clause: string) -> [string] ! {} {
+  let parts = split(clause, ",");
+  collectNonEmptyTokens(parts, [])
+}
+
+func collectNonEmptyTokens(parts: [string], acc: [string]) -> [string] ! {} {
+  match parts {
+    [] => reverse(acc),
+    p :: rest =>
+      let ws = split(trim(p), " ");
+      let nextAcc = foldl(\a t. let tt = trim(t) in if strLen(tt) == 0 then a else tt :: a, acc, ws);
+      collectNonEmptyTokens(rest, nextAcc)
+  }
+}
+
+func allComparatorsMatch(v: SemVer, comps: [string]) -> bool ! {} {
+  match comps {
+    [] => false,
+    [c] => matchComparator(v, c),
+    c :: rest => matchComparator(v, c) && allComparatorsMatch(v, rest)
+  }
+}
+
+func anyClauseMatches(v: SemVer, clauses: [string]) -> bool ! {} {
+  match clauses {
+    [] => false,
+    cl :: rest =>
+      let comps = tokenizeAndGroup(cl);
+      if allComparatorsMatch(v, comps) then true
+      else anyClauseMatches(v, rest)
+  }
+}
+
+-- True iff version v satisfies a SemVer constraint expression.
+-- Supports =, >, >=, <, <=, ^, ~, *, bare exact versions, comma/space AND, and || OR.
+-- Unparseable comparators evaluate to false.
+export pure func satisfies(v: SemVer, range: string) -> bool ! {}
+ensures { strLen(trim(range)) != 0 || !result }
+{
+  if strLen(trim(range)) == 0 then false
+  else anyClauseMatches(v, split(range, "||"))
+}
+
+func maxSatLoop(vs: [SemVer], range: string, best: Option[SemVer]) -> Option[SemVer] ! {} {
+  match vs {
+    [] => best,
+    v :: rest =>
+      if !satisfies(v, range) then maxSatLoop(rest, range, best)
+      else match best {
+        None => maxSatLoop(rest, range, Some(v)),
+        Some(cur) =>
+          if compare(v, cur) > 0 then maxSatLoop(rest, range, Some(v))
+          else maxSatLoop(rest, range, best)
+      }
+  }
+}
+
+-- Return the highest SemVer in versions that satisfies range, or None if none match.
+export pure func maxSatisfying(versions: [SemVer], range: string) -> Option[SemVer] ! {}
+ensures { listLen(versions) != 0 || (match result { None => true, Some(_) => false }) }
+{
+  maxSatLoop(versions, range, None)
+}

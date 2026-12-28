@@ -1,5 +1,13 @@
 # Changelog — sunholo/duckdb
 
+## 0.3.0
+
+- feature: add pure `sunholo/duckdb/sql` module with safe SQL escaping (`escapeSqlString`, `quoteString`, `quoteIdent`, `formatLiteral`), options records (`CsvOptions`, `defaultCsvOptions`, `ParquetOptions`, `defaultParquetOptions`), and CSV/Parquet SQL builders (`buildCopyToCsvSql`, `buildCopyFromCsvSql`, `buildReadCsvSql`, `buildCreateTableFromCsvSql`, `buildCopyToParquetSql`, `buildReadParquetSql`, `buildCreateTableFromParquetSql`).
+- feature: add pure `sunholo/duckdb/decode` module with typed row decoding helpers (`rowString`, `rowInt`, `rowFloat`, `rowBool`, plus optional `*Opt` variants and `formatDecodeError`) returning structured `Result[_, DecodeError]`.
+- feature: add `SqlLiteral` and `DecodeError` ADTs to `sunholo/duckdb/types`.
+- feature: add `exportCsv`, `importCsv`, `exportParquet`, and `importParquet` wrappers in `sunholo/duckdb/schema`, and route `tableExists`, `limitsPrelude`, and `tryStrptimeChain` string literals through `quoteString`.
+- quality: add contracts on all exported functions, pure unit tests (`sql_test.ail`, `decode_test.ail`) that run without a live `duckdb` CLI, and offline `_smoke.ail`.
+
 ## 0.2.1
 
 Fixes 0.2.0, which made writes read-only too.

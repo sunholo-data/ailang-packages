@@ -1,0 +1,116 @@
+-- Pure XSS-safe template renderer with HTML escaping by default and built-in filters.
+module sunholo/template/render
+
+import std/list (map as listMap)
+import std/option (None, Option, Some)
+import std/result (Err, Ok, Result)
+import std/string (concat as strConcat, length, replaceMany, toLower, toUpper, trim)
+import ./parser (parse)
+import ./types (
+  FDefault, FEscapeHtml, FLower, FTrim, FUpper, NIf, NInverted, NLit, NSection,
+  NVar, TList, TMap, TNull, Template, TplError, TplFilter, TplNode, TplValue,
+  isTruthy, lookupPath, valueToString
+)
+
+-- Escape HTML special characters (&, <, >, ", ') in a single pass.
+export pure func escapeHtml(s: string) -> string
+  ensures { (s == "") == (result == "") }
+{
+  replaceMany(s, [
+    ("&", "&amp;"),
+    ("<", "&lt;"),
+    (">", "&gt;"),
+    ("\"", "&quot;"),
+    ("'", "&#39;")
+  ])
+}
+
+-- Apply a single built-in template filter to a string value.
+export pure func applyFilter(f: TplFilter, s: string) -> string
+  ensures { match f { FDefault(d) => (s == "" && result == d) || (s != "" && result == s), _ => true } }
+{
+  match f {
+    FUpper => toUpper(s),
+    FLower => toLower(s),
+    FTrim => trim(s),
+    FDefault(d) => if s == "" then d else s,
+    FEscapeHtml => escapeHtml(s)
+  }
+}
+
+pure func applyFilters(filters: [TplFilter], s: string, alreadyEscaped: bool) -> (string, bool) =
+  match filters {
+    [] => (s, alreadyEscaped),
+    f :: rest => match f {
+      FEscapeHtml =>
+        if alreadyEscaped then applyFilters(rest, s, true)
+        else applyFilters(rest, escapeHtml(s), true),
+      FDefault(d) =>
+        if s == "" then applyFilters(rest, d, false)
+        else applyFilters(rest, s, alreadyEscaped),
+      _ => applyFilters(rest, applyFilter(f, s), alreadyEscaped)
+    }
+  }
+
+pure func resolveStack(stack: [TplValue], path: [string]) -> Option[TplValue] =
+  match stack {
+    [] => None,
+    top :: rest => match lookupPath(top, path) {
+      Some(v) => Some(v),
+      None => resolveStack(rest, path)
+    }
+  }
+
+pure func renderNodes(nodes: [TplNode], stack: [TplValue]) -> string =
+  strConcat(listMap(\n. renderNode(n, stack), nodes))
+
+pure func renderNode(node: TplNode, stack: [TplValue]) -> string =
+  match node {
+    NLit(s) => s,
+    NVar(path, filters, isRaw) => {
+      let base = match resolveStack(stack, path) {
+        Some(v) => valueToString(v),
+        None => ""
+      }
+      let (val, escaped) = applyFilters(filters, base, false)
+      if isRaw || escaped then val else escapeHtml(val)
+    },
+    NSection(path, body) => match resolveStack(stack, path) {
+      None => "",
+      Some(TList(items)) => strConcat(listMap(\item. renderNodes(body, item :: stack), items)),
+      Some(TMap(m)) => renderNodes(body, TMap(m) :: stack),
+      Some(v) => if isTruthy(v) then renderNodes(body, stack) else ""
+    },
+    NInverted(path, body) => match resolveStack(stack, path) {
+      None => renderNodes(body, stack),
+      Some(v) => if isTruthy(v) then "" else renderNodes(body, stack)
+    },
+    NIf(path, thenBody, elseBody) => match resolveStack(stack, path) {
+      Some(v) => if isTruthy(v) then renderNodes(thenBody, stack) else renderNodes(elseBody, stack),
+      None => renderNodes(elseBody, stack)
+    }
+  }
+
+-- Render a compiled Template against an arbitrary root TplValue context.
+export pure func renderValue(tpl: Template, ctx: TplValue) -> string
+  ensures { match tpl.nodes { [] => result == "", _ => true } }
+{
+  renderNodes(tpl.nodes, [ctx])
+}
+
+-- Render a compiled Template against a string-keyed context map.
+export pure func render(tpl: Template, ctx: Map[string, TplValue]) -> string
+  ensures { match tpl.nodes { [] => result == "", _ => true } }
+{
+  renderValue(tpl, TMap(ctx))
+}
+
+-- Convenience helper: parse and render a template string against a context map.
+export pure func renderString(src: string, ctx: Map[string, TplValue]) -> Result[string, TplError]
+  ensures { match result { Ok(s) => src != "" || s == "", Err(e) => e.line >= 1 && e.col >= 1 } }
+{
+  match parse(src) {
+    Err(e) => Err(e),
+    Ok(tpl) => Ok(render(tpl, ctx))
+  }
+}

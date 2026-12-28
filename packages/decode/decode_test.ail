@@ -1,0 +1,133 @@
+module sunholo/decode/decode_test
+
+import std/json (Json, decode as parseJson, jo, kv, js, jint, jnum, jb, ja, jn)
+import std/list (length as listLength)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (contains)
+import ./decode (
+  DecodeError, makeError, prefixErrors, formatError, formatErrors,
+  decodeString, decodeInt, decodeExactInt, decodeFloat, decodeBool, decodeNull, decodeEnum,
+  field, optionalField, fieldWithDefault, atIndex, listOf,
+  mapResult, andThen, oneOf, atPath,
+  combine2, combine3, combine4,
+  inRangeInt, inRangeFloat, minLen, maxLen, nonEmpty, oneOfStrings
+)
+
+test "primitive decoders handle matching and mismatched types" {
+  decodeString(js("hi")) == Ok("hi") &&
+  decodeInt(jint(42)) == Ok(42) &&
+  decodeInt(jnum(7.0)) == Ok(7) &&
+  decodeFloat(jnum(2.5)) == Ok(2.5) &&
+  decodeFloat(jint(3)) == Ok(3.0) &&
+  decodeBool(jb(true)) == Ok(true) &&
+  (match decodeNull(jn(())) { Ok(_) => true, Err(_) => false }) &&
+  decodeEnum(["a", "b"], js("b")) == Ok("b") &&
+  match decodeString(jint(1)) { Err([e]) => e.expected == "string" && e.actual == "int", _ => false } &&
+  match decodeInt(jnum(1.5)) { Err([_]) => true, _ => false } &&
+  match decodeEnum(["a", "b"], js("c")) { Err([_]) => true, _ => false }
+}
+
+test "decodeExactInt accepts JInt beyond 2^53 and rejects precision-loss floats" {
+  let bigExact = decodeExactInt(jint(9007199254740993))
+  let safeFloat = decodeExactInt(jnum(9007199254740991.0))
+  let unsafeFloat = decodeExactInt(jnum(9007199254740992.0))
+  let fracFloat = decodeExactInt(jnum(42.25))
+  bigExact == Ok(9007199254740993) &&
+  safeFloat == Ok(9007199254740991) &&
+  match unsafeFloat { Err([e]) => contains(e.actual, "precision loss"), _ => false } &&
+  match fracFloat { Err([_]) => true, _ => false }
+}
+
+test "field, optionalField, fieldWithDefault, atIndex, and atPath" {
+  let doc = jo([
+    kv("user", jo([kv("name", js("Ada")), kv("age", jint(36)), kv("nick", jn(()))])),
+    kv("scores", ja([jint(10), jint(20)]))
+  ])
+  field("user", \u. field("name", decodeString, u), doc) == Ok("Ada") &&
+  field("user", \u. optionalField("nick", decodeString, u), doc) == Ok(None) &&
+  field("user", \u. optionalField("missing", decodeString, u), doc) == Ok(None) &&
+  field("user", \u. fieldWithDefault("role", "member", decodeString, u), doc) == Ok("member") &&
+  field("scores", \s. atIndex(1, decodeInt, s), doc) == Ok(20) &&
+  atPath(["user", "age"], decodeInt, doc) == Ok(36) &&
+  match field("user", \u. field("missing", decodeInt, u), doc) {
+    Err([e]) => e.path == "user.missing",
+    _ => false
+  } &&
+  match field("scores", \s. atIndex(5, decodeInt, s), doc) {
+    Err([e]) => e.path == "scores[5]",
+    _ => false
+  }
+}
+
+test "listOf accumulates ALL element errors with index paths" {
+  let arr = ja([jint(1), js("bad1"), jint(3), jb(false)])
+  match listOf(decodeInt, arr) {
+    Err(errs) => listLength(errs) == 2 &&
+      match errs {
+        [e1, e2] => e1.path == "[1]" && e2.path == "[3]",
+        _ => false
+      },
+    Ok(_) => false
+  }
+}
+
+test "combine2, combine3, combine4 accumulate ALL errors" {
+  let bad = jo([kv("a", jint(1)), kv("b", js("x")), kv("c", jb(true)), kv("d", jn(()))])
+  let r2 = combine2(field("b", decodeInt, bad), field("c", decodeString, bad), \x y. (x, y))
+  let r3 = combine3(field("a", decodeInt, bad), field("b", decodeInt, bad), field("c", decodeInt, bad), \x y z. x + y + z)
+  let r4 = combine4(field("a", decodeString, bad), field("b", decodeInt, bad), field("c", decodeInt, bad), field("d", decodeInt, bad), \a b c d. "${a}${show(b + c + d)}")
+  let ok4 = combine4(field("a", decodeInt, bad), field("b", decodeString, bad), field("c", decodeBool, bad), field("d", decodeNull, bad), \a b c _u. "${b}:${show(a)}:${show(c)}")
+  match r2 { Err(es) => listLength(es) == 2, _ => false } &&
+  match r3 { Err(es) => listLength(es) == 2, _ => false } &&
+  match r4 { Err(es) => listLength(es) == 4, _ => false } &&
+  ok4 == Ok("x:1:true")
+}
+
+test "oneOf, mapResult, andThen, and validators" {
+  let asStrOrInt = \j. oneOf([decodeString, \x. mapResult(show, decodeInt(x))], j)
+  let t1 = asStrOrInt(jint(9)) == Ok("9")
+  let t2 = asStrOrInt(js("ok")) == Ok("ok")
+  let t3 = andThen(\n. inRangeInt(1, 10, n), decodeInt(jint(5))) == Ok(5)
+  let t4 = match andThen(\n. inRangeInt(1, 10, n), decodeInt(jint(11))) { Err([_]) => true, _ => false }
+  let t5 = inRangeFloat(0.0, 1.0, 0.5) == Ok(0.5) && match inRangeFloat(0.0, 1.0, 1.5) { Err([_]) => true, _ => false }
+  let t6 = minLen(2, "ab") == Ok("ab") && maxLen(3, "abc") == Ok("abc") && nonEmpty(" hi ") == Ok(" hi ")
+  let t7 = match nonEmpty("   ") { Err([_]) => true, _ => false }
+  let t8 = oneOfStrings(["red", "blue"], "red") == Ok("red")
+  t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8
+}
+
+test "formatErrors produces readable output and empty for no errors" {
+  let e = makeError("user.age", "int", "string", "bad type")
+  formatErrors([]) == "" &&
+  contains(formatError(e), "user.age") &&
+  contains(formatError(e), "expected int") &&
+  contains(formatErrors(prefixErrors("req", [e])), "req.user.age")
+}
+
+test "end-to-end JSON decode oracle with precision-preserving std/json.decode" {
+  match parseJson("{\"id\": 9007199254740993, \"name\": \"Ada\", \"score\": 9.5}") {
+    Err(_) => false,
+    Ok(j) =>
+      combine3(
+        field("id", decodeExactInt, j),
+        field("name", \v. andThen(nonEmpty, decodeString(v)), j),
+        field("score", \v. andThen(\x. inRangeFloat(0.0, 10.0, x), decodeFloat(v)), j),
+        \id name score. (id, name, score)
+      ) == Ok((9007199254740993, "Ada", 9.5))
+  }
+}
+
+property "inRangeInt accepts iff within bounds" {
+  forall(n: int) => match inRangeInt(-10, 10, n) {
+    Ok(v) => v == n && n >= -10 && n <= 10,
+    Err(es) => (n < -10 || n > 10) && listLength(es) == 1
+  }
+}
+
+property "combine2 accumulates errors from both failing sides" {
+  forall(n: int) => match combine2(inRangeInt(0, 5, -1 - (if n < 0 then 0 - n else n)), minLen(10, "x"), \a b. "${show(a)}${b}") {
+    Err(es) => listLength(es) == 2,
+    Ok(_) => false
+  }
+}

@@ -1,0 +1,303 @@
+module sunholo/uri/uri
+
+import std/list (filter, foldl, length as listLen, map as listMap, reverse)
+import std/map (lookup)
+import std/net (parseQuery, parseUrl, urlEncode)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (chars, contains, endsWith, join, length as strLen, split, startsWith, substring)
+
+-- Order-preserving query parameter pair.
+export type QueryParam = { name: string, value: string } deriving (Eq)
+
+-- Parsed URI with decoded query pairs.
+export type Uri = {
+  scheme: string,
+  host: string,
+  port: string,
+  path: string,
+  query: [QueryParam],
+  fragment: string
+} deriving (Eq)
+
+-- Structured URI parse/resolution error.
+export type UriError =
+  | InvalidUri(string)
+  deriving (Eq)
+
+-- Parse an RFC 3986 URI string using std/net.parseUrl and std/net.parseQuery.
+export pure func parse(raw: string) -> Result[Uri, UriError] ! {}
+ensures { strLen(raw) != 0 || (match result { Err(_) => true, Ok(_) => false }) }
+{
+  if strLen(raw) == 0 then
+    Err(InvalidUri("empty URI"))
+  else match parseUrl(raw) {
+    Err(msg) => Err(InvalidUri(msg)),
+    Ok(u) =>
+      let qp = if strLen(u.query) == 0 then [] else parseQuery(u.query);
+      Ok({
+        scheme: u.scheme,
+        host: u.host,
+        port: u.port,
+        path: u.path,
+        query: qp,
+        fragment: u.fragment
+      })
+  }
+}
+
+func formatAuthority(host: string, port: string) -> string ! {} {
+  let bracketed = if contains(host, ":") && !startsWith(host, "[") then "[${host}]" else host;
+  if strLen(port) == 0 then bracketed else "${bracketed}:${port}"
+}
+
+func formatQueryPairs(params: [QueryParam]) -> string ! {} {
+  join("&", listMap(\p. "${urlEncode(p.name)}=${urlEncode(p.value)}", params))
+}
+
+-- Format a Uri back into a canonical RFC 3986 string.
+export pure func format(u: Uri) -> string ! {}
+ensures {
+  strLen(u.host) == 0 || contains(result, u.host)
+}
+{
+  let prefix =
+    if strLen(u.scheme) > 0 && strLen(u.host) > 0 then "${u.scheme}://${formatAuthority(u.host, u.port)}"
+    else if strLen(u.scheme) > 0 then "${u.scheme}:"
+    else if strLen(u.host) > 0 then "//${formatAuthority(u.host, u.port)}"
+    else "";
+  let q = match u.query {
+    [] => "",
+    ps => "?${formatQueryPairs(ps)}"
+  };
+  let f = if strLen(u.fragment) == 0 then "" else "#${u.fragment}";
+  "${prefix}${u.path}${q}${f}"
+}
+
+func popStack(stack: [string]) -> [string] ! {} {
+  match stack {
+    [] => [],
+    _ :: rest => rest
+  }
+}
+
+func resolveSegments(segs: [string], stack: [string]) -> [string] ! {} {
+  match segs {
+    [] => reverse(stack),
+    "." :: rest => resolveSegments(rest, stack),
+    ".." :: rest => resolveSegments(rest, popStack(stack)),
+    "" :: rest => resolveSegments(rest, stack),
+    s :: rest => resolveSegments(rest, s :: stack)
+  }
+}
+
+-- Normalize "." and ".." path segments per RFC 3986 §5.2.4.
+export pure func normalizeDotSegments(path: string) -> string ! {}
+ensures {
+  !startsWith(path, "/") || startsWith(result, "/")
+}
+{
+  if strLen(path) == 0 then ""
+  else
+    let abs = startsWith(path, "/");
+    let trailSlash = endsWith(path, "/") || endsWith(path, "/.") || endsWith(path, "/..") || path == "." || path == "..";
+    let resolved = resolveSegments(split(path, "/"), []);
+    let body = join("/", resolved);
+    let withLead = if abs then "/${body}" else body;
+    if trailSlash && !endsWith(withLead, "/") && strLen(withLead) > 0 then "${withLead}/"
+    else if trailSlash && strLen(withLead) == 0 then "/"
+    else withLead
+}
+
+-- Join a base path and a segment cleanly with a single "/" separator and dot normalization.
+export pure func joinPath(base: string, seg: string) -> string ! {}
+ensures {
+  strLen(seg) == 0 || !startsWith(seg, "/") || result == normalizeDotSegments(seg)
+}
+{
+  if strLen(seg) == 0 then normalizeDotSegments(base)
+  else if startsWith(seg, "/") then normalizeDotSegments(seg)
+  else if strLen(base) == 0 then normalizeDotSegments(seg)
+  else if endsWith(base, "/") then normalizeDotSegments("${base}${seg}")
+  else normalizeDotSegments("${base}/${seg}")
+}
+
+func dirnamePath(path: string) -> string ! {} {
+  let n = strLen(path);
+  lastSlashPrefix(path, n - 1)
+}
+
+func lastSlashPrefix(path: string, i: int) -> string ! {} {
+  if i < 0 then ""
+  else if substring(path, i, i + 1) == "/" then substring(path, 0, i + 1)
+  else lastSlashPrefix(path, i - 1)
+}
+
+-- Resolve a relative or absolute URI reference against base (RFC 3986 §5.2.2).
+export pure func resolveRelative(base: Uri, ref: string) -> Result[Uri, UriError] ! {}
+ensures { strLen(ref) != 0 || (match result { Ok(_) => true, Err(_) => false }) }
+{
+  if strLen(ref) == 0 then Ok(base)
+  else match parse(ref) {
+    Err(e) => Err(e),
+    Ok(r) =>
+      if strLen(r.scheme) > 0 then
+        Ok({ r | path: normalizeDotSegments(r.path) })
+      else if strLen(r.host) > 0 then
+        Ok({ r | scheme: base.scheme, path: normalizeDotSegments(r.path) })
+      else if strLen(r.path) == 0 then
+        match r.query {
+          [] =>
+            if contains(ref, "?") then
+              Ok({ base | query: [], fragment: r.fragment })
+            else
+              Ok({ base | fragment: r.fragment }),
+          qs => Ok({ base | query: qs, fragment: r.fragment })
+        }
+      else
+        let merged =
+          if startsWith(r.path, "/") then normalizeDotSegments(r.path)
+          else if strLen(base.host) > 0 && strLen(base.path) == 0 then normalizeDotSegments("/${r.path}")
+          else normalizeDotSegments("${dirnamePath(base.path)}${r.path}");
+        Ok({
+          scheme: base.scheme,
+          host: base.host,
+          port: base.port,
+          path: merged,
+          query: r.query,
+          fragment: r.fragment
+        })
+  }
+}
+
+-- Set or replace a single query parameter, preserving order of other parameters.
+export pure func withQuery(u: Uri, key: string, value: string) -> Uri ! {}
+ensures { listLen(result.query) >= 1 }
+{
+  let kept = filter(\p. p.name != key, u.query);
+  { u | query: kept ++ [{ name: key, value: value }] }
+}
+
+-- Apply multiple query parameters sequentially.
+export pure func withQueryParams(u: Uri, params: [QueryParam]) -> Uri ! {}
+ensures { listLen(params) != 0 || result.query == u.query }
+{
+  foldl(\acc p. withQuery(acc, p.name, p.value), u, params)
+}
+
+-- Remove all query parameters matching key.
+export pure func removeQuery(u: Uri, key: string) -> Uri ! {}
+ensures { listLen(result.query) <= listLen(u.query) }
+{
+  { u | query: filter(\p. p.name != key, u.query) }
+}
+
+-- Clear the fragment component of a URI.
+export pure func withoutFragment(u: Uri) -> Uri ! {}
+ensures {
+  result.fragment == "" &&
+  result.scheme == u.scheme &&
+  result.host == u.host &&
+  result.port == u.port &&
+  result.path == u.path &&
+  result.query == u.query
+}
+{
+  { u | fragment: "" }
+}
+
+-- RFC 6570 Level 1-3 URI template expansion
+
+func isReservedOrUnreserved(c: string) -> bool ! {} {
+  contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=", c)
+}
+
+func encodeReserved(s: string) -> string ! {} {
+  join("", listMap(\c. if isReservedOrUnreserved(c) then c else urlEncode(c), chars(s)))
+}
+
+func encodeForOp(op: string, val: string) -> string ! {} {
+  if op == "+" || op == "#" then encodeReserved(val)
+  else urlEncode(val)
+}
+
+func opPrefix(op: string) -> string ! {} {
+  if op == "+" then ""
+  else op
+}
+
+func opSep(op: string) -> string ! {} {
+  if op == "." then "."
+  else if op == "/" then "/"
+  else if op == ";" then ";"
+  else if op == "?" || op == "&" then "&"
+  else ","
+}
+
+func isNamedOp(op: string) -> bool ! {} {
+  op == ";" || op == "?" || op == "&"
+}
+
+func expandVars(op: string, varNames: [string], vars: Map[string, string], acc: [string]) -> [string] ! {} {
+  match varNames {
+    [] => reverse(acc),
+    rawName :: rest =>
+      let name = rawName;
+      match lookup(vars, name) {
+        None => expandVars(op, rest, vars, acc),
+        Some(val) =>
+          let enc = encodeForOp(op, val);
+          let piece =
+            if isNamedOp(op) then
+              if op == ";" && strLen(val) == 0 then name
+              else "${name}=${enc}"
+            else enc;
+          expandVars(op, rest, vars, piece :: acc)
+      }
+  }
+}
+
+func expandExpr(expr: string, vars: Map[string, string]) -> string ! {} {
+  if strLen(expr) == 0 then ""
+  else
+    let first = substring(expr, 0, 1);
+    let hasOp = first == "+" || first == "#" || first == "." || first == "/" || first == ";" || first == "?" || first == "&";
+    let op = if hasOp then first else "";
+    let body = if hasOp then substring(expr, 1, strLen(expr)) else expr;
+    let expanded = expandVars(op, split(body, ","), vars, []);
+    match expanded {
+      [] => "",
+      parts => "${opPrefix(op)}${join(opSep(op), parts)}"
+    }
+}
+
+func findCloseBrace(s: string, i: int, n: int) -> int ! {} {
+  if i >= n then -1
+  else if substring(s, i, i + 1) == "}" then i
+  else findCloseBrace(s, i + 1, n)
+}
+
+func expandLoop(tmpl: string, i: int, n: int, vars: Map[string, string], acc: [string]) -> string ! {} {
+  if i >= n then join("", reverse(acc))
+  else
+    let ch = substring(tmpl, i, i + 1);
+    if ch == "{" then
+      let closeIdx = findCloseBrace(tmpl, i + 1, n);
+      if closeIdx < 0 then
+        join("", reverse(substring(tmpl, i, n) :: acc))
+      else
+        let expr = substring(tmpl, i + 1, closeIdx);
+        expandLoop(tmpl, closeIdx + 1, n, vars, expandExpr(expr, vars) :: acc)
+    else
+      expandLoop(tmpl, i + 1, n, vars, ch :: acc)
+}
+
+-- Expand an RFC 6570 Level 1-3 URI template against string variables.
+-- Supports simple {var}, reserved {+var}, fragment {#var}, label {.var},
+-- path segment {/var}, matrix {;var}, query {?a,b}, and continuation {&a,b}.
+export pure func expandTemplate(tmpl: string, vars: Map[string, string]) -> string ! {}
+ensures { strLen(tmpl) != 0 || strLen(result) == 0 }
+{
+  if strLen(tmpl) == 0 then ""
+  else expandLoop(tmpl, 0, strLen(tmpl), vars, [])
+}

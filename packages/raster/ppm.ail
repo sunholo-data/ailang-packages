@@ -1,0 +1,152 @@
+-- Pure binary PPM (P6) image encoder and decoder.
+module sunholo/raster/ppm
+
+import std/array as Array
+import std/bytes as Bytes
+import std/list (reverse)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import ./types (Image, RasterError, InvalidDimensions, InvalidSignature, InvalidHeader, UnsupportedFormat, TruncatedData, TrailingBytes, clampByte)
+
+pure func collectRgbBytes(rgba: Array[int], idx: int, total: int, acc: [int]) -> [int] ! {} =
+  if idx >= total then reverse(acc)
+  else {
+    let r = clampByte(Array.get(rgba, idx));
+    let g = clampByte(Array.get(rgba, idx + 1));
+    let b = clampByte(Array.get(rgba, idx + 2));
+    collectRgbBytes(rgba, idx + 4, total, b :: g :: r :: acc)
+  }
+
+export pure func encodePpm(img: Image) -> Result[bytes, RasterError] ! {}
+ensures { match result { Ok(b) => Bytes.length(b) > img.width * img.height * 3, Err(_) => true } }
+{
+  if img.width <= 0 || img.height <= 0 then Err(InvalidDimensions(img.width, img.height))
+  else if Array.length(img.rgba) != img.width * img.height * 4 then
+    Err(InvalidHeader("rgba buffer length does not match width*height*4"))
+  else {
+    let hdr = Bytes.fromString("P6\n${show(img.width)} ${show(img.height)}\n255\n");
+    let body = Bytes.fromInts(collectRgbBytes(img.rgba, 0, img.width * img.height * 4, []));
+    Ok(Bytes.concat(hdr, body))
+  }
+}
+
+pure func isWs(b: int) -> bool ! {} =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+pure func skipToNewline(data: bytes, pos: int, len: int) -> int ! {} =
+  if pos >= len then pos
+  else
+    match Bytes.byteAt(data, pos) {
+      Some(10) => pos + 1,
+      Some(_) => skipToNewline(data, pos + 1, len),
+      None => pos
+    }
+
+pure func skipWsAndComments(data: bytes, pos: int, len: int) -> int ! {} =
+  if pos >= len then pos
+  else
+    match Bytes.byteAt(data, pos) {
+      Some(35) => skipWsAndComments(data, skipToNewline(data, pos + 1, len), len),
+      Some(b) => if isWs(b) then skipWsAndComments(data, pos + 1, len) else pos,
+      None => pos
+    }
+
+pure func readTokenLoop(data: bytes, pos: int, len: int, acc: [int]) -> Result[([int], int), RasterError] ! {} =
+  if pos >= len then
+    match acc {
+      [] => Err(TruncatedData("unexpected EOF in PPM header")),
+      _ => Ok((reverse(acc), pos))
+    }
+  else
+    match Bytes.byteAt(data, pos) {
+      Some(b) =>
+        if isWs(b) || b == 35 then
+          match acc {
+            [] => Err(InvalidHeader("expected PPM token")),
+            _ => Ok((reverse(acc), pos))
+          }
+        else readTokenLoop(data, pos + 1, len, b :: acc),
+      None => Err(TruncatedData("unexpected EOF in PPM header"))
+    }
+
+pure func nextToken(data: bytes, pos: int, len: int) -> Result[(string, int), RasterError] ! {} = {
+  let start = skipWsAndComments(data, pos, len);
+  match readTokenLoop(data, start, len, []) {
+    Ok((tokBytes, nextPos)) => Ok((Bytes.toString(Bytes.fromInts(tokBytes)), nextPos)),
+    Err(e) => Err(e)
+  }
+}
+
+pure func parseDigits(xs: [int], acc: int) -> Result[int, RasterError] ! {} =
+  match xs {
+    [] => Ok(acc),
+    b :: rest =>
+      if b >= 48 && b <= 57 then parseDigits(rest, acc * 10 + (b - 48))
+      else Err(InvalidHeader("non-digit character in PPM numeric header field"))
+  }
+
+pure func parsePosInt(tok: string) -> Result[int, RasterError] ! {} = {
+  let bs = Bytes.toInts(Bytes.fromString(tok));
+  match bs {
+    [] => Err(InvalidHeader("empty integer token in PPM header")),
+    _ => parseDigits(bs, 0)
+  }
+}
+
+pure func expandRgbToRgba(rgb: [int], acc: [int]) -> [int] ! {} =
+  match rgb {
+    [] => reverse(acc),
+    r :: g :: b :: rest => expandRgbToRgba(rest, 255 :: b :: g :: r :: acc),
+    _ => reverse(acc)
+  }
+
+export pure func decodePpm(data: bytes) -> Result[Image, RasterError] ! {}
+ensures { match result { Ok(img) => img.width > 0 && img.height > 0 && Array.length(img.rgba) == img.width * img.height * 4, Err(_) => true } }
+{
+  let len = Bytes.length(data);
+  if len < 2 then Err(InvalidSignature)
+  else
+    match nextToken(data, 0, len) {
+      Err(_) => Err(InvalidSignature),
+      Ok((magic, p1)) =>
+        if magic != "P6" then Err(InvalidSignature)
+        else
+          match nextToken(data, p1, len) {
+            Err(e) => Err(e),
+            Ok((wTok, p2)) =>
+              match nextToken(data, p2, len) {
+                Err(e) => Err(e),
+                Ok((hTok, p3)) =>
+                  match nextToken(data, p3, len) {
+                    Err(e) => Err(e),
+                    Ok((mTok, p4)) =>
+                      match (parsePosInt(wTok), parsePosInt(hTok), parsePosInt(mTok)) {
+                        (Ok(w), Ok(h), Ok(maxval)) =>
+                          if w <= 0 || h <= 0 then Err(InvalidDimensions(w, h))
+                          else if maxval != 255 then Err(UnsupportedFormat("PPM maxval must be 255, got ${show(maxval)}"))
+                          else {
+                            -- Exactly one whitespace byte separates maxval from binary raster data
+                            let rasterStart = p4 + 1;
+                            let expected = w * h * 3;
+                            if rasterStart > len then Err(TruncatedData("missing PPM pixel data"))
+                            else {
+                              let rem = len - rasterStart;
+                              if rem < expected then Err(TruncatedData("expected ${show(expected)} RGB bytes, got ${show(rem)}"))
+                              else if rem > expected then Err(TrailingBytes(rem - expected))
+                              else
+                                match Bytes.sliceLen(data, rasterStart, expected) {
+                                  Some(rgbBytes) =>
+                                    Ok({ width: w, height: h, rgba: Array.fromList(expandRgbToRgba(Bytes.toInts(rgbBytes), [])) }),
+                                  None => Err(TruncatedData("failed to slice PPM pixel data"))
+                                }
+                            }
+                          },
+                        (Err(e), _, _) => Err(e),
+                        (_, Err(e), _) => Err(e),
+                        (_, _, Err(e)) => Err(e)
+                      }
+                  }
+              }
+          }
+    }
+}

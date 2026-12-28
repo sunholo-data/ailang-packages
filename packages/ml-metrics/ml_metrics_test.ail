@@ -1,0 +1,217 @@
+module sunholo/ml_metrics/ml_metrics_test
+
+import std/array (fromList)
+import std/math (absFloat)
+import std/option (None, Option, Some)
+import ./classification (ConfusionMatrix, accuracy, clampCorr, clampUnit, cmTotal, confusionMatrix, confusionMatrixAt, f1Score, fBetaScore, mcc, precision, recall, specificity)
+import ./ranking (brierScore, logLoss, prAuc, rocAuc)
+import ./regression (huberLoss, mae, mape, mse, r2, rmse)
+
+pure func approx(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+pure func isSomeNear(o: Option[float], target: float, tol: float) -> bool =
+  match o {
+    Some(v) => approx(v, target, tol),
+    None => false
+  }
+
+pure func isNoneF(o: Option[float]) -> bool =
+  match o {
+    None => true,
+    Some(_) => false
+  }
+
+-- Frozen Python 3 oracle tests (exact sklearn.metrics formulas)
+test "frozen oracle classification metrics" {
+  let yt = fromList([true, true, false, true, false, false, true, false, true, false])
+  let yp = fromList([true, false, false, true, true, false, true, false, true, true])
+  let ok = match confusionMatrix(yt, yp) {
+    None => false,
+    Some(cm) =>
+      cm.tp == 4 && cm.fp == 2 && cm.tn == 3 && cm.fn == 1 && cmTotal(cm) == 10
+      && isSomeNear(accuracy(cm), 0.7, 1.0e-15)
+      && isSomeNear(precision(cm), 0.6666666666666666, 1.0e-15)
+      && isSomeNear(recall(cm), 0.8, 1.0e-15)
+      && isSomeNear(specificity(cm), 0.6, 1.0e-15)
+      && isSomeNear(f1Score(cm), 0.7272727272727273, 1.0e-15)
+      && isSomeNear(fBetaScore(cm, 1.0), 0.7272727272727273, 1.0e-15)
+      && isSomeNear(fBetaScore(cm, 2.0), 0.7692307692307693, 1.0e-15)
+      && isSomeNear(fBetaScore(cm, 0.5), 0.6896551724137931, 1.0e-15)
+      && isSomeNear(mcc(cm), 0.408248290463863, 1.0e-15)
+  }
+  assert ok
+}
+
+test "confusionMatrixAt thresholding and edge cases" {
+  let yt = fromList([true, false, true, false])
+  let scores = fromList([0.8, 0.5, 0.5, 0.2])
+  let ok = match confusionMatrixAt(yt, scores, 0.5) {
+    Some(cm) => cm.tp == 2 && cm.fp == 1 && cm.tn == 1 && cm.fn == 0,
+    None => false
+  }
+  assert ok
+  let mismatch = match confusionMatrix(yt, fromList([true])) { None => true, Some(_) => false }
+  assert mismatch
+  let mismatchAt = match confusionMatrixAt(yt, fromList([0.5]), 0.5) { None => true, Some(_) => false }
+  assert mismatchAt
+  let zeroCm: ConfusionMatrix = { tp: 0, fp: 0, tn: 0, fn: 0 }
+  assert isNoneF(accuracy(zeroCm))
+  assert isNoneF(precision(zeroCm))
+  assert isNoneF(recall(zeroCm))
+  assert isNoneF(specificity(zeroCm))
+  assert isNoneF(f1Score(zeroCm))
+  assert isNoneF(fBetaScore(zeroCm, 1.0))
+  assert isNoneF(mcc(zeroCm))
+  let allPos: ConfusionMatrix = { tp: 5, fp: 0, tn: 0, fn: 0 }
+  assert isSomeNear(accuracy(allPos), 1.0, 1.0e-15)
+  assert isNoneF(specificity(allPos))
+  assert isNoneF(mcc(allPos))
+  assert isNoneF(fBetaScore(allPos, -1.0))
+}
+
+test "frozen oracle rocAuc and prAuc with ties" {
+  let ytr = fromList([false, false, true, true, false, true, false, true])
+  let ysr = fromList([0.1, 0.4, 0.35, 0.8, 0.4, 0.4, 0.9, 0.7])
+  assert isSomeNear(rocAuc(ytr, ysr), 0.5625, 1.0e-15)
+  assert isSomeNear(prAuc(ytr, ysr), 0.488095238095238, 1.0e-15)
+
+  let yts = fromList([false, false, true, true])
+  let yss = fromList([0.1, 0.4, 0.35, 0.8])
+  assert isSomeNear(rocAuc(yts, yss), 0.75, 1.0e-15)
+  assert isSomeNear(prAuc(yts, yss), 0.7916666666666666, 1.0e-15)
+
+  -- Perfect and inverted ranking
+  assert isSomeNear(rocAuc(yts, fromList([0.1, 0.2, 0.8, 0.9])), 1.0, 1.0e-15)
+  assert isSomeNear(rocAuc(yts, fromList([0.9, 0.8, 0.2, 0.1])), 0.0, 1.0e-15)
+  -- All ties -> 0.5 ROC AUC
+  assert isSomeNear(rocAuc(yts, fromList([0.5, 0.5, 0.5, 0.5])), 0.5, 1.0e-15)
+  -- Degenerate single class
+  assert isNoneF(rocAuc(fromList([true, true]), fromList([0.2, 0.8])))
+  assert isNoneF(rocAuc(fromList([false, false]), fromList([0.2, 0.8])))
+  assert isNoneF(prAuc(fromList([false, false]), fromList([0.2, 0.8])))
+}
+
+test "frozen oracle logLoss and brierScore" {
+  let yt = fromList([true, false, false, true])
+  let yp = fromList([0.9, 0.1, 0.2, 0.65])
+  assert isSomeNear(logLoss(yt, yp, 1.0e-15), 0.21616187468057912, 1.0e-14)
+  assert isSomeNear(logLoss(fromList([true, false]), fromList([0.0, 1.0]), 1.0e-6), 13.815510557949896, 1.0e-10)
+  assert isSomeNear(brierScore(yt, yp), 0.045625, 1.0e-15)
+  assert isNoneF(logLoss(yt, yp, 0.0))
+  assert isNoneF(logLoss(yt, yp, 0.5))
+  assert isNoneF(logLoss(yt, fromList([0.5]), 1.0e-15))
+  assert isNoneF(brierScore(yt, fromList([0.5])))
+}
+
+test "frozen oracle regression metrics" {
+  let yt = fromList([3.0, -0.5, 2.0, 7.0, 4.2])
+  let yp = fromList([2.5, 0.0, 2.1, 7.8, 2.0])
+  assert isSomeNear(mse(yt, yp), 1.198, 1.0e-15)
+  assert isSomeNear(rmse(yt, yp), 1.0945318634009702, 1.0e-14)
+  assert isSomeNear(mae(yt, yp), 0.82, 1.0e-15)
+  assert isSomeNear(mape(yt, yp), 0.370952380952381, 1.0e-14)
+  assert isSomeNear(r2(yt, yp), 0.8041971757322176, 1.0e-14)
+  assert isSomeNear(huberLoss(yt, yp, 1.5), 0.55, 1.0e-15)
+  assert isSomeNear(huberLoss(yt, yp, 0.5), 0.30100000000000005, 1.0e-15)
+
+  -- Edge cases
+  let empty: Array[float] = fromList([])
+  assert isNoneF(mse(empty, empty))
+  assert isNoneF(rmse(empty, empty))
+  assert isNoneF(mae(empty, empty))
+  assert isNoneF(mape(empty, empty))
+  assert isNoneF(r2(empty, empty))
+  assert isNoneF(huberLoss(empty, empty, 1.0))
+  assert isNoneF(mape(fromList([0.0, 1.0]), fromList([0.5, 1.0])))
+  assert isNoneF(r2(fromList([2.0, 2.0, 2.0]), fromList([2.0, 2.0, 2.0])))
+  assert isNoneF(r2(fromList([1.0]), fromList([1.0])))
+  assert isNoneF(huberLoss(yt, yp, 0.0))
+}
+
+-- Property: clamp helpers always obey bounds
+pure func propClampBounds(x: float) -> bool
+  properties [forall(x: float) => clampBoundsCheck(x)]
+{
+  clampBoundsCheck(x)
+}
+
+pure func clampBoundsCheck(x: float) -> bool {
+  let u = clampUnit(x)
+  let c = clampCorr(x)
+  u >= 0.0 && u <= 1.0 && c >= -1.0 && c <= 1.0
+}
+
+-- Property: label/prediction swap preserves MCC and accuracy, swaps precision & recall
+pure func propMccSymmetry(tp: int, fp: int, tn: int, fn: int) -> bool
+  properties [forall(tp: int, fp: int, tn: int, fn: int) => mccSymmetryCheck(tp, fp, tn, fn)]
+{
+  mccSymmetryCheck(tp, fp, tn, fn)
+}
+
+pure func clampCount(k: int) -> int =
+  if k < 0 then -k % 100 else k % 100
+
+pure func mccSymmetryCheck(tp: int, fp: int, tn: int, fn: int) -> bool {
+  let a: ConfusionMatrix = { tp: clampCount(tp), fp: clampCount(fp), tn: clampCount(tn), fn: clampCount(fn) }
+  let b: ConfusionMatrix = { tp: a.tp, fp: a.fn, tn: a.tn, fn: a.fp }
+  let accOk = match (accuracy(a), accuracy(b)) {
+    (Some(x), Some(y)) => approx(x, y, 1.0e-12),
+    (None, None) => true,
+    _ => false
+  }
+  let mccOk = match (mcc(a), mcc(b)) {
+    (Some(x), Some(y)) => approx(x, y, 1.0e-12),
+    (None, None) => true,
+    _ => false
+  }
+  let f1Ok = match (f1Score(a), f1Score(b)) {
+    (Some(x), Some(y)) => approx(x, y, 1.0e-12),
+    (None, None) => true,
+    _ => false
+  }
+  let prOk = match (precision(a), recall(b)) {
+    (Some(x), Some(y)) => approx(x, y, 1.0e-12),
+    (None, None) => true,
+    _ => false
+  }
+  accOk && mccOk && f1Ok && prOk
+}
+
+-- Property: MSE/MAE/RMSE/Huber invariance to constant shift in both yTrue and yPred
+pure func propRegressionShiftInvariant(shift: float) -> bool
+  properties [forall(shift: float) => regShiftCheck(shift)]
+{
+  regShiftCheck(shift)
+}
+
+pure func regShiftCheck(shift: float) -> bool {
+  let s = if absFloat(shift) > 1.0e5 then 0.0 else shift
+  let yt = fromList([1.0, 2.5, 4.0, 7.5])
+  let yp = fromList([1.2, 2.0, 4.5, 6.8])
+  let ytS = fromList([1.0 + s, 2.5 + s, 4.0 + s, 7.5 + s])
+  let ypS = fromList([1.2 + s, 2.0 + s, 4.5 + s, 6.8 + s])
+  match (mse(yt, yp), mse(ytS, ypS), mae(yt, yp), mae(ytS, ypS), huberLoss(yt, yp, 1.0), huberLoss(ytS, ypS, 1.0)) {
+    (Some(m1), Some(m2), Some(a1), Some(a2), Some(h1), Some(h2)) =>
+      approx(m1, m2, 1.0e-7) && approx(a1, a2, 1.0e-7) && approx(h1, h2, 1.0e-7),
+    _ => false
+  }
+}
+
+-- Property: ROC AUC of inverted scores equals 1 - ROC AUC
+pure func propRocAucInvert(s0: float, s1: float) -> bool
+  properties [forall(s0: float, s1: float) => rocInvertCheck(s0, s1)]
+{
+  rocInvertCheck(s0, s1)
+}
+
+pure func rocInvertCheck(s0: float, s1: float) -> bool {
+  let a = if absFloat(s0) > 1.0e6 then 0.3 else s0
+  let b = if absFloat(s1) > 1.0e6 then 0.7 else s1
+  let yt = fromList([false, true, false, true])
+  let s = fromList([a, b, 0.5 * (a + b), b + 1.0])
+  let sn = fromList([-a, -b, -0.5 * (a + b), -(b + 1.0)])
+  match (rocAuc(yt, s), rocAuc(yt, sn)) {
+    (Some(v1), Some(v2)) => approx(v1 + v2, 1.0, 1.0e-12),
+    _ => false
+  }
+}
