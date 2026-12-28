@@ -1,0 +1,93 @@
+module sunholo/ode/adaptive
+
+import std/math (absFloat, isFinite)
+import std/result (Result, Ok, Err)
+
+-- Adaptive Simpson quadrature with Richardson extrapolation, written from the
+-- mathematics. Panels still to do wait in a list, leftmost first, so the depth
+-- of the subdivision uses no call stack.
+
+export type AdaptiveError = NotFinite | DepthReached deriving (Eq)
+
+-- One stretch of the axis with the function values already known on it.
+-- `estimate` is Simpson's rule on the whole panel, `allowance` its share of the
+-- tolerance and `splitsLeft` how many more times it may be halved.
+type Panel = {
+  start: float, centre: float, stop: float,
+  atStart: float, atCentre: float, atStop: float,
+  estimate: float, allowance: float, splitsLeft: int
+}
+
+pure func between(low: float, high: float) -> float = low + (high - low) / 2.0
+
+pure func simpson(width: float, first: float, middle: float, last: float) -> float =
+  width / 6.0 * (first + 4.0 * middle + last)
+
+-- Test the leftmost waiting panel against its two halves: add it to the total,
+-- or put the halves in its place. An infinity or NaN among the function values
+-- always reaches `change`, so testing `change` covers them all.
+pure func sweep(f: (float) -> float, todo: [Panel], total: float) -> Result[float, AdaptiveError] =
+  match todo {
+    [] => Ok(total),
+    panel :: later => {
+      let leftCentre = between(panel.start, panel.centre)
+      let rightCentre = between(panel.centre, panel.stop)
+      let atLeftCentre = f(leftCentre)
+      let atRightCentre = f(rightCentre)
+      let leftEstimate = simpson(panel.centre - panel.start, panel.atStart, atLeftCentre, panel.atCentre)
+      let rightEstimate = simpson(panel.stop - panel.centre, panel.atCentre, atRightCentre, panel.atStop)
+      let refined = leftEstimate + rightEstimate
+      let change = refined - panel.estimate
+      -- Between neighbouring floats the halves only repeat the panel, so change is 0 and proves nothing.
+      let tooNarrow = panel.centre == panel.start || panel.centre == panel.stop
+      if not isFinite(change) then Err(NotFinite)
+      else if tooNarrow then Err(DepthReached)
+      else if absFloat(change) <= 15.0 * panel.allowance then {
+        let extended = total + (refined + change / 15.0)
+        if isFinite(extended) then sweep(f, later, extended) else Err(NotFinite)
+      }
+      else if panel.splitsLeft <= 0 then Err(DepthReached)
+      else {
+        let allowance = panel.allowance / 2.0
+        let splitsLeft = panel.splitsLeft - 1
+        let leftHalf = {
+          start: panel.start, centre: leftCentre, stop: panel.centre,
+          atStart: panel.atStart, atCentre: atLeftCentre, atStop: panel.atCentre,
+          estimate: leftEstimate, allowance: allowance, splitsLeft: splitsLeft
+        }
+        let rightHalf = {
+          start: panel.centre, centre: rightCentre, stop: panel.stop,
+          atStart: panel.atCentre, atCentre: atRightCentre, atStop: panel.atStop,
+          estimate: rightEstimate, allowance: allowance, splitsLeft: splitsLeft
+        }
+        sweep(f, leftHalf :: rightHalf :: later, total)
+      }
+    }
+  }
+
+pure func ascending(f: (float) -> float, low: float, high: float, tol: float, maxDepth: int) -> Result[float, AdaptiveError] {
+  let centre = between(low, high)
+  let atLow = f(low)
+  let atCentre = f(centre)
+  let atHigh = f(high)
+  let whole = {
+    start: low, centre: centre, stop: high,
+    atStart: atLow, atCentre: atCentre, atStop: atHigh,
+    estimate: simpson(high - low, atLow, atCentre, atHigh),
+    allowance: tol, splitsLeft: maxDepth
+  }
+  sweep(f, [whole], 0.0)
+}
+
+-- The integral of f from a to b with absolute tolerance tol. The caller has
+-- checked that a and b are finite and different, tol is finite and positive and
+-- maxDepth is not negative. a > b gives minus the integral from b to a.
+export pure func integrate(f: (float) -> float, a: float, b: float, tol: float, maxDepth: int) -> Result[float, AdaptiveError]
+  ensures { match result { Ok(value) => isFinite(value), Err(_) => true } }
+{
+  if a < b then ascending(f, a, b, tol, maxDepth)
+  else match ascending(f, b, a, tol, maxDepth) {
+    Ok(value) => Ok(0.0 - value),
+    Err(reason) => Err(reason)
+  }
+}
