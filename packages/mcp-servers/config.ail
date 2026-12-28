@@ -1,0 +1,81 @@
+module sunholo/mcp_servers/config
+
+-- Reads the `mcpServers` format that Claude Code, oh-my-pi and others share. Pure.
+import std/crypto (sha256Hex)
+import std/json (Json, decode, encode, get, getArray, getBool, getInt, getObject, getString)
+import std/list (any, filterMap, foldl, length as listLength, map)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (chars, contains, find, join, length, split, startsWith, substring)
+
+export type Pair = { name: string, value: string } deriving (Eq)
+
+export type Way = Program({ command: string, args: [string], env: [Pair], cwd: string }) | Address({ url: string, headers: [Pair] }) deriving (Eq)
+
+-- `name` is safe in a file or tool name. `key` changes when the settings do, and gives none of them away.
+export type Server = { name: string, way: Way, seconds: int, key: string } deriving (Eq)
+
+-- Tool names may have only these characters.
+export pure func safe(s: string) -> string ! {}
+ensures { length(result) == length(s) }
+tests [("a b/c", "a_b_c"), ("ok-1_", "ok-1_")]
+{ join("", map(\c. if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) then c else "_", chars(s))) }
+
+pure func texts(js: [Json]) -> [string] = filterMap(\j. match j { JString(s) => Some(s), _ => None }, js)
+
+pure func pairs(j: Json, field: string) -> [Pair] = match get(j, field) {
+  Some(JObject(kvs)) => filterMap(\p. match p.value { JString(v) => Some({ name: p.key, value: v }), JNumber(_) => Some({ name: p.key, value: encode(p.value) }), JInt(_) => Some({ name: p.key, value: encode(p.value) }), JBool(_) => Some({ name: p.key, value: encode(p.value) }), _ => None }, kvs),
+  _ => []
+}
+
+pure func text(j: Json, field: string) -> string = getOrElse(getString(j, field), "")
+
+-- `timeout` is in milliseconds, as elsewhere.
+pure func one(name: string, j: Json) -> Result[Server, string] {
+  let kind = text(j, "type")
+  let base = \way. { name: safe(name), way: way, seconds: match getInt(j, "timeout") { Some(ms) if ms >= 1000 => ms / 1000, _ => 300 }, key: sha256Hex("1 ${encode(j)}") }
+  if name == "" then Err("a server has no name")
+  else if kind == "sse" then Err("${name}: the old sse kind is not supported; most servers have an http address too")
+  else if text(j, "url") != "" then Ok(base(Address({ url: text(j, "url"), headers: pairs(j, "headers") })))
+  else if text(j, "command") != "" then Ok(base(Program({ command: text(j, "command"), args: texts(getOrElse(getArray(j, "args"), [])), env: pairs(j, "env"), cwd: text(j, "cwd") })))
+  else Err("${name}: it needs a command or a url")
+}
+
+pure func isOff(j: Json) -> bool = getBool(j, "enabled") == Some(false) || getBool(j, "disabled") == Some(true)
+
+-- The servers in a file, and what is wrong with the others. Those that are turned off are left out.
+export pure func parse(file: string) -> ([Server], [string]) ! {}
+ensures { match result { (ok, _) => not any(\s. s.name == "" || s.seconds < 1, ok) } }
+= match decode(file) {
+  Err(_) => ([], ["it is not valid JSON"]),
+  Ok(j) => match get(j, "mcpServers") {
+    Some(JObject(kvs)) => foldl(\acc p. match acc { (ok, bad) => if isOff(p.value) then acc else match one(p.key, p.value) { Ok(s) => (ok ++ [s], bad), Err(e) => (ok, bad ++ [e]) } }, ([], []), kvs),
+    _ => ([], ["it has no mcpServers"])
+  }
+}
+
+-- Of two servers with one name, the first counts.
+export pure func firstOfEach(servers: [Server]) -> [Server] ! {}
+ensures { listLength(result) <= listLength(servers) }
+= foldl(\out s. if any(\o. o.name == s.name, out) then out else out ++ [s], [], servers)
+
+-- ${NAME} and ${NAME:-default} in a setting, split into what is plain and what is a variable.
+export type Part = Plain(string) | Variable(string, Option[string]) deriving (Eq)
+
+export pure func parts(s: string) -> [Part] ! {}
+ensures { s != "" || listLength(result) == 0 }
+tests [("a", [Plain("a")]), ("Bearer \${T}", [Plain("Bearer "), Variable("T", None)]), ("\${A:-b}c", [Variable("A", Some("b")), Plain("c")]), ("\${open", [Plain("\${open")]), ("", [])]
+{
+  let at = find(s, "\${")
+  if s == "" then [] else if at < 0 then [Plain(s)] else {
+    let rest = substring(s, at + 2, length(s))
+    let close = find(rest, "}")
+    if close < 0 then [Plain(s)] else {
+      let inside = substring(rest, 0, close)
+      let d = find(inside, ":-")
+      let v = if d < 0 then Variable(inside, None) else Variable(substring(inside, 0, d), Some(substring(inside, d + 2, length(inside))))
+      let more = v :: parts(substring(rest, close + 1, length(rest)))
+      if at == 0 then more else Plain(substring(s, 0, at)) :: more
+    }
+  }
+}

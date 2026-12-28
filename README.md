@@ -71,6 +71,7 @@ Parts for building a coding agent or any other chat program. Start from `harness
 | [sunholo/coding_tools](packages/coding-tools/) | Read, write, edit, bash, grep and glob, with two ways to edit | FS, Process | [Guide](packages/coding-tools/AGENT.md) |
 | [sunholo/compaction](packages/compaction/) | Keeps long conversations inside the model's limit; swap in your own method | Pure | [Guide](packages/compaction/AGENT.md) |
 | [sunholo/extensions](packages/extensions/) | The model writes its own tools and hooks as AILANG files, and uses them at once | FS, Process | [Guide](packages/extensions/AGENT.md) |
+| [sunholo/mcp_servers](packages/mcp-servers/) | MCP servers for agents: reads `mcp.json`, starts local servers, calls remote ones | FS, Env, Process, Stream, SharedMem, Clock, Net | [Guide](packages/mcp-servers/AGENT.md) |
 | [sunholo/model_choice](packages/model-choice/) | Short names for models, a list of your own, and keys fetched by a command | FS, Env, Process | [Guide](packages/model-choice/AGENT.md) |
 | [sunholo/questions](packages/questions/) | An agent asks the person to choose; their next message is the answer | none | [Guide](packages/questions/AGENT.md) |
 | [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, and goes on with it later | FS | [Guide](packages/sessions/AGENT.md) |

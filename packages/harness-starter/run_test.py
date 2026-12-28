@@ -7,6 +7,7 @@ import os
 import pathlib
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -124,7 +125,7 @@ def play(api, tmp_path, script, *words, stdin="", context="100000", env=None, se
             (home / shared).symlink_to(pathlib.Path.home() / shared)
     env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port), **more}
     setup(home)
-    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock", "--stream-allow-http", "--stream-allow-localhost",
+    args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net", "--stream-allow-http", "--stream-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--"]
     itself.write_text(f"#!/bin/sh\nexec {shlex.join(map(str, args))} \"$@\"\n")  # for helpers; installed, it is harness-starter
     itself.chmod(0o755)
@@ -386,3 +387,11 @@ def test_a_question_ends_the_turn_and_a_number_answers_it(run):
     assert held(seen[1], "result") == ["0 of 1 done, now: choose.", "The person sees this now. Their next message is the answer."]
     seen, _ = run([{"say": "ok"}], "just do it")
     assert "ask" not in seen[0][1] and "todo" in seen[0][1]
+
+
+def test_a_tool_of_an_mcp_server(run, tmp_path):
+    server = pathlib.Path(__file__).parent.parent / "mcp-servers/test_server.py"
+    (tmp_path / "home/.harness").mkdir(parents=True)
+    (tmp_path / "home/.harness/mcp.json").write_text(json.dumps({"mcpServers": {"s": {"command": sys.executable, "args": [str(server), "stdio"]}}}))
+    seen, _ = run([{"tools": [("mcp__s__echo", {"text": "hi there"})]}, {"say": "ok"}], "go")
+    assert "mcp__s__echo" in seen[0][1] and held(seen[1], "result") == ["hi there"]

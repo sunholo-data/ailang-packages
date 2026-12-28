@@ -1,0 +1,247 @@
+module sunholo/mcp_servers/pool
+
+-- The servers of one harness. A server is started when one of its tools is first called, and stays until `stop`.
+-- What a server offers is saved, so listing tools doesn't start it either.
+import std/bytes (fromString, toString)
+import std/clock (now)
+import std/env (getEnv)
+import std/fs (isFile, mkdirAll, readFileResult, writeFileResult)
+import std/json (Json, decode, encode, get, getArray, getInt, getString, ja, jint, jo, js, kv)
+import std/list (filterMap, foldlE, forEachE, length as listLength, map, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/process (ProcessHandle)
+import std/result (Result, Ok, Err)
+import std/sharedmem as Memory (put, delete)
+import std/stream (StreamSource)
+import std/string (join, split, startsWith, stringToInt, substring, length)
+import pkg/sunholo/mcp_client/client (McpConfig, McpSession, connect, newConfig, withBearer, withClientInfo, withHeader, listTools, listToolsAfter, callTool)
+import pkg/sunholo/mcp_client/jsonrpc (AuthError, HttpError, McpError, RawItem, TextItem, TransportError, ToolInfo, ToolResult, decodeToolResult, decodeToolsPage, describeError, encodeToolsCall, encodeToolsList, isToolError, toolOutput)
+import ./config (Address, Pair, Part, Plain, Program, Server, Variable, firstOfEach, parse, parts)
+import ./offer (Call, Found, Tool, answer, meant)
+import ./pipe (Line, ask, start, stop as stopLine)
+
+-- `dir` keeps the lists and the servers' logs. `id` tells runs apart that go on at once, such as a process id.
+-- `hidden` are variables servers don't get, such as your model keys. `client` is your harness's name.
+export type Place = { dir: string, id: string, hidden: [string], client: string }
+
+-- Each file's servers, and what is wrong. A file that isn't there is passed over.
+export func read(files: [string]) -> ([Server], [string]) ! {FS}
+ensures { listLength(files) > 0 || (match result { (servers, bad) => listLength(servers) + listLength(bad) == 0 }) }
+= match foldlE(readOne, ([], []), files) { (servers, bad) => (firstOfEach(servers), bad) }
+
+func readOne(acc: ([Server], [string]), file: string) -> ([Server], [string]) ! {FS} = match acc {
+  (servers, bad) => if not isFile(file) then acc else match readFileResult(file) {
+    Err(e) => (servers, bad ++ ["${file}: ${e}"]),
+    Ok(t) => match parse(t) { (more, wrong) => (servers ++ more, bad ++ map(\w. "${file}: ${w}", wrong)) }
+  }
+}
+
+-- ---- Settings with variables in them ----
+
+func value(p: Part) -> Result[string, string] ! {Env} = match p {
+  Plain(t) => Ok(t),
+  Variable(name, other) => match (getEnv(name), other) { (Ok(v), _) => Ok(v), (_, Some(d)) => Ok(d), _ => Err("the variable ${name} is not set") }
+}
+
+-- The first that fails, or all.
+func each[a, b](f: a -> Result[b, string] ! {Env}, xs: [a], done: [b]) -> Result[[b], string] ! {Env} = match xs {
+  [] => Ok(reverse(done)),
+  x :: rest => match f(x) { Ok(y) => each(f, rest, y :: done), Err(e) => Err(e) }
+}
+
+func filled(s: string) -> Result[string, string] ! {Env} = match each(value, parts(s), []) { Ok(ts) => Ok(join("", ts)), Err(e) => Err(e) }
+
+func pairFilled(p: Pair) -> Result[Pair, string] ! {Env} = match filled(p.value) { Ok(v) => Ok({ p | value: v }), Err(e) => Err(e) }
+
+-- ---- Open servers ----
+-- Which are open is kept in shared memory, so a harness has nothing to pass along.
+
+type Link = Local(Line) | Remote(McpSession)
+
+pure func slot(s: Server) -> string = "mcp:${s.name}"
+
+func opened(p: Place, s: Server) -> Option[(Link, int)] ! {SharedMem, Env} = match Memory.get(slot(s)) {
+  None => None,
+  Some(b) => match decode(toString(b)) {
+    Err(_) => None,
+    Ok(j) => {
+      let next = getOrElse(getInt(j, "next"), 1)
+      match (getInt(j, "source"), getInt(j, "writer")) {
+        (Some(src), Some(w)) => Some((Local({ source: StreamSource(src), writer: ProcessHandle(w), log: logOf(p, s) }), next)),
+        _ => match remote(p, s) {
+          Ok(cfg) => Some((Remote({ config: cfg, sessionId: getString(j, "session"), protocolVersion: getOrElse(getString(j, "version"), ""), serverInfo: jo([]), capabilities: jo([]), instructions: None }), next)),
+          Err(_) => None
+        }
+      }
+    }
+  }
+}
+
+func keep(s: Server, l: Link, next: int) -> () ! {SharedMem} {
+  let fields = match l {
+    Local(line) => match (line.source, line.writer) { (StreamSource(a), ProcessHandle(b)) => [kv("source", jint(a)), kv("writer", jint(b))] },
+    Remote(m) => kv("version", js(m.protocolVersion)) :: (match m.sessionId { Some(id) => [kv("session", js(id))], None => [] })
+  }
+  Memory.put(slot(s), fromString(encode(jo(kv("next", jint(next)) :: fields))))
+}
+
+pure func logOf(p: Place, s: Server) -> string = "${p.dir}/${s.name}.log"
+
+func remote(p: Place, s: Server) -> Result[McpConfig, string] ! {Env} = match s.way {
+  Program(_) => Err("not a remote server"),
+  Address(a) => match (filled(a.url), each(pairFilled, a.headers, [])) {
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e),
+    (Ok(url), Ok(headers)) => Ok(withClientInfo(withHeaders(newConfig(url), headers), p.client, "1"))
+  }
+}
+
+pure func withHeaders(c: McpConfig, hs: [Pair]) -> McpConfig = match hs {
+  [] => c,
+  h :: rest => withHeaders(if (h.name == "Authorization" || h.name == "authorization") && startsWith(h.value, "Bearer ") then withBearer(c, substring(h.value, 7, length(h.value))) else withHeader(c, h.name, h.value), rest)
+}
+
+func open(p: Place, s: Server) -> Result[(Link, int), string] ! {FS, Env, Process, Stream, SharedMem, Clock, Net} = match opened(p, s) {
+  Some(l) => Ok(l),
+  None => {
+    let made = match s.way {
+      Address(_) => match remote(p, s) { Err(e) => Err(e), Ok(cfg) => match connect(cfg) { Ok(m) => Ok(Remote(m)), Err(e) => Err(told(e)) } },
+      Program(g) => match (each(filled, g.command :: g.args, []), each(pairFilled, g.env, []), filled(g.cwd)) {
+        (Ok(command :: args), Ok(env), Ok(cwd)) => {
+          let _ = mkdirAll(p.dir)
+          match start({ command: command, args: args, env: env, cwd: cwd, hidden: p.hidden, pipe: "${p.dir}/${s.name}-${p.id}.pipe", log: logOf(p, s) }, p.client, 30000) { Ok(l) => Ok(Local(l)), Err(e) => Err(e) }
+        },
+        (Err(e), _, _) => Err(e),
+        (_, Err(e), _) => Err(e),
+        (_, _, Err(e)) => Err(e),
+        _ => Err("it has no command")
+      }
+    }
+    match made {
+      Err(e) => Err(e),
+      Ok(l) => {
+        keep(s, l, 1)
+        Ok((l, 1))
+      }
+    }
+  }
+}
+
+pure func told(e: McpError) -> string = match e {
+  AuthError(_, _) => "it wants a login. Put a token in its `headers`; signing in through a browser is not supported",
+  _ => describeError(e)
+}
+
+-- Ends every server that was started.
+export func stop(p: Place, servers: [Server]) -> () ! {Env, Process, Stream, SharedMem}
+requires { p.dir != "" }
+= forEachE(\s. close(p, s), servers)
+
+func close(p: Place, s: Server) -> () ! {Env, Process, Stream, SharedMem} {
+  match opened(p, s) { Some((Local(l), _)) => stopLine(l), _ => () }
+  Memory.delete(slot(s))
+}
+
+-- ---- What the servers offer ----
+
+pure func listFile(p: Place, s: Server) -> string = "${p.dir}/${s.name}.json"
+
+pure func toolOf(t: ToolInfo) -> Tool = { name: t.name, about: getOrElse(t.description, getOrElse(t.title, "")), schema: t.inputSchema }
+
+func fetch(l: Link, id: int, after: Option[string], before: [ToolInfo]) -> Result[([ToolInfo], int), string] ! {Process, Stream, SharedMem, Clock, Net} {
+  let page = match l {
+    Local(line) => match ask(line, id, encodeToolsList(id, after), 30000) { Ok(j) => decodeToolsPage(j), Err(e) => Err(e) },
+    Remote(m) => match after { None => listTools(m, id), Some(c) => listToolsAfter(m, id, c) }
+  }
+  match page {
+    Err(e) => Err(told(e)),
+    -- A server that never stops giving pages is stopped here.
+    Ok(got) => match got.nextCursor { Some(c) if c != "" && id < 50 => fetch(l, id + 1, Some(c), before ++ got.tools), _ => Ok((before ++ got.tools, id + 1)) }
+  }
+}
+
+func save(p: Place, s: Server, rest: [{ key: string, value: Json }]) -> () ! {FS} {
+  let _ = mkdirAll(p.dir)
+  let _ = writeFileResult(listFile(p, s), encode(jo(kv("key", js(s.key)) :: rest)))
+  ()
+}
+
+-- Asks a server what it offers, starting it if need be, and saves the answer.
+export func refresh(p: Place, s: Server) -> Result[Found, string] ! {FS, Env, Process, Stream, SharedMem, Clock, Net}
+requires { p.dir != "" }
+ensures { match result { Ok(f) => f.server == s, Err(e) => e != "" } }
+{
+  let got = match open(p, s) { Err(e) => Err(e), Ok((l, id)) => match fetch(l, id, None, []) { Err(e) => Err(e), Ok((tools, next)) => { keep(s, l, next); Ok(map(toolOf, tools)) } } }
+  match got {
+    Err(e) => {
+      save(p, s, [kv("failed", js(e)), kv("at", jint(now()))])
+      Err(e)
+    },
+    Ok(tools) => {
+      save(p, s, [kv("tools", ja(map(\t. jo([kv("name", js(t.name)), kv("about", js(t.about)), kv("schema", t.schema)]), tools)))])
+      Ok({ server: s, tools: tools })
+    }
+  }
+}
+
+type Saved = Tools([Tool]) | Failed(int) | Unknown
+
+func saved(p: Place, s: Server) -> Saved ! {FS} = match readFileResult(listFile(p, s)) {
+  Err(_) => Unknown,
+  Ok(t) => match decode(t) {
+    Ok(j) => if getString(j, "key") != Some(s.key) then Unknown else match (getArray(j, "tools"), getInt(j, "at")) {
+      (Some(ts), _) => Tools(filterMap(\x. match (getString(x, "name"), get(x, "schema")) { (Some(n), Some(schema)) => Some({ name: n, about: getOrElse(getString(x, "about"), ""), schema: schema }), _ => None }, ts)),
+      (_, Some(at)) => Failed(at),
+      _ => Unknown
+    },
+    Err(_) => Unknown
+  }
+}
+
+-- Each server's tools, and what went wrong. A server is started only if nothing is saved for its settings. One that
+-- failed is left out for ten minutes, or a broken one would slow down every message. `refresh` tries again at once.
+export func find(p: Place, servers: [Server]) -> ([Found], [string]) ! {FS, Env, Process, Stream, SharedMem, Clock, Net}
+requires { p.dir != "" }
+ensures { match result { (found, _) => listLength(found) <= listLength(servers) } }
+= foldlE(\acc s. match acc {
+  (found, bad) => match saved(p, s) {
+    Tools(ts) => (found ++ [{ server: s, tools: ts }], bad),
+    Failed(at) if now() - at < 600000 => acc,
+    _ => match refresh(p, s) { Ok(f) => (found ++ [f], bad), Err(e) => (found, bad ++ ["MCP server ${s.name}: ${e}"]) }
+  }
+}, ([], []), servers)
+
+-- ---- Calls ----
+
+-- The answer for the model, or None if the tool is not one of these servers'. `most` as for `schemas`.
+export func call(p: Place, found: [Found], most: int, name: string, arguments: string) -> Option[string] ! {FS, Env, Process, Stream, SharedMem, Clock, Net}
+requires { most > 0 }
+= match meant(found, most, name, arguments) {
+  None => None,
+  Some(Err(e)) => Some(e),
+  Some(Ok(c)) => Some(match open(p, c.server) { Err(e) => "error: the MCP server ${c.server.name} did not start: ${e}", Ok((l, id)) => run(p, c, l, id) })
+}
+
+func run(p: Place, c: Call, l: Link, id: int) -> string ! {Env, Process, Stream, SharedMem, Clock, Net} {
+  keep(c.server, l, id + 1)
+  let got = match l {
+    Local(line) => match ask(line, id, encodeToolsCall(id, c.tool, c.arguments), c.server.seconds * 1000) { Ok(j) => decodeToolResult(j), Err(e) => Err(e) },
+    Remote(m) => callTool(m, id, c.tool, c.arguments)
+  }
+  match got {
+    Ok(r) => written(r),
+    Err(e) => {
+      -- The next call starts afresh.
+      if isBroken(e) then close(p, c.server) else ()
+      "error: ${told(e)}"
+    }
+  }
+}
+
+-- 404 is how a remote server says that it has forgotten the session.
+pure func isBroken(e: McpError) -> bool = match e { TransportError(_) => true, HttpError(404, _) => true, _ => false }
+
+pure func written(r: ToolResult) -> string {
+  let out = toolOutput(r)
+  answer(map(\i. match i { TextItem(t) => jo([kv("type", js("text")), kv("text", js(t))]), RawItem(j) => j }, out.content), out.structuredContent, isToolError(r))
+}

@@ -12,6 +12,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 | What happens when a conversation gets long | `room` |
 | Helpers for parts of a job | `help` and `rules`; take out the `task` tool in `answer` to have none. A copy with another name needs it in `HARNESS_COMMAND` |
 | Whether it may ask you things | `begin`: `asks` is on only where you type line by line |
+| Which MCP servers it has | `main`: the files given to `Mcp.read` |
 | Which skills it has | `setup`: the folders in `skills`, your own first |
 | What `/undo` covers | `fileOf`: the file a call changes. Add your own tools that change files. Commands are not covered |
 | Where conversations are saved | `open`: `~/.harness/sessions`. Change the folder in a copy, so the two don't mix |
