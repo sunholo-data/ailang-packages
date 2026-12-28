@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
+
+Credits and documentation only; the code is the same as in 0.1.1. Uses `sunholo/ndarray` 0.1.2.
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
 - The statement "clean-room, zero copied code" is replaced by what the records show.
