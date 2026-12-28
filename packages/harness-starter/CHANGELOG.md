@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+- New tool results that are too big to fit are shortened, with `sunholo/compaction` 0.2.0. Before, a step that read many files could pass the limit.
+
 ## 0.8.0
 
 - The model can write tools of its own and use them at once, with `sunholo/extensions`. They stay in `~/.harness/extensions`.

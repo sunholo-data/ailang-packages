@@ -4,11 +4,12 @@ module sunholo/compaction/room
 -- not enough, a summary stands in for the older part. The model is asked one reply before to write
 -- down what it needs, while it still sees everything.
 -- A method may pick the results or write the summary. The rules hold for any method: the person's
--- messages stay, and so does every result the model has not seen yet. Pure.
+-- messages stay, and a result the model has not seen yet is never left out. If new results are too big
+-- to fit, the model gets the start and end of each. Pure.
 import std/ai (Message, ToolCall, ToolSchema)
 import std/json (decode, getInt)
-import std/list (map, filter, foldl, any, find, reverse, length as listLength)
-import std/option (Option, Some, None)
+import std/list (map, filter, filterMap, foldl, any, find, reverse, length as listLength)
+import std/option (Option, Some, None, getOrElse)
 import std/result (Result, Ok, Err)
 import std/string (split, length, contains, endsWith, trim, toLower, repeat, substring)
 import ./log (Entry, Said, Counted, Asked, LeftOut, Cut, Kind, Notes, Handoff, message, fromHarness, isPerson, messages)
@@ -47,8 +48,9 @@ export type Item = { n: int, tool: string, arguments: string, size: int, lines: 
 
 -- `asked` is 0, or 1 once the model was asked for `kind` (notes or handoff), plus 1 for each reply
 -- since, and `reply` is the first. `tries` counts requests for a handoff since the last cut. `cut`
--- is the last message dropped, and `summary` the last one written. `parts` is newest first.
-type Room = { tokens: int, items: [Item], asked: int, kind: Kind, reply: string, tries: int, cut: int, summary: string, parts: [Part] }
+-- is the last message dropped, and `summary` the last one written. `parts` is newest first. `fresh` are
+-- the results the model has not seen yet.
+type Room = { tokens: int, items: [Item], fresh: [Item], asked: int, kind: Kind, reply: string, tries: int, cut: int, summary: string, parts: [Part] }
 
 type Scan = { n: int, at: int, known: int, counted: bool, calls: [ToolCall], room: Room }
 
@@ -71,22 +73,28 @@ pure func messageRow(s0: Scan, m: Message) -> Scan {
 
 pure func askRow(s: Scan, kind: Kind) -> Scan = { s | room: { s.room | asked: 1, kind: kind, reply: "", tries: if kind == Handoff then s.room.tries + 1 else s.room.tries } }
 
-pure func trimRow(s: Scan, gone: [int]) -> Scan {
+pure func trimRow(s: Scan, notes: [{ n: int, note: string }]) -> Scan {
   let r = s.room
-  let (out, left) = split2(r.items, reverse(gone), [], [])
-  { s | room: { r | asked: stillAsked(r.asked), items: left, parts: shrink(r.parts, out, []), tokens: r.tokens - sizes(out) / 4 } }
+  let (items, out) = resize(r.items, reverse(notes), [], [])
+  -- What the model has not seen was added at a third of its size, not a quarter.
+  let saved = foldl(\n o. n + (o.was - o.now) / (if o.n > s.known then 3 else 4), 0, out)
+  { s | room: { r | asked: stillAsked(r.asked), items: items, parts: shrink(r.parts, out, []), tokens: r.tokens - saved } }
 }
+
+type Resized = { n: int, at: int, was: int, now: int }
 
 -- Everything here is newest first, so one walk down both lists is enough. Long sessions need that.
-pure func split2(items: [Item], gone: [int], out: [Item], left: [Item]) -> ([Item], [Item]) = match (items, gone) {
-  ([], _) => (reverse(out), reverse(left)),
-  (i :: more, g :: rest) => if g > i.n then split2(items, rest, out, left) else if g == i.n then split2(more, rest, i :: out, left) else split2(more, gone, out, i :: left),
-  (i :: more, []) => split2(more, [], out, i :: left)
+pure func resize(items: [Item], notes: [{ n: int, note: string }], done: [Item], out: [Resized]) -> ([Item], [Resized]) = match (items, notes) {
+  ([], _) => (reverse(done), reverse(out)),
+  (i :: more, t :: rest) => if t.n > i.n then resize(items, rest, done, out)
+    else if t.n == i.n then resize(more, rest, { i | size: length(t.note) } :: done, { n: i.n, at: i.at, was: i.size, now: length(t.note) } :: out)
+    else resize(more, notes, i :: done, out),
+  (i :: more, []) => resize(more, [], i :: done, out)
 }
 
-pure func shrink(parts: [Part], out: [Item], done: [Part]) -> [Part] = match (parts, out) {
+pure func shrink(parts: [Part], out: [Resized], done: [Part]) -> [Part] = match (parts, out) {
   ([], _) => reverse(done),
-  (p :: more, i :: rest) => if p.at == i.at then shrink(more, rest, { p | size: length(noteFor(i)) } :: done) else shrink(more, out, p :: done),
+  (p :: more, o :: rest) => if p.at == o.at then shrink(more, rest, { p | size: o.now } :: done) else shrink(more, out, p :: done),
   (p :: more, []) => shrink(more, [], p :: done)
 }
 
@@ -105,7 +113,7 @@ pure func scanEntry(s: Scan, e: Entry) -> Scan = match e {
   Said(m) => messageRow(s, m),
   Counted(n) => if n == 0 then { s | counted: false } else { s | counted: true, room: { s.room | tokens: n } },
   Asked(kind, text) => askRow(messageRow(s, message("user", text)), kind),
-  LeftOut(ts) => trimRow(s, map(\t. t.n, ts)),
+  LeftOut(ts) => trimRow(s, ts),
   Cut(c) => cutRow(s, c.upTo, c.summary)
 }
 
@@ -114,12 +122,12 @@ pure func sizes(items: [Item]) -> int = foldl(\n i. n + i.size - length(noteFor(
 pure func noteFor(i: Item) -> string = if i.tool == "recall" then "[Left out again: recall ${clip(i.arguments, 40)}. Call it once more only for a fact your notes lack.]" else "[Left out to save room: ${i.tool} ${clip(i.arguments, 160)}, ${show(i.lines)} lines. The recall tool with n ${show(i.n)} returns them for a while, if your notes lack something.]"
 
 pure func survey(log: [Entry]) -> Room {
-  let empty = { tokens: 0, items: [], asked: 0, kind: Notes, reply: "", tries: 0, cut: 0, summary: "", parts: [] }
+  let empty = { tokens: 0, items: [], fresh: [], asked: 0, kind: Notes, reply: "", tries: 0, cut: 0, summary: "", parts: [] }
   let r = foldl(scanEntry, { n: 0, at: 0, known: 0, counted: false, calls: [], room: empty }, log)
   finish(r.room, r.known)
 }
 
-pure func finish(r: Room, known: int) -> Room = { r | tokens: if r.tokens < 0 then 0 else r.tokens, items: filter(\i. mayLeaveOut(i.n, known, i.size, length(noteFor(i))), reverse(r.items)) }
+pure func finish(r: Room, known: int) -> Room = { r | tokens: if r.tokens < 0 then 0 else r.tokens, fresh: filter(\i. i.n > known, reverse(r.items)), items: filter(\i. mayLeaveOut(i.n, known, i.size, length(noteFor(i))), reverse(r.items)) }
 
 -- About how many tokens the next request takes.
 export pure func tokens(log: [Entry]) -> int ! {}
@@ -130,7 +138,7 @@ ensures { result >= 0 }
 -- (tokens, results left, characters in all, requests for a handoff).
 pure func afterEntries(more: [Entry]) -> (int, [int], int, int) tests [
   (([Counted(4000), Said(message("assistant", ""))]), (4000, [1, 2, 3], 12015, 0)),
-  (([LeftOut([{ n: 1, note: "" }, { n: 2, note: "" }])]), (2064, [], 4257, 0)),
+  (([LeftOut([{ n: 1, note: "" }, { n: 2, note: "" }])]), (2003, [], 4015, 0)),
   (([Asked(Handoff, "<harness>"), Said(message("assistant", "")), Cut({ upTo: 3, note: "", summary: "s" })]), (3005, [2, 3], 8020, 0))
 ] {
   let step = \id. [Said({ message("assistant", "") | tool_calls: [{ id: id, name: "read", arguments: "" }] }), Said({ message("tool", repeat("x", 4000)) | tool_call_id: id })]
@@ -222,6 +230,47 @@ pure func ownWay(r: Room, upTo: int, force: bool, question: string, say: [string
   if force then cutOff(r, upTo, noteWith(r.summary), r.summary, say ++ [if r.summary == "" then "there was no room to write a summary first" else "there was no room for a new summary, so the last one stays"])
   else askFor(Handoff, question, say ++ ["the conversation is long; asked the model for a summary to go on from"])
 
+-- ---- New results that don't fit ----
+
+-- The most characters each result may have, so that together they take `room`. Small ones leave more to the others.
+pure func share(sizes: [int], room: int) -> int tests [
+  (([], 90), 90), (([10, 500, 500], 210), 100), (([10, 20], 90), 90), (([100, 100, 100], 90), 30), (([10, 40, 900], 100), 50)
+] {
+  let count = listLength(sizes)
+  if count == 0 then room else {
+    let each = room / count
+    let big = filter(\n. n > each, sizes)
+    if listLength(big) == count || listLength(big) == 0 then (if listLength(big) == 0 then room else each)
+    else share(big, room - foldl(\sum n. if n > each then sum else sum + n, 0, sizes))
+  }
+}
+
+-- The start and end of a result, `max` characters with the note between them.
+pure func ends(n: int, text: string, max: int) -> string ! {}
+requires { max >= 1000 }
+ensures { length(result) <= max || result == text }
+{
+  let size = length(text)
+  if size <= max then text else {
+    let head = (max - 250) * 2 / 3
+    let tail = max - 250 - head
+    "${substring(text, 0, head)}\n[... Characters ${show(head)} to ${show(size - tail)} don't fit and are not shown. The recall tool with n ${show(n)} and from ${show(head)} returns them. Ask for less at once. ...]\n${substring(text, size - tail, size)}"
+  }
+}
+
+pure func total(items: [Item]) -> int = foldl(\n i. n + i.size, 0, items)
+
+-- Shortens new results to fit in `room` characters, but none below 1000.
+pure func fit(log: [Entry], fresh: [Item], room: int) -> Change {
+  let each = share(map(\i. i.size, fresh), room)
+  let max = if each < 1000 then 1000 else each
+  let texts = filter(\m. m.role == "tool", messages(log))
+  let out = filterMap(\i. if i.size <= max then None else Some({ n: i.n, was: i.size, note: ends(i.n, getOrElse(nth(texts, i.n), ""), max) }), fresh)
+  let saved = foldl(\n o. n + o.was - length(o.note), 0, out) / 3
+  if saved < 1 then none([])
+  else { add: [LeftOut(map(\o. { n: o.n, note: o.note }, out))], saved: saved, say: ["made room: ${show(listLength(out))} new tool results were too long to fit, so the model gets the start and end of each; the session keeps them"] }
+}
+
 -- Full: over the limit. Refused: the provider would not take it. Wanted: the person asked for it.
 export type Why = Full | Refused | Wanted deriving (Eq)
 
@@ -229,9 +278,35 @@ export type Why = Full | Refused | Wanted deriving (Eq)
 -- It does a lot at once and rarely, because each change makes the provider read everything afresh.
 export func makeRoom[e](log: [Entry], limit: int, why: Why, pick: Choice -> Option[Result[[int], string]] ! {e}, summarise: Older -> Option[Result[Answer, string]] ! {e}) -> Change ! {e}
 requires { limit > 0 }
-ensures { result.saved >= 0, listLength(result.add) <= 1, result.saved == 0 || listLength(result.add) == 1 }
+ensures { result.saved >= 0, listLength(result.add) <= 2, result.saved == 0 || listLength(result.add) > 0 }
 {
   let r = survey(log)
+  let new = total(r.fresh)
+  match why {
+    Wanted => fromOlder(log, r, limit, why, pick, summarise),
+    Full => {
+      -- A quarter over is let be. Beyond that, new results get what the rest leaves, and at least a quarter of the limit.
+      let left = limit - (r.tokens - new / 3)
+      let shorter = if r.tokens <= limit + limit / 4 then none([]) else fit(log, r.fresh, (if left < limit / 4 then limit / 4 else left) * 3)
+      -- Shortening doesn't put off the rest: it was over the limit, so it is full.
+      let log2 = log ++ shorter.add
+      let r2 = if listLength(shorter.add) == 0 then r else survey(log2)
+      let c = fromOlder(log2, if r.tokens >= limit && r2.tokens < limit then { r2 | tokens: limit } else r2, limit, why, pick, summarise)
+      { add: shorter.add ++ c.add, saved: shorter.saved + c.saved, say: shorter.say ++ c.say }
+    },
+    -- New results go first if they are more than half of it all. The other way is tried if that saves nothing.
+    Refused => {
+      let shorter = fit(log, r.fresh, new / 2)
+      if shorter.saved > 0 && new * 2 > foldl(\n p. n + p.size, 0, r.parts) then shorter else {
+        let c = fromOlder(log, r, limit, why, pick, summarise)
+        if c.saved > 0 then c else shorter
+      }
+    }
+  }
+}
+
+-- What the model has seen gives way: old results first, then older messages.
+func fromOlder[e](log: [Entry], r: Room, limit: int, why: Why, pick: Choice -> Option[Result[[int], string]] ! {e}, summarise: Older -> Option[Result[Answer, string]] ! {e}) -> Change ! {e} {
   -- Once the model has written its part, go ahead while it is fresh.
   let target = roomTarget(r.tokens, limit, why != Full || r.asked > 1)
   let upTo = cutAt(r.parts, target * 2)
@@ -282,7 +357,7 @@ ensures { match result { Said(m) => not isPerson(m), _ => false } }
 -- Offer it once `leftOut` is true. Before that, short jobs would pay for it and not need it.
 export pure func recallTool() -> ToolSchema ! {}
 ensures { result.name == "recall" }
-= { name: "recall", description: "Get back an old tool result that was left out to save room. It will be left out again when room runs short, so in the same reply as your next tool call, write down the facts you still need from it. It shows what was true then; read the file again if you need it as it is now.", parameters: "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"description\":\"The number given where it was left out\"}},\"required\":[\"n\"]}" }
+= { name: "recall", description: "Get back a tool result, or part of one, that was left out to save room. It will be left out again when room runs short, so in the same reply as your next tool call, write down the facts you still need from it. It shows what was true then; read the file again if you need it as it is now.", parameters: "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"description\":\"The number given where it was left out\"},\"from\":{\"type\":\"integer\",\"description\":\"Leave out this many characters at the start\"}},\"required\":[\"n\"]}" }
 
 -- What the recall tool answers.
 export pure func recall(log: [Entry], arguments: string) -> string ! {}
@@ -291,7 +366,10 @@ ensures { result != "" }
   Err(_) => "error: the arguments are not valid JSON",
   Ok(j) => match getInt(j, "n") {
     Some(n) => match nth(filter(\m. m.role == "tool", messages(log)), n) {
-      Some(t) => if endsWith(t, reminder()) then t else "${t}${reminder()}",
+      Some(whole) => {
+        let t = match getInt(j, "from") { Some(k) if k > 0 => substring(whole, if k > length(whole) then length(whole) else k, length(whole)), _ => whole }
+        if endsWith(t, reminder()) then t else "${t}${reminder()}"
+      },
       None => "error: there is no tool result with that number"
     },
     None => "error: the argument \"n\" is missing"

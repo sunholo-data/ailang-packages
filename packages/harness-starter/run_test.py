@@ -193,6 +193,15 @@ def test_a_very_long_result_is_no_trouble(run):
     assert text(lines).endswith("end")
 
 
+def test_new_results_too_big_to_fit_are_shortened(run, tmp_path):
+    for n in "ab":
+        (tmp_path / n).write_text("".join(f"{n} fact {i}\n" for i in range(900)))
+    seen, lines = run([{"tools": [("read", {"path": "a"}), ("read", {"path": "b"})]}, {"tools": [("recall", {"n": 2, "from": 4000})]}, {"say": "done"}], "go", context="4000")
+    first = held(seen[1], "result")
+    assert all(f"{n} fact 0" in t and f"{n} fact 899" in t and f"{n} fact 450" not in t for n, t in zip("ab", first)) and sum(map(len, first)) <= 12000
+    assert "recall" in seen[1][1] and "b fact 899" in held(seen[2], "result")[2] and "b fact 0\n" not in held(seen[2], "result")[2] and "done" in text(lines)
+
+
 def test_a_summary_stands_in_when_that_is_not_enough(run):
     writing = {"tools": [("write", {"path": "w", "content": "text " * 1500})]}
     summary = "Goal: go. Done: wrote w three times and checked each. Next: say done. The number to remember is 4711."

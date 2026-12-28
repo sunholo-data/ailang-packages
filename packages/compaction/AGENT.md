@@ -10,7 +10,10 @@ Pure: it works on a list and does no input or output. It suits any provider, and
 3. **Handoff.** If that would not be enough, the model is asked for a summary instead. The summary then stands in for its
    older replies and calls.
 
-It does nothing when it would save less than a tenth of the limit, because each change makes the provider read everything
+If the results of the last step take it more than a quarter over the limit, they are shortened first: the model gets the start and end of each, and `recall` with
+`from` returns the rest. They get the room that is left, and at least a quarter of the limit. So set the limit to at most three quarters of what the model takes.
+
+Otherwise it does nothing when it would save less than a tenth of the limit, because each change makes the provider read everything
 afresh.
 
 ## Use
@@ -47,7 +50,7 @@ Pass functions in place of the built-in ones. They may have effects, such as ask
 
 - Every message from the person stays, and so does the system prompt.
 - A call is never sent without its result, or a result without its call.
-- A result the model has not seen yet stays.
+- A result the model has not seen yet is never left out. If it doesn't fit, its start and end are sent.
 
 `ailang verify` proves the rules that decide what may go (`rules`). The rest is tested, partly by playing an agent for
 hundreds of steps.
