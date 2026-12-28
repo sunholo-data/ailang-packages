@@ -10,7 +10,7 @@ HERE = pathlib.Path(__file__).parent
 
 def start(tmp_path, *commands):
     return subprocess.Popen(["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Process,Stream", "--process-allowlist", "sh", "--stream-allow-domains", "none.invalid",
-                             "--no-print", "--entry", "main", "--args-json", json.dumps({"inbox": str(tmp_path / "inbox"), "commands": commands}), HERE / "demo.ail"], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             "--no-print", "--entry", "main", "--args-json", json.dumps({"commands": commands}), HERE / "demo.ail"], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
 def run(tmp_path, *commands):
@@ -24,7 +24,6 @@ def test_answers_come_in_the_order_given(tmp_path):
     ended, heard = run(tmp_path, "sleep 0.6; echo slow", "echo a b; echo; echo 'x 1'", "echo broke; exit 3", "true")
     assert ended == ["ended 0 slow", "ended 0 a b||x 1", "ended 3 broke", "ended 0 "]
     assert heard[-1] == "heard slow" and "heard a b" in heard
-    assert not (tmp_path / "inbox").exists()
 
 
 def test_only_so_many_at_once(tmp_path):

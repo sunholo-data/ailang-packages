@@ -5,7 +5,7 @@ cached, and hidden reasoning is kept between steps. For Claude 4.6 and later; Ha
 
 ## Modules
 
-- `sunholo/anthropic_messages/client`: `ask(server, request, hear)`. Effects: `Stream`, `SharedMem`, and those of `hear`.
+- `sunholo/anthropic_messages/client`: `ask(server, request, hear)`. Effects: `Stream`, and those of `hear`.
 - `sunholo/anthropic_messages/wire` (pure): `request`, `finished`, `refused`, `pieceOf`, and the types `Finished`,
   `Native`, `Piece`, `Trouble`.
 
@@ -21,7 +21,7 @@ match ask({ url: "https://api.anthropic.com/v1", key: key }, { model: "claude-ha
 }
 ```
 
-Run with `--caps Stream,SharedMem --stream-allow-domains api.anthropic.com`.
+Run with `--caps Stream --stream-allow-domains api.anthropic.com`.
 
 ## Rules
 

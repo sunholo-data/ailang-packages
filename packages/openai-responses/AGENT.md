@@ -5,7 +5,7 @@ older API `std/ai` uses, and here tool arguments also stream and hidden reasonin
 
 ## Modules
 
-- `sunholo/openai_responses/client`: `ask(server, request, hear)`. Effects: `Stream`, `SharedMem`, and those of `hear`.
+- `sunholo/openai_responses/client`: `ask(server, request, hear)`. Effects: `Stream`, and those of `hear`.
 - `sunholo/openai_responses/wire` (pure): `request`, `finished`, `refused`, `pieceOf`, and the types `Finished`,
   `Native`, `Piece`, `Trouble`.
 
@@ -21,7 +21,7 @@ match ask({ url: "https://api.openai.com/v1", key: key }, { model: model, effort
 }
 ```
 
-Run with `--caps Stream,SharedMem --stream-allow-domains api.openai.com`.
+Run with `--caps Stream --stream-allow-domains api.openai.com`.
 
 ## Rules
 
