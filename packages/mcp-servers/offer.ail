@@ -1,0 +1,104 @@
+module sunholo/mcp_servers/offer
+
+-- What the model is offered, and what its calls mean. Pure.
+import std/ai (ToolSchema)
+import std/crypto (sha256Hex)
+import std/json (Json, decode, encode, get, getObject, getString, ja, jo, js, kv)
+import std/list (any, concat, filter, find, flatMap, length as listLength, map)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, length, split, startsWith, substring, trim)
+import ./config (Server, safe)
+
+export type Tool = { name: string, about: string, schema: Json }
+
+export type Found = { server: Server, tools: [Tool] }
+
+export type Call = { server: Server, tool: string, arguments: Json }
+
+pure func short(s: string, most: int) -> string = if length(s) <= most then s else "${substring(s, 0, most)}..."
+
+-- Providers allow 64 characters.
+export pure func toolName(server: string, tool: string) -> string ! {}
+ensures { length(result) <= 64 }
+{
+  let whole = "mcp__${safe(server)}__${safe(tool)}"
+  if length(whole) <= 64 then whole else "${substring(whole, 0, 55)}_${substring(sha256Hex(whole), 0, 8)}"
+}
+
+-- Providers want an object, and Claude refuses choices at its top level.
+pure func clean(j: Json) -> Json = match j {
+  JObject(kvs) => if getString(j, "type") == Some("object") then JObject(filter(\p. p.key != "oneOf" && p.key != "anyOf" && p.key != "allOf" && p.key != "$schema", kvs)) else empty(),
+  _ => empty()
+}
+
+pure func empty() -> Json = jo([kv("type", js("object")), kv("properties", jo([]))])
+
+pure func firstLine(s: string) -> string = match split(trim(s), "\n") { l :: _ => l, [] => "" }
+
+pure func grouped(f: Found, most: int) -> bool = listLength(f.tools) > most
+
+pure func groupName(f: Found) -> string = toolName(f.server.name, "")
+
+pure func group(f: Found) -> ToolSchema = {
+  name: groupName(f),
+  description: "The tools of the MCP server ${f.server.name}. Leave out `arguments` to see what a tool needs. Tools:\n${join("\n", map(\t. "- ${t.name}: ${short(firstLine(t.about), 120)}", f.tools))}",
+  parameters: encode(jo([
+    kv("type", js("object")),
+    kv("properties", jo([kv("tool", jo([kv("type", js("string")), kv("enum", ja(map(\t. js(t.name), f.tools)))])), kv("arguments", jo([kv("type", js("object")), kv("description", js("What to pass to the tool; {} if it needs nothing"))]))])),
+    kv("required", ja([js("tool")]))
+  ]))
+}
+
+-- One tool for each, but a single one for a server that has more than `most`, so a large server doesn't fill every request.
+export pure func schemas(found: [Found], most: int) -> [ToolSchema] ! {}
+requires { most > 0 }
+ensures { listLength(found) > 0 || listLength(result) == 0 }
+= flatMap(\f. if grouped(f, most) then [group(f)] else map(\t. { name: toolName(f.server.name, t.name), description: short(t.about, 2000), parameters: encode(clean(t.schema)) }, f.tools), found)
+
+-- What a call means: None if it is not for these servers, Err with the answer if nothing is to be run.
+export pure func meant(found: [Found], most: int, name: string, arguments: string) -> Option[Result[Call, string]] ! {}
+requires { most > 0 }
+= if not startsWith(name, "mcp__") then None else match filter(\f. if grouped(f, most) then name == groupName(f) else any(\t. toolName(f.server.name, t.name) == name, f.tools), found) {
+  [] => None,
+  f :: _ => match decode(if trim(arguments) == "" then "{}" else arguments) {
+    Err(_) => Some(Err("error: the arguments are not valid JSON")),
+    Ok(j) => Some(if grouped(f, most) then inGroup(f, j) else direct(f, name, j))
+  }
+}
+
+pure func direct(f: Found, name: string, j: Json) -> Result[Call, string] = match find(\t. toolName(f.server.name, t.name) == name, f.tools) {
+  Some(t) => Ok({ server: f.server, tool: t.name, arguments: j }),
+  None => Err("error: there is no tool ${name}")
+}
+
+pure func inGroup(f: Found, j: Json) -> Result[Call, string] {
+  let wanted = getOrElse(getString(j, "tool"), "")
+  match find(\t. t.name == wanted, f.tools) {
+    None => Err("error: ${f.server.name} has no tool ${wanted}. It has: ${join(", ", map(\t. t.name, f.tools))}"),
+    Some(t) => match get(j, "arguments") {
+      None => Err("${t.name}: ${t.about}\nIts arguments: ${encode(clean(t.schema))}"),
+      -- Some models write the object as text.
+      Some(JString(s)) => match decode(s) { Ok(JObject(o)) => Ok({ server: f.server, tool: t.name, arguments: JObject(o) }), _ => Err("error: `arguments` must be an object") },
+      Some(JObject(o)) => Ok({ server: f.server, tool: t.name, arguments: JObject(o) }),
+      Some(_) => Err("error: `arguments` must be an object")
+    }
+  }
+}
+
+pure func item(j: Json) -> string = match getString(j, "type") {
+  Some("text") => getOrElse(getString(j, "text"), ""),
+  Some("resource") => match get(j, "resource") { Some(r) => getOrElse(getString(r, "text"), "[a file: ${getOrElse(getString(r, "uri"), "no address")}]"), None => "[a file]" },
+  Some("resource_link") => "[a file: ${getOrElse(getString(j, "uri"), "no address")}]",
+  Some(kind) => "[${kind}, not shown]",
+  None => ""
+}
+
+-- What the model gets back.
+export pure func answer(items: [Json], structured: Option[Json], failed: bool) -> string ! {}
+ensures { result != "" }
+{
+  let said = trim(join("\n", map(item, items)))
+  let all = match structured { Some(j) if said == "" => encode(j), _ => said }
+  if failed then "error: ${if all == "" then "the tool failed and did not say why" else all}" else if all == "" then "(no output)" else all
+}

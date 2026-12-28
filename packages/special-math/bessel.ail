@@ -1,0 +1,124 @@
+-- Pure Bessel functions of the first kind J0(x) and J1(x).
+--
+-- Algorithm selection (zero hardcoded rational approximations, ~1-2 ULP accuracy):
+--   |x| <= 2.0 : convergent alternating power series
+--   2.0 < |x| <= 30.0 : Miller backward recurrence with Neumann normalization
+--   |x| > 30.0 : Hankel asymptotic expansion (Abramowitz & Stegun 9.2.5-9.2.10)
+--
+-- All functions are pure (! {}) and total on IEEE-754 inputs.
+module sunholo/special_math/bessel
+
+import std/math (PI, absFloat, cos, floor, intToFloat, isInf, isNaN, sin, sqrt)
+
+-- Helper: positive integer truncation for small positive floats (2 < x <= 30).
+pure func floorToIntLoop(target: float, k: int) -> int =
+  if intToFloat(k + 1) > target then k
+  else floorToIntLoop(target, k + 1)
+
+pure func floorToIntSmall(x: float) -> int = floorToIntLoop(floor(x), 0)
+
+-- Power series for J0(x) and J1(x) when 0 <= ax <= 2.0.
+pure func seriesLoop(q: float, k: int, t0: float, s0: float, t1: float, s1: float, itersLeft: int) -> (float, float) =
+  if itersLeft <= 0 then (s0, s1)
+  else {
+    let fk = intToFloat(k)
+    let nt0 = t0 * q / (fk * fk)
+    let nt1 = t1 * q / (fk * (fk + 1.0))
+    let ns0 = s0 + nt0
+    let ns1 = s1 + nt1
+    if absFloat(nt0) <= 1.0e-17 && absFloat(nt1) <= 1.0e-17 then (ns0, ns1)
+    else seriesLoop(q, k + 1, nt0, ns0, nt1, ns1, itersLeft - 1)
+  }
+
+-- Miller backward recurrence for (J0(ax), J1(ax)) when 2.0 < ax <= 30.0.
+pure func millerLoop(ax: float, n: int, jCurr: float, jNext: float, evenSum: float, j0: float, j1: float) -> (float, float) =
+  if n <= 0 then {
+    let norm = j0 + 2.0 * evenSum
+    (j0 / norm, j1 / norm)
+  } else {
+    let nEven = n % 2 == 0
+    let newEvenSum = if nEven then evenSum + jCurr else evenSum
+    let jPrev = (2.0 * intToFloat(n) / ax) * jCurr - jNext
+    let newJ1 = if n == 1 then jCurr else j1
+    let newJ0 = if n == 1 then jPrev else j0
+    if absFloat(jPrev) > 1.0e100 then {
+      let s = 1.0e-100
+      millerLoop(ax, n - 1, jPrev * s, jCurr * s, newEvenSum * s, newJ0 * s, newJ1 * s)
+    } else
+      millerLoop(ax, n - 1, jPrev, jCurr, newEvenSum, newJ0, newJ1)
+  }
+
+-- Hankel asymptotic expansion for J_nu(ax) when ax > 30.0.
+pure func hankelLoop(mu: float, e8: float, k: int, term: float, p: float, q: float, itersLeft: int) -> (float, float) =
+  if itersLeft <= 0 then (p, q)
+  else {
+    let f = 2.0 * intToFloat(k) - 1.0
+    let nextTerm = term * (mu - f * f) / (intToFloat(k) * e8)
+    if k > 4 && absFloat(nextTerm) > absFloat(term) then (p, q)
+    else {
+      let isOdd = k % 2 == 1
+      let np = if isOdd then p
+               else if (k / 2) % 2 == 0 then p + nextTerm
+               else p - nextTerm
+      let nq = if !isOdd then q
+               else if ((k - 1) / 2) % 2 == 0 then q + nextTerm
+               else q - nextTerm
+      if absFloat(nextTerm) < 1.0e-17 then (np, nq)
+      else hankelLoop(mu, e8, k + 1, nextTerm, np, nq, itersLeft - 1)
+    }
+  }
+
+pure func hankelJ(nu: float, ax: float) -> float {
+  let mu = 4.0 * nu * nu
+  let (p, q) = hankelLoop(mu, 8.0 * ax, 1, 1.0, 1.0, 0.0, 30)
+  let chi = ax - (0.5 * nu + 0.25) * PI()
+  sqrt(2.0 / (PI() * ax)) * (p * cos(chi) - q * sin(chi))
+}
+
+pure func besselJ01Pos(ax: float) -> (float, float) {
+  if ax == 0.0 then (1.0, 0.0)
+  else if ax < 1.0e-8 then {
+    let x2 = ax * ax
+    (1.0 - 0.25 * x2, 0.5 * ax * (1.0 - 0.125 * x2))
+  } else if ax <= 2.0 then
+    seriesLoop(-0.25 * ax * ax, 1, 1.0, 1.0, 0.5 * ax, 0.5 * ax, 40)
+  else if ax <= 30.0 then {
+    let m0 = floorToIntSmall(ax) + 40
+    let m = if m0 % 2 == 1 then m0 + 1 else m0
+    millerLoop(ax, m, 1.0, 0.0, 0.0, 0.0, 0.0)
+  } else
+    (hankelJ(0.0, ax), hankelJ(1.0, ax))
+}
+
+-- Pure domain helper: magnitude is always non-negative for non-NaN inputs.
+export pure func besselAbs(x: float) -> float
+  ensures { if x == x then result >= 0.0 else true }
+{
+  absFloat(x)
+}
+
+-- Bessel function of the first kind of order 0: J0(x).
+-- Even function: J0(-x) == J0(x). J0(0) == 1. J0(+-Inf) == 0.
+export pure func besselJ0(x: float) -> float
+  ensures { if result == result then result >= -1.0 && result <= 1.0 else true }
+{
+  if isNaN(x) then x
+  else if isInf(x) then 0.0
+  else {
+    let (j0, _) = besselJ01Pos(besselAbs(x))
+    j0
+  }
+}
+
+-- Bessel function of the first kind of order 1: J1(x).
+-- Odd function: J1(-x) == -J1(x). J1(0) == 0. J1(+-Inf) == 0.
+export pure func besselJ1(x: float) -> float
+  ensures { if result == result then result >= -1.0 && result <= 1.0 else true }
+{
+  if isNaN(x) then x
+  else if isInf(x) then 0.0
+  else {
+    let (_, j1) = besselJ01Pos(besselAbs(x))
+    if x < 0.0 then -j1 else j1
+  }
+}

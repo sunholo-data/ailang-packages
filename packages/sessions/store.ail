@@ -1,0 +1,77 @@
+module sunholo/sessions/store
+
+-- Session files on disk. Each thing is added before the next step is taken, so a run that is stopped,
+-- however it is stopped, can go on.
+import std/fs (appendFileResult, fileExists, isDir, listDir, mkdirAllResult, readFileResult)
+import std/json (Json, decode, getString)
+import std/list (filter, length as listLength, maximumString, take)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (endsWith, join, replace, split)
+import pkg/sunholo/compaction/log (Entry, encode)
+import ./file (About, Kept, Session, header, line, modelLine, parse, stepLine)
+
+pure func parentOf(path: string) -> string tests [("/a/b.jsonl", "/a"), ("b", "."), ("a/b", "a")] {
+  let parts = split(path, "/")
+  if listLength(parts) < 2 then "." else join("/", take(listLength(parts) - 1, parts))
+}
+
+func write(path: string, l: string) -> Result[(), string] ! {FS} = appendFileResult(path, "${l}\n")
+
+-- The folder for sessions started in `cwd`.
+export pure func folder(root: string, cwd: string) -> string ! {}
+ensures { result != "" }
+tests [(("/h", "/a/b"), "/h/-a-b")] { "${root}/${replace(cwd, "/", "-")}" }
+
+-- A new file at `path`, which must not exist yet.
+export func createAt(path: string, about: About, more: [{ key: string, value: Json }]) -> Result[string, string] ! {FS}
+ensures { match result { Ok(p) => p == path, Err(why) => why != "" } }
+{
+  if fileExists(path) then Err("there is already a session at ${path}") else match mkdirAllResult(parentOf(path)) {
+    Err(e) => Err("could not create ${parentOf(path)}: ${e}"),
+    Ok(_) => match write(path, header(about, more)) { Ok(_) => Ok(path), Err(e) => Err("could not write ${path}: ${e}") }
+  }
+}
+
+-- A new file in `dir`, named by the time in milliseconds and `id`, which tells apart runs that start together: the process id does.
+export func create(dir: string, now: int, id: int, about: About, more: [{ key: string, value: Json }]) -> Result[string, string] ! {FS}
+requires { now > 0 }
+ensures { match result { Ok(p) => p != "", Err(why) => why != "" } }
+{ createAt("${dir}/${show(now)}-${show(id)}.jsonl", about, more) }
+
+export func add(path: string, e: Entry) -> Result[(), string] ! {FS}
+requires { path != "" }
+{ write(path, encode(e)) }
+
+export func keepStep(path: string, k: Kept) -> Result[(), string] ! {FS}
+requires { path != "" }
+{ write(path, stepLine(k)) }
+
+-- From here on the session uses this model.
+export func useModel(path: string, model: string, effort: string) -> Result[(), string] ! {FS}
+requires { model != "" }
+{ write(path, modelLine(model, effort)) }
+
+-- A line of your own. Keys that already mean something: role, usage, trim, cut, model, native_for.
+export func note(path: string, key: string, value: Json) -> Result[(), string] ! {FS}
+requires { key != "" }
+{ write(path, line(key, value)) }
+
+export func load(path: string) -> Result[Session, string] ! {FS}
+ensures { match result { Ok(s) => s.path == path, Err(_) => true } }
+{ match readFileResult(path) { Ok(t) => Ok(parse(path, t)), Err(e) => Err(e) } }
+
+-- The newest session started in `cwd`. Two folders can share a name here (/a/b-c and /a-b/c), so the file itself says where it was.
+export func latest(dir: string, cwd: string) -> Option[string] ! {FS}
+ensures { match result { Some(p) => p != "", None => true } }
+{ if isDir(dir) then newest(dir, cwd, filter(\f. endsWith(f, ".jsonl"), listDir(dir))) else None }
+
+func newest(dir: string, cwd: string, files: [string]) -> Option[string] ! {FS} = match maximumString(files) {
+  None => None,
+  Some(f) => if startedIn("${dir}/${f}") == Some(cwd) then Some("${dir}/${f}") else newest(dir, cwd, filter(\g. g != f, files))
+}
+
+func startedIn(path: string) -> Option[string] ! {FS} = match readFileResult(path) {
+  Ok(t) => match split(t, "\n") { l :: _ => (match decode(l) { Ok(j) => getString(j, "cwd"), Err(_) => None }), [] => None },
+  Err(_) => None
+}

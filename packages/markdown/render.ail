@@ -1,0 +1,197 @@
+-- Pure XSS-safe HTML and plain-text renderers for Markdown ASTs.
+module sunholo/markdown/render
+
+import std/list (map as listMap)
+import std/string (charAtOr, charCode, concat as strConcat, intToStr, join as strJoin, length, replaceMany, toLower)
+import ./ast (
+  Block, BlockQuote, BulletList, Code, CodeBlock, Emph, HardBreak, Heading,
+  Image, Inline, Link, OrderedList, Paragraph, SoftBreak, Strong, Table,
+  TableCell, TableRow, Text, ThematicBreak, clampHeadingLevel
+)
+import ./parser (parse)
+
+-- Escape HTML special characters (&, <, >, ", ') in a single pass.
+export pure func escapeHtml(s: string) -> string
+  ensures { (s == "") == (result == "") }
+{
+  replaceMany(s, [
+    ("&", "&amp;"),
+    ("<", "&lt;"),
+    (">", "&gt;"),
+    ("\"", "&quot;"),
+    ("'", "&#39;")
+  ])
+}
+
+pure func stripCtrlAndWs(s: string, i: int, n: int, acc: string) -> string =
+  if i >= n then acc
+  else {
+    let ch = charAtOr(s, i, "")
+    let code = charCode(ch)
+    if code <= 32 then stripCtrlAndWs(s, i + 1, n, acc)
+    else stripCtrlAndWs(s, i + 1, n, "${acc}${ch}")
+  }
+
+pure func findSchemeEnd(s: string, i: int, n: int) -> int =
+  if i >= n then -1
+  else {
+    let ch = charAtOr(s, i, "")
+    if ch == ":" then i
+    else if ch == "/" || ch == "?" || ch == "#" then -1
+    else findSchemeEnd(s, i + 1, n)
+  }
+
+pure func isAllowedScheme(scheme: string) -> bool =
+  scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel"
+
+-- True iff a URL is safe for use in href/src attributes.
+-- Strips ASCII control/whitespace bytes before scheme extraction to block
+-- obfuscated schemes such as "java\tscript:", "  JaVaScRiPt:", "data:", "vbscript:".
+-- Relative paths, query strings, and #fragments are allowed.
+export pure func isSafeUrl(url: string) -> bool
+  ensures { url != "" || result }
+{
+  let cleaned = stripCtrlAndWs(url, 0, length(url), "")
+  let colonIdx = findSchemeEnd(cleaned, 0, length(cleaned))
+  if colonIdx < 0 then true
+  else {
+    let scheme = toLower(charSlice(cleaned, 0, colonIdx))
+    isAllowedScheme(scheme)
+  }
+}
+
+pure func charSlice(s: string, start: int, end: int) -> string =
+  charSliceLoop(s, start, end, "")
+
+pure func charSliceLoop(s: string, i: int, end: int, acc: string) -> string =
+  if i >= end then acc
+  else charSliceLoop(s, i + 1, end, "${acc}${charAtOr(s, i, "")}")
+
+-- Return the URL unchanged when safe, or "" when rejected by isSafeUrl.
+export pure func sanitizeUrl(url: string) -> string
+  ensures { (result == "") || (result == url) }
+{
+  if isSafeUrl(url) then url else ""
+}
+
+pure func renderInlinesHtml(inls: [Inline]) -> string =
+  strConcat(listMap(renderInlineHtml, inls))
+
+pure func renderInlineHtml(inl: Inline) -> string =
+  match inl {
+    Text(t) => escapeHtml(t),
+    Strong(children) => "<strong>${renderInlinesHtml(children)}</strong>",
+    Emph(children) => "<em>${renderInlinesHtml(children)}</em>",
+    Code(c) => "<code>${escapeHtml(c)}</code>",
+    Link(url, label) => {
+      let safe = escapeHtml(sanitizeUrl(url))
+      "<a href=\"${safe}\">${renderInlinesHtml(label)}</a>"
+    },
+    Image(url, alt) => {
+      let safe = escapeHtml(sanitizeUrl(url))
+      "<img src=\"${safe}\" alt=\"${escapeHtml(alt)}\" />"
+    },
+    SoftBreak => "\n",
+    HardBreak => "<br />\n"
+  }
+
+pure func renderItemHtml(blocks: [Block]) -> string =
+  match blocks {
+    [Paragraph(inls)] => "<li>${renderInlinesHtml(inls)}</li>",
+    _ => "<li>${toHtml(blocks)}</li>"
+  }
+
+pure func renderTableCellHtml(tag: string, cell: TableCell) -> string =
+  "<${tag}>${renderInlinesHtml(cell.inlines)}</${tag}>"
+
+pure func renderTableRowHtml(row: TableRow) -> string =
+  "<tr>${strConcat(listMap(\c. renderTableCellHtml("td", c), row.cells))}</tr>"
+
+pure func renderBlockHtml(b: Block) -> string =
+  match b {
+    Heading(lvl, inls) => {
+      let h = intToStr(clampHeadingLevel(lvl))
+      "<h${h}>${renderInlinesHtml(inls)}</h${h}>"
+    },
+    Paragraph(inls) => "<p>${renderInlinesHtml(inls)}</p>",
+    CodeBlock(lang, code) =>
+      if lang == "" then "<pre><code>${escapeHtml(code)}</code></pre>"
+      else "<pre><code class=\"language-${escapeHtml(lang)}\">${escapeHtml(code)}</code></pre>",
+    BlockQuote(children) => "<blockquote>\n${toHtml(children)}\n</blockquote>",
+    BulletList(items) => "<ul>\n${strJoin("\n", listMap(renderItemHtml, items))}\n</ul>",
+    OrderedList(start, items) => {
+      let attr = if start == 1 then "" else " start=\"${intToStr(start)}\""
+      "<ol${attr}>\n${strJoin("\n", listMap(renderItemHtml, items))}\n</ol>"
+    },
+    ThematicBreak => "<hr />",
+    Table(header, rows) => {
+      let ths = strConcat(listMap(\c. renderTableCellHtml("th", c), header))
+      let headHtml = "<thead><tr>${ths}</tr></thead>"
+      let bodyHtml = match rows {
+        [] => "",
+        _ => "<tbody>${strConcat(listMap(renderTableRowHtml, rows))}</tbody>"
+      }
+      "<table>${headHtml}${bodyHtml}</table>"
+    }
+  }
+
+-- Render a Markdown AST to XSS-safe HTML.
+export pure func toHtml(blocks: [Block]) -> string
+  ensures { match blocks { [] => result == "", _ => true } }
+{
+  match blocks {
+    [] => "",
+    _ => strJoin("\n", listMap(renderBlockHtml, blocks))
+  }
+}
+
+pure func renderInlinesPlain(inls: [Inline]) -> string =
+  strConcat(listMap(renderInlinePlain, inls))
+
+pure func renderInlinePlain(inl: Inline) -> string =
+  match inl {
+    Text(t) => t,
+    Strong(children) => renderInlinesPlain(children),
+    Emph(children) => renderInlinesPlain(children),
+    Code(c) => c,
+    Link(_, label) => renderInlinesPlain(label),
+    Image(_, alt) => alt,
+    SoftBreak => "\n",
+    HardBreak => "\n"
+  }
+
+pure func renderTableRowPlain(cells: [TableCell]) -> string =
+  strJoin(" | ", listMap(\c. renderInlinesPlain(c.inlines), cells))
+
+pure func renderBlockPlain(b: Block) -> string =
+  match b {
+    Heading(_, inls) => renderInlinesPlain(inls),
+    Paragraph(inls) => renderInlinesPlain(inls),
+    CodeBlock(_, code) => code,
+    BlockQuote(children) => toPlainText(children),
+    BulletList(items) => strJoin("\n", listMap(toPlainText, items)),
+    OrderedList(_, items) => strJoin("\n", listMap(toPlainText, items)),
+    ThematicBreak => "---",
+    Table(header, rows) => {
+      let h = renderTableRowPlain(header)
+      let rs = listMap(\r. renderTableRowPlain(r.cells), rows)
+      strJoin("\n", h :: rs)
+    }
+  }
+
+-- Extract plain text from a Markdown AST without markup or HTML tags.
+export pure func toPlainText(blocks: [Block]) -> string
+  ensures { match blocks { [] => result == "", _ => true } }
+{
+  match blocks {
+    [] => "",
+    _ => strJoin("\n\n", listMap(renderBlockPlain, blocks))
+  }
+}
+
+-- Convenience helper: parse Markdown source and render directly to XSS-safe HTML.
+export pure func renderHtml(md: string) -> string
+  ensures { md != "" || result == "" }
+{
+  toHtml(parse(md))
+}

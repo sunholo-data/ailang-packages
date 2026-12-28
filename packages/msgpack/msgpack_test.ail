@@ -1,0 +1,205 @@
+-- Tests, frozen official MessagePack hex oracle vectors, and round-trip properties for sunholo/msgpack.
+module sunholo/msgpack/msgpack_test
+
+import std/bytes as Bytes
+import std/list (length as listLen)
+import std/math (absFloat)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import ./types (MsgPackValue, MpNil, MpBool, MpInt, MpFloat, MpStr, MpBin, MpArray, MpMap, MsgPackError, UnexpectedEof, NeverUsedByte, UnsupportedTag, IntegerOverflow, TrailingBytes, InvalidHex, DepthLimitExceeded, errorMessage, valueEquals, typeTag)
+import ./codec (encode, decode, decodeAt, decodeWithMaxDepth, toHex, fromHex)
+
+pure func repeatByte(b: int, n: int, acc: [int]) -> bytes ! {} =
+  if n <= 0 then Bytes.fromInts(acc)
+  else repeatByte(b, n - 1, b :: acc)
+
+pure func makeStrN(code: int, n: int) -> string ! {} =
+  Bytes.toString(repeatByte(code, n, []))
+
+pure func makeArrayN(n: int, acc: [MsgPackValue]) -> [MsgPackValue] ! {} =
+  if n <= 0 then acc
+  else makeArrayN(n - 1, MpInt(n % 127) :: acc)
+
+pure func makeMapN(n: int, acc: [(MsgPackValue, MsgPackValue)]) -> [(MsgPackValue, MsgPackValue)] ! {} =
+  if n <= 0 then acc
+  else makeMapN(n - 1, (MpInt(n), MpBool(n % 2 == 0)) :: acc)
+
+pure func roundTrip(v: MsgPackValue) -> bool ! {} =
+  match decode(encode(v)) {
+    Ok(v2) => valueEquals(v, v2),
+    Err(_) => false
+  }
+
+pure func matchesHexVector(v: MsgPackValue, expectedHex: string) -> bool ! {} =
+  toHex(v) == expectedHex &&
+  match fromHex(expectedHex) {
+    Ok(v2) => valueEquals(v, v2),
+    Err(_) => false
+  }
+
+pure func isErrTag(r: Result[MsgPackValue, MsgPackError]) -> bool ! {} =
+  match r {
+    Err(_) => true,
+    Ok(_) => false
+  }
+
+-- Frozen MessagePack spec / Python 3 reference hex vectors
+
+test "official msgpack nil, bool, and fixint vectors" {
+  matchesHexVector(MpNil, "c0") &&
+  matchesHexVector(MpBool(false), "c2") &&
+  matchesHexVector(MpBool(true), "c3") &&
+  matchesHexVector(MpInt(0), "00") &&
+  matchesHexVector(MpInt(127), "7f") &&
+  matchesHexVector(MpInt(-1), "ff") &&
+  matchesHexVector(MpInt(-32), "e0")
+}
+
+test "uint8, uint16, uint32, uint64 canonical boundary vectors" {
+  matchesHexVector(MpInt(128), "cc80") &&
+  matchesHexVector(MpInt(255), "ccff") &&
+  matchesHexVector(MpInt(256), "cd0100") &&
+  matchesHexVector(MpInt(65535), "cdffff") &&
+  matchesHexVector(MpInt(65536), "ce00010000") &&
+  matchesHexVector(MpInt(4294967295), "ceffffffff") &&
+  matchesHexVector(MpInt(4294967296), "cf0000000100000000")
+}
+
+test "int8, int16, int32, int64 canonical negative boundary vectors" {
+  matchesHexVector(MpInt(-33), "d0df") &&
+  matchesHexVector(MpInt(-128), "d080") &&
+  matchesHexVector(MpInt(-129), "d1ff7f") &&
+  matchesHexVector(MpInt(-32768), "d18000") &&
+  matchesHexVector(MpInt(-32769), "d2ffff7fff") &&
+  matchesHexVector(MpInt(-2147483648), "d280000000") &&
+  matchesHexVector(MpInt(-2147483649), "d3ffffffff7fffffff")
+}
+
+test "float64 encode/decode vectors and float32 decode vector" {
+  matchesHexVector(MpFloat(3.141592653589793), "cb400921fb54442d18") &&
+  matchesHexVector(MpFloat(-0.5), "cbbfe0000000000000") &&
+  match fromHex("ca3fc00000") {
+    Ok(MpFloat(x)) => absFloat(x - 1.5) < 1e-12,
+    _ => false
+  }
+}
+
+test "official msgpack string, bin, array, and map vectors" {
+  matchesHexVector(MpStr(""), "a0") &&
+  matchesHexVector(MpStr("hello"), "a568656c6c6f") &&
+  matchesHexVector(
+    MpStr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    "d9206161616161616161616161616161616161616161616161616161616161616161"
+  ) &&
+  matchesHexVector(MpBin(Bytes.fromInts([0, 1, 127, 255])), "c40400017fff") &&
+  matchesHexVector(MpArray([MpInt(1), MpStr("a"), MpBool(true), MpNil]), "9401a161c3c0") &&
+  matchesHexVector(
+    MpMap([(MpStr("compact"), MpBool(true)), (MpStr("schema"), MpInt(0))]),
+    "82a7636f6d70616374c3a6736368656d6100"
+  )
+}
+
+test "str16, bin16, array16, map16, and str32 framing round-trips" {
+  let s300 = makeStrN(98, 300);
+  let b300 = repeatByte(42, 300, []);
+  let a20 = makeArrayN(20, []);
+  let m20 = makeMapN(20, []);
+  let hStr16 = toHex(MpStr(s300));
+  let hBin16 = toHex(MpBin(b300));
+  let hArr16 = toHex(MpArray(a20));
+  let hMap16 = toHex(MpMap(m20));
+  roundTrip(MpStr(s300)) &&
+  roundTrip(MpBin(b300)) &&
+  roundTrip(MpArray(a20)) &&
+  roundTrip(MpMap(m20)) &&
+  Bytes.byteAt(encode(MpStr(s300)), 0) == Some(0xda) &&
+  Bytes.byteAt(encode(MpBin(b300)), 0) == Some(0xc5) &&
+  Bytes.byteAt(encode(MpArray(a20)), 0) == Some(0xdc) &&
+  Bytes.byteAt(encode(MpMap(m20)), 0) == Some(0xde) &&
+  -- Also decode an explicit str32 (0xdb) header for "hi"
+  match fromHex("db000000026869") {
+    Ok(MpStr("hi")) => true,
+    _ => false
+  } &&
+  -- Silence unused vars in strict checks by checking lengths
+  listLen([hStr16, hBin16, hArr16, hMap16]) == 4
+}
+
+test "decodeAt handles concatenated framed values" {
+  let buf = Bytes.concat(encode(MpInt(42)), encode(MpStr("ok")));
+  match decodeAt(buf, 0) {
+    Ok((MpInt(42), next)) =>
+      match decodeAt(buf, next) {
+        Ok((MpStr("ok"), endPos)) => endPos == Bytes.length(buf),
+        _ => false
+      },
+    _ => false
+  }
+}
+
+test "decode rejects reserved, truncated, trailing, overflow, invalid hex, and ext tags" {
+  let eofRes = match fromHex("cd01") { Err(UnexpectedEof(_)) => true, _ => false };
+  let emptyRes = match decode(Bytes.fromInts([])) { Err(UnexpectedEof(0)) => true, _ => false };
+  let neverUsed = match fromHex("c1") { Err(NeverUsedByte(0)) => true, _ => false };
+  let extTag = match fromHex("d40102") { Err(UnsupportedTag(0xd4)) => true, _ => false };
+  let trailing = match fromHex("0102") { Err(TrailingBytes(1)) => true, _ => false };
+  let u64Overflow = match fromHex("cf8000000000000000") { Err(IntegerOverflow(1)) => true, _ => false };
+  let badHex = match fromHex("zz") { Err(InvalidHex(_)) => true, _ => false };
+  let nested = match Bytes.fromHex("91919100") {
+    Ok(b) => match decodeWithMaxDepth(b, 0, 2) { Err(DepthLimitExceeded(_)) => true, _ => false },
+    Err(_) => false
+  };
+  eofRes && emptyRes && neverUsed && extTag && trailing && u64Overflow && badHex && nested &&
+  isErrTag(fromHex("c4050102")) &&
+  typeTag(MpNil) == "nil" &&
+  typeTag(MpMap([])) == "map" &&
+  errorMessage(NeverUsedByte(0)) != ""
+}
+
+test "nested mixed map/array/bin/str/float round-trip" {
+  let v = MpMap([
+    (MpStr("id"), MpInt(9001)),
+    (MpStr("neg"), MpInt(-123456)),
+    (MpStr("ratio"), MpFloat(0.25)),
+    (MpStr("tags"), MpArray([MpStr("core"), MpStr("pure"), MpNil, MpBool(true)])),
+    (MpStr("raw"), MpBin(Bytes.fromInts([0xde, 0xad, 0xbe, 0xef])))
+  ]);
+  roundTrip(v) &&
+  match fromHex(toHex(v)) {
+    Ok(v2) => valueEquals(v, v2),
+    Err(_) => false
+  }
+}
+
+-- Property tests
+
+property "encode/decode round-trip for arbitrary signed ints" {
+  forall(n: int) => roundTrip(MpInt(n))
+}
+
+property "encode/decode round-trip for wide scaled ints across int8/16/32/64 ranges" {
+  forall(n: int) =>
+    roundTrip(MpInt(n * 1000)) &&
+    roundTrip(MpInt(n * 100000000)) &&
+    roundTrip(MpInt(-n * 5000000))
+}
+
+property "encode/decode round-trip for arbitrary strings" {
+  forall(s: string) => roundTrip(MpStr(s))
+}
+
+property "encode/decode round-trip for arrays of ints" {
+  forall(a: int, b: int, c: int) => roundTrip(MpArray([MpInt(a), MpInt(b), MpInt(c)]))
+}
+
+property "toHex/fromHex round-trip for bool and nil values" {
+  forall(flag: bool) =>
+    match fromHex(toHex(MpBool(flag))) {
+      Ok(MpBool(f2)) => f2 == flag,
+      _ => false
+    } &&
+    match fromHex(toHex(MpNil)) {
+      Ok(MpNil) => true,
+      _ => false
+    }
+}

@@ -1,0 +1,86 @@
+module sunholo/http_helpers/response_test
+
+import std/bytes as B
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (contains)
+import ./response (
+  HttpError, HttpStatus, HttpNetwork, HttpParseError, HttpInvalidRequest,
+  isSuccess, isRedirect, isClientError, isServerError, isRetryable, isRetryableError,
+  formatHttpError, requireOk, requireOkTyped, parseJsonBody, parseJsonResponse,
+  requireField, extractNextLink
+)
+
+pure func mkResp(status: int, body: string, headers: [{name: string, value: string}]) -> {status: int, headers: [{name: string, value: string}], body: string, bodyBytes: bytes, ok: bool} =
+  { status: status, headers: headers, body: body, bodyBytes: B.fromString(body), ok: status >= 200 && status < 300 }
+
+test "status classifiers partition standard HTTP ranges" {
+  isSuccess(200) && isSuccess(204) && not isSuccess(301) &&
+  isRedirect(301) && isRedirect(307) && not isRedirect(400) &&
+  isClientError(400) && isClientError(404) && not isClientError(500) &&
+  isServerError(500) && isServerError(503) && not isServerError(429)
+}
+
+test "isRetryable identifies 408, 429, and 5xx" {
+  isRetryable(408) && isRetryable(429) && isRetryable(500) && isRetryable(503) &&
+  not isRetryable(200) && not isRetryable(400) && not isRetryable(404)
+}
+
+test "isRetryableError matches network and retryable statuses only" {
+  isRetryableError(HttpNetwork("timeout")) &&
+  isRetryableError(HttpStatus(429, "slow down")) &&
+  isRetryableError(HttpStatus(502, "bad gateway")) &&
+  not isRetryableError(HttpStatus(404, "not found")) &&
+  not isRetryableError(HttpParseError("bad json")) &&
+  not isRetryableError(HttpInvalidRequest("empty url"))
+}
+
+test "formatHttpError produces informative messages" {
+  contains(formatHttpError(HttpStatus(404, "missing")), "404") &&
+  contains(formatHttpError(HttpNetwork("dns")), "dns") &&
+  contains(formatHttpError(HttpParseError("eof")), "eof") &&
+  contains(formatHttpError(HttpInvalidRequest("url")), "url")
+}
+
+test "requireOk and requireOkTyped handle 2xx and non-2xx" {
+  requireOk(mkResp(200, "hello", [])) == Ok("hello") &&
+  requireOkTyped(mkResp(201, "created", [])) == Ok("created") &&
+  requireOkTyped(mkResp(404, "nope", [])) == Err(HttpStatus(404, "nope")) &&
+  match requireOk(mkResp(500, "boom", [])) {
+    Err(msg) => contains(msg, "500") && contains(msg, "boom"),
+    Ok(_) => false
+  }
+}
+
+test "parseJsonBody and requireField decode valid json and report errors" {
+  match parseJsonBody("{\"name\":\"ailang\"}") {
+    Ok(j) => requireField(j, "name") == Ok("ailang") && match requireField(j, "missing") { Err(_) => true, Ok(_) => false },
+    Err(_) => false
+  } && match parseJsonBody("{bad") {
+    Err(e) => contains(e, "JSON parse error"),
+    Ok(_) => false
+  }
+}
+
+test "parseJsonResponse distinguishes status vs parse errors" {
+  let badStatus = parseJsonResponse(mkResp(503, "unavailable", [])) == Err(HttpStatus(503, "unavailable"))
+  let badJson = match parseJsonResponse(mkResp(200, "{oops", [])) {
+    Err(HttpParseError(_)) => true,
+    _ => false
+  }
+  let okJson = match parseJsonResponse(mkResp(200, "{\"k\":\"v\"}", [])) {
+    Ok(j) => requireField(j, "k") == Ok("v"),
+    Err(_) => false
+  }
+  badStatus && badJson && okJson
+}
+
+test "extractNextLink parses RFC 8288 Link header case-insensitively" {
+  let headers = [
+    { name: "Content-Type", value: "application/json" },
+    { name: "link", value: "<https://api.example.com/items?page=1>; rel=\"prev\", <https://api.example.com/items?page=3>; rel=\"next\"" }
+  ]
+  extractNextLink(headers) == Some("https://api.example.com/items?page=3") &&
+  extractNextLink([{ name: "Link", value: "<https://api.example.com/items?page=1>; rel=\"prev\"" }]) == None &&
+  extractNextLink([]) == None
+}

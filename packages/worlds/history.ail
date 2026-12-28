@@ -1,8 +1,9 @@
 module sunholo/worlds/history
 import ./dial (Params)
 import std/option (Option,Some,None)
-import std/math (pow)
-import std/list (length,nthOr,foldl)
+import std/math (pow,exp,floor,floatToInt,intToFloat)
+import std/list (length,nthOr,foldl,reverse)
+import std/result (Result,Ok,Err)
 
 export type PlanetState = Sterile | Microbial | Complex | PreTech | Technological | Remnant | Transcended | Ecocide deriving (Eq)
 export type Mind = {preTechT:float,techT:float,endT:float,ending:PlanetState,tracesUntilT:float}
@@ -60,4 +61,330 @@ export pure func epochs(h:History) -> [(PlanetState,float)] = match h.mind {
  None=>[],
  Some(m)=>[(PreTech,m.preTechT),(Technological,m.techT),(m.ending,m.endT)]
   ++ (match m.ending {Remnant=>[(h.biosphere,m.tracesUntilT)],_=>[]})
+}
+
+-- ---- 0.7.0: keyed upheaval stream and unrest thinning (LL-5, D-208) --------------
+export type UpheavalKind = Disaster | Revolution | Schism | Coup | Strike deriving (Eq)
+export type Origin = BaseStream | UnrestStream | Injected deriving (Eq)
+export type Upheaval = { t: float, kind: UpheavalKind, hPpm: int, origin: Origin }
+export type Candidate = { t: float, kind: UpheavalKind, hPpm: int, keepPpm: int }
+export type Draw = CountDraw | PositionDraw | KindDraw | KeepDraw deriving (Eq)
+export type Endpoint = Start | End deriving (Eq)
+export type StreamError = InvalidUniform(int, int, Draw) | NonFiniteEndpoint(Endpoint)
+                        | ReversedWindow(float, float) | BadRate | OversizedWindow(float)
+                        | BadUnrest(float, int) deriving (Eq)
+
+export pure func upheavalCellYr() -> float = 128.0
+export pure func upheavalCap() -> int = 64
+export pure func upheavalGrid() -> int = 1048576
+export pure func upheavalDomainYr() -> float = 1099511627776.0
+export pure func maxUpheavalSpanYr() -> float = 524288.0
+export pure func maxUpheavalRatePerYr() -> float = 0.03125
+export pure func referenceUpheavalRatePerYr() -> float = 0.005
+export pure func unrestFactor() -> int = 3
+export pure func unrestScale() -> int = 1000000
+export pure func revolutionShare() -> float = 0.5
+export pure func disasterHitPpm() -> int = 300000
+export pure func revolutionHitPpm() -> int = 500000
+
+pure func isFiniteF(x: float) -> bool = x - x == 0.0
+pure func validUniform(x: float) -> bool = x >= 0.0 && x < 1.0
+
+pure func validateWindow(ratePerYr: float, t0: float, t1: float) -> Result[Option[(float, float)], StreamError] =
+  if not isFiniteF(t0) then Err(NonFiniteEndpoint(Start))
+  else if not isFiniteF(t1) then Err(NonFiniteEndpoint(End))
+  else if t1 < t0 then Err(ReversedWindow(t0, t1))
+  else if not isFiniteF(ratePerYr) || ratePerYr <= 0.0 || ratePerYr > maxUpheavalRatePerYr() then Err(BadRate)
+  else {
+    let dom = upheavalDomainYr();
+    let negDom = 0.0 - dom;
+    let a = if t0 < negDom then negDom else t0;
+    let b = if t1 > dom then dom else t1;
+    if a >= b then Ok(None)
+    else {
+      let span = b - a;
+      if span > maxUpheavalSpanYr() then Err(OversizedWindow(span))
+      else Ok(Some((a, b)))
+    }
+  }
+
+pure func floorCell(x: float) -> int {
+  let c = floatToInt(floor(x / upheavalCellYr()));
+  if intToFloat(c) * upheavalCellYr() > x then c - 1 else c
+}
+
+pure func ceilCellExcl(x: float) -> int {
+  let c = floorCell(x);
+  if intToFloat(c) * upheavalCellYr() < x then c + 1 else c
+}
+
+pure func poissonStep(u0: float, lam: float, k: int, term: float, cdf: float) -> int =
+  if u0 < cdf then k
+  else if k >= 63 then upheavalCap()
+  else {
+    let nk = k + 1;
+    let nt = term * lam / intToFloat(nk);
+    poissonStep(u0, lam, nk, nt, cdf + nt)
+  }
+
+pure func clampFloor(x: float, hi: int) -> int {
+  let v = floatToInt(floor(x));
+  if v < 0 then 0 else if v > hi then hi else v
+}
+
+pure func gridTime(c: int, q: int) -> float =
+  intToFloat(c * upheavalGrid() + q) / 8192.0
+
+pure func insertSorted[a](q: int, k: int, item: a, xs: [(int, int, a)]) -> [(int, int, a)] = match xs {
+  [] => [(q, k, item)],
+  head :: rest => match head {
+    (hq, hk, _) =>
+      if q < hq || (q == hq && k < hk) then (q, k, item) :: xs
+      else head :: insertSorted(q, k, item, rest)
+  }
+}
+
+pure func pushFilteredBase(a: float, b: float, items: [(int, int, Upheaval)], acc: [Upheaval]) -> [Upheaval] = match items {
+  [] => acc,
+  (_, _, ev) :: rest =>
+    if ev.t >= a && ev.t < b then pushFilteredBase(a, b, rest, ev :: acc)
+    else pushFilteredBase(a, b, rest, acc)
+}
+
+pure func pushFilteredCand(a: float, b: float, items: [(int, int, Candidate)], acc: [Candidate]) -> [Candidate] = match items {
+  [] => acc,
+  (_, _, ev) :: rest =>
+    if ev.t >= a && ev.t < b then pushFilteredCand(a, b, rest, ev :: acc)
+    else pushFilteredCand(a, b, rest, acc)
+}
+
+pure func readBaseSlots(u: (int) -> float, c: int, baseIdx: int, k: int, count: int, items: [(int, int, Upheaval)]) -> Result[[(int, int, Upheaval)], StreamError] =
+  if k > count then Ok(items)
+  else {
+    let posIdx = baseIdx + k;
+    let uPos = u(posIdx);
+    if not validUniform(uPos) then Err(InvalidUniform(c, posIdx, PositionDraw))
+    else {
+      let kindIdx = baseIdx + 64 + k;
+      let uKind = u(kindIdx);
+      if not validUniform(uKind) then Err(InvalidUniform(c, kindIdx, KindDraw))
+      else {
+        let q = clampFloor(uPos * intToFloat(upheavalGrid()), upheavalGrid() - 1);
+        let t = gridTime(c, q);
+        let isRev = uKind < revolutionShare();
+        let ev: Upheaval = {
+          t: t,
+          kind: if isRev then Revolution else Disaster,
+          hPpm: if isRev then revolutionHitPpm() else disasterHitPpm(),
+          origin: BaseStream
+        };
+        readBaseSlots(u, c, baseIdx, k + 1, count, insertSorted(q, k, ev, items))
+      }
+    }
+  }
+
+pure func scanBaseCells(u: (int) -> float, lam: float, p0: float, a: float, b: float, c: int, hiExcl: int, acc: [Upheaval]) -> Result[[Upheaval], StreamError] =
+  if c >= hiExcl then Ok(reverse(acc))
+  else {
+    let baseIdx = 256 * c;
+    let u0 = u(baseIdx);
+    if not validUniform(u0) then Err(InvalidUniform(c, baseIdx, CountDraw))
+    else {
+      let count = poissonStep(u0, lam, 0, p0, p0);
+      match readBaseSlots(u, c, baseIdx, 1, count, []) {
+        Err(e) => Err(e),
+        Ok(items) => scanBaseCells(u, lam, p0, a, b, c + 1, hiExcl, pushFilteredBase(a, b, items, acc))
+      }
+    }
+  }
+
+pure func readCandSlots(u: (int) -> float, c: int, baseIdx: int, k: int, count: int, items: [(int, int, Candidate)]) -> Result[[(int, int, Candidate)], StreamError] =
+  if k > count then Ok(items)
+  else {
+    let posIdx = baseIdx + k;
+    let uPos = u(posIdx);
+    if not validUniform(uPos) then Err(InvalidUniform(c, posIdx, PositionDraw))
+    else {
+      let kindIdx = baseIdx + 64 + k;
+      let uKind = u(kindIdx);
+      if not validUniform(uKind) then Err(InvalidUniform(c, kindIdx, KindDraw))
+      else {
+        let keepIdx = baseIdx + 128 + k;
+        let uKeep = u(keepIdx);
+        if not validUniform(uKeep) then Err(InvalidUniform(c, keepIdx, KeepDraw))
+        else {
+          let q = clampFloor(uPos * intToFloat(upheavalGrid()), upheavalGrid() - 1);
+          let t = gridTime(c, q);
+          let isRev = uKind < revolutionShare();
+          let kp = clampFloor(uKeep * intToFloat(unrestScale()), unrestScale() - 1);
+          let ev: Candidate = {
+            t: t,
+            kind: if isRev then Revolution else Disaster,
+            hPpm: if isRev then revolutionHitPpm() else disasterHitPpm(),
+            keepPpm: kp
+          };
+          readCandSlots(u, c, baseIdx, k + 1, count, insertSorted(q, k, ev, items))
+        }
+      }
+    }
+  }
+
+pure func scanCandCells(u: (int) -> float, lam: float, p0: float, a: float, b: float, c: int, hiExcl: int, acc: [Candidate]) -> Result[[Candidate], StreamError] =
+  if c >= hiExcl then Ok(reverse(acc))
+  else {
+    let baseIdx = 256 * c;
+    let u0 = u(baseIdx);
+    if not validUniform(u0) then Err(InvalidUniform(c, baseIdx, CountDraw))
+    else {
+      let count = poissonStep(u0, lam, 0, p0, p0);
+      match readCandSlots(u, c, baseIdx, 1, count, []) {
+        Err(e) => Err(e),
+        Ok(items) => scanCandCells(u, lam, p0, a, b, c + 1, hiExcl, pushFilteredCand(a, b, items, acc))
+      }
+    }
+  }
+
+pure func validUpheavalsList(xs: [Upheaval], t0: float, t1: float, hasPrev: bool, prevT: float) -> bool = match xs {
+  [] => true,
+  x :: rest =>
+    if x.t >= t0 && x.t < t1 && (not hasPrev || x.t >= prevT)
+       && (x.hPpm == disasterHitPpm() || x.hPpm == revolutionHitPpm())
+    then validUpheavalsList(rest, t0, t1, true, x.t)
+    else false
+}
+
+pure func validUpheavalResult(r: Result[[Upheaval], StreamError], t0: float, t1: float) -> bool = match r {
+  Err(_) => true,
+  Ok(xs) => validUpheavalsList(xs, t0, t1, false, 0.0)
+}
+
+pure func validCandidatesList(xs: [Candidate], t0: float, t1: float, hasPrev: bool, prevT: float) -> bool = match xs {
+  [] => true,
+  x :: rest =>
+    if x.t >= t0 && x.t < t1 && (not hasPrev || x.t >= prevT)
+       && (x.hPpm == disasterHitPpm() || x.hPpm == revolutionHitPpm())
+       && x.keepPpm >= 0 && x.keepPpm < unrestScale()
+    then validCandidatesList(rest, t0, t1, true, x.t)
+    else false
+}
+
+pure func validCandidateResult(r: Result[[Candidate], StreamError], t0: float, t1: float) -> bool = match r {
+  Err(_) => true,
+  Ok(xs) => validCandidatesList(xs, t0, t1, false, 0.0)
+}
+
+@allow_empty_ok("valid empty window has zero events; invalid inputs return Err(StreamError)")
+export pure func upheavalStream(u: (int) -> float, ratePerYr: float, t0: float, t1: float) -> Result[[Upheaval], StreamError]
+ensures { validUpheavalResult(result, t0, t1) }
+{
+  match validateWindow(ratePerYr, t0, t1) {
+    Err(e) => Err(e),
+    Ok(None) => Ok([]),
+    Ok(Some((a, b))) => {
+      let lam = (1.0 * ratePerYr) * upheavalCellYr();
+      let p0 = exp(0.0 - lam);
+      scanBaseCells(u, lam, p0, a, b, floorCell(a), ceilCellExcl(b), [])
+    }
+  }
+}
+
+@allow_empty_ok("valid empty window has zero candidates; invalid inputs return Err(StreamError)")
+export pure func unrestCandidates(u: (int) -> float, ratePerYr: float, t0: float, t1: float) -> Result[[Candidate], StreamError]
+ensures { validCandidateResult(result, t0, t1) }
+{
+  match validateWindow(ratePerYr, t0, t1) {
+    Err(e) => Err(e),
+    Ok(None) => Ok([]),
+    Ok(Some((a, b))) => {
+      let lam = (intToFloat(unrestFactor()) * ratePerYr) * upheavalCellYr();
+      let p0 = exp(0.0 - lam);
+      scanCandCells(u, lam, p0, a, b, floorCell(a), ceilCellExcl(b), [])
+    }
+  }
+}
+
+export pure func keeps(c: Candidate, unrestPpm: int) -> Result[bool, StreamError] =
+  if unrestPpm < 0 || unrestPpm > unrestScale() then Err(BadUnrest(c.t, unrestPpm))
+  else Ok(c.keepPpm < unrestPpm)
+
+export pure func mindSpan(h: History) -> Option[(float, float)] = match h.mind {
+  None => None,
+  Some(m) => Some((m.techT, m.endT))
+}
+
+@allow_empty_ok("valid window on barren world or empty clipped intersection has zero events; invalid inputs return Err(StreamError)")
+export pure func upheavalsIn(h: History, u: (int) -> float, ratePerYr: float, t0: float, t1: float) -> Result[[Upheaval], StreamError] =
+  match validateWindow(ratePerYr, t0, t1) {
+    Err(e) => Err(e),
+    Ok(None) => Ok([]),
+    Ok(Some((a, b))) => match mindSpan(h) {
+      None => Ok([]),
+      Some((techT, endT)) => {
+        let lo = if a > techT then a else techT;
+        let hi = if b < endT then b else endT;
+        if lo >= hi then Ok([])
+        else upheavalStream(u, ratePerYr, lo, hi)
+      }
+    }
+  }
+
+export pure func keptUpheaval(c: Candidate) -> Upheaval =
+  { t: c.t, kind: c.kind, hPpm: c.hPpm, origin: UnrestStream }
+
+export pure func injected(t: float, kind: UpheavalKind, hPpm: int) -> Upheaval =
+  { t: t, kind: kind, hPpm: hPpm, origin: Injected }
+
+pure func revAppend[a](xs: [a], acc: [a]) -> [a] = match xs {
+  [] => acc,
+  x :: rest => revAppend(rest, x :: acc)
+}
+
+pure func mergeAcc(a: [Upheaval], b: [Upheaval], acc: [Upheaval]) -> [Upheaval] = match a {
+  [] => reverse(revAppend(b, acc)),
+  x :: xs => match b {
+    [] => reverse(revAppend(a, acc)),
+    y :: ys => if x.t <= y.t then mergeAcc(xs, b, x :: acc) else mergeAcc(a, ys, y :: acc)
+  }
+}
+
+export pure func mergeUpheavals(a: [Upheaval], b: [Upheaval]) -> [Upheaval] =
+  mergeAcc(a, b, [])
+
+pure func filterKept(cands: [Candidate], unrestAt: (float) -> int, acc: [Upheaval]) -> Result[[Upheaval], StreamError] = match cands {
+  [] => Ok(reverse(acc)),
+  c :: rest => match keeps(c, unrestAt(c.t)) {
+    Err(e) => Err(e),
+    Ok(keep) =>
+      if keep then filterKept(rest, unrestAt, keptUpheaval(c) :: acc)
+      else filterKept(rest, unrestAt, acc)
+  }
+}
+
+export pure func upheavalsWithUnrest(u: (int) -> float, uUnrest: (int) -> float, ratePerYr: float,
+                                     unrestAt: (float) -> int, t0: float, t1: float) -> Result[[Upheaval], StreamError] =
+  match upheavalStream(u, ratePerYr, t0, t1) {
+    Err(e) => Err(e),
+    Ok(base) => match unrestCandidates(uUnrest, ratePerYr, t0, t1) {
+      Err(e) => Err(e),
+      Ok(cands) => match filterKept(cands, unrestAt, []) {
+        Err(e) => Err(e),
+        Ok(kept) => Ok(mergeUpheavals(base, kept))
+      }
+    }
+  }
+
+export pure func mergeStreams(a: Result[[Upheaval], StreamError], b: Result[[Upheaval], StreamError]) -> Result[[Upheaval], StreamError] = match a {
+  Err(e) => Err(e),
+  Ok(xs) => match b {
+    Err(e) => Err(e),
+    Ok(ys) => Ok(mergeUpheavals(xs, ys))
+  }
+}
+
+export pure func appendStreams(a: Result[[Upheaval], StreamError], b: Result[[Upheaval], StreamError]) -> Result[[Upheaval], StreamError] = match a {
+  Err(e) => Err(e),
+  Ok(xs) => match b {
+    Err(e) => Err(e),
+    Ok(ys) => Ok(xs ++ ys)
+  }
 }

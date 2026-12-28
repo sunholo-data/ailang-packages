@@ -1,0 +1,185 @@
+-- Pure timestamped series operations over TimedPoint = { tsMs: int, value: float }.
+--
+-- Includes fixed-bucket resampling (Euclidean floor division handling negative
+-- timestamps cleanly), sorted-timestamp inner join, and forward-fill as-of join.
+-- All functions are pure (! {}) and total.
+module sunholo/timeseries/timed
+
+import std/array (fromList, get, length)
+import std/list (reverse, sortBy)
+import std/math (intToFloat)
+import std/option (None, Option, Some)
+
+export type TimedPoint = {
+  tsMs: int,
+  value: float
+} deriving (Eq)
+
+export type AlignedPair = {
+  tsMs: int,
+  left: float,
+  right: float
+} deriving (Eq)
+
+-- Euclidean floor-aligned bucket start timestamp for intervalMs > 0.
+-- Handles negative timestamps correctly: bucketStart(-1, 1000) == -1000.
+export pure func bucketStart(tsMs: int, intervalMs: int) -> int
+  requires { intervalMs > 0 }
+  ensures { result <= tsMs, tsMs - result < intervalMs }
+{
+  let q = tsMs / intervalMs
+  let r = tsMs % intervalMs
+  if r < 0 then (q - 1) * intervalMs else q * intervalMs
+}
+
+pure func isSortedLoop(pts: Array[TimedPoint], i: int, n: int) -> bool =
+  if i >= n then true
+  else if get(pts, i).tsMs < get(pts, i - 1).tsMs then false
+  else isSortedLoop(pts, i + 1, n)
+
+-- Check whether timestamps in pts are monotonically non-decreasing.
+export pure func isSortedByTs(pts: Array[TimedPoint]) -> bool
+  ensures { if length(pts) <= 1 then result else true }
+{
+  let n = length(pts)
+  if n <= 1 then true
+  else isSortedLoop(pts, 1, n)
+}
+
+type IndexedPoint = {
+  origIdx: int,
+  pt: TimedPoint
+}
+
+pure func cmpIndexed(a: IndexedPoint, b: IndexedPoint) -> int =
+  if a.pt.tsMs < b.pt.tsMs then -1
+  else if a.pt.tsMs > b.pt.tsMs then 1
+  else if a.origIdx < b.origIdx then -1
+  else if a.origIdx > b.origIdx then 1
+  else 0
+
+pure func toIndexedLoop(pts: Array[TimedPoint], i: int, n: int, acc: [IndexedPoint]) -> [IndexedPoint] =
+  if i >= n then reverse(acc)
+  else toIndexedLoop(pts, i + 1, n, { origIdx: i, pt: get(pts, i) } :: acc)
+
+pure func sortedPoints(pts: Array[TimedPoint]) -> [TimedPoint] =
+  extractPts(sortBy(cmpIndexed, toIndexedLoop(pts, 0, length(pts), [])), [])
+
+pure func extractPts(xs: [IndexedPoint], acc: [TimedPoint]) -> [TimedPoint] =
+  match xs {
+    [] => reverse(acc),
+    h :: rest => extractPts(rest, h.pt :: acc)
+  }
+
+pure func resampleMeanLoop(xs: [TimedPoint], intervalMs: int, curBucket: int, curSum: float, curCount: int, acc: [TimedPoint]) -> [TimedPoint] =
+  match xs {
+    [] => reverse({ tsMs: curBucket, value: curSum / intToFloat(curCount) } :: acc),
+    p :: rest => {
+      let b = bucketStart(p.tsMs, intervalMs)
+      if b == curBucket then
+        resampleMeanLoop(rest, intervalMs, curBucket, curSum + p.value, curCount + 1, acc)
+      else
+        resampleMeanLoop(rest, intervalMs, b, p.value, 1, { tsMs: curBucket, value: curSum / intToFloat(curCount) } :: acc)
+    }
+  }
+
+-- Resample pts into fixed epoch-aligned buckets of width intervalMs, emitting the mean
+-- of points in each non-empty bucket in ascending timestamp order.
+-- Returns None if intervalMs <= 0; Some([]) if pts is empty.
+export pure func resampleMean(pts: Array[TimedPoint], intervalMs: int) -> Option[Array[TimedPoint]]
+  ensures { match result { Some(rs) => intervalMs > 0 && length(rs) <= length(pts), None => intervalMs <= 0 } }
+{
+  if intervalMs <= 0 then None
+  else if length(pts) == 0 then Some(fromList([]))
+  else
+    match sortedPoints(pts) {
+      [] => Some(fromList([])),
+      first :: rest => {
+        let b0 = bucketStart(first.tsMs, intervalMs)
+        Some(fromList(resampleMeanLoop(rest, intervalMs, b0, first.value, 1, [])))
+      }
+    }
+}
+
+pure func resampleLastLoop(xs: [TimedPoint], intervalMs: int, curBucket: int, curVal: float, acc: [TimedPoint]) -> [TimedPoint] =
+  match xs {
+    [] => reverse({ tsMs: curBucket, value: curVal } :: acc),
+    p :: rest => {
+      let b = bucketStart(p.tsMs, intervalMs)
+      if b == curBucket then
+        resampleLastLoop(rest, intervalMs, curBucket, p.value, acc)
+      else
+        resampleLastLoop(rest, intervalMs, b, p.value, { tsMs: curBucket, value: curVal } :: acc)
+    }
+  }
+
+-- Resample pts into fixed epoch-aligned buckets of width intervalMs, emitting the last
+-- value (by timestamp, then input order) in each non-empty bucket.
+-- Returns None if intervalMs <= 0; Some([]) if pts is empty.
+export pure func resampleLast(pts: Array[TimedPoint], intervalMs: int) -> Option[Array[TimedPoint]]
+  ensures { match result { Some(rs) => intervalMs > 0 && length(rs) <= length(pts), None => intervalMs <= 0 } }
+{
+  if intervalMs <= 0 then None
+  else if length(pts) == 0 then Some(fromList([]))
+  else
+    match sortedPoints(pts) {
+      [] => Some(fromList([])),
+      first :: rest => {
+        let b0 = bucketStart(first.tsMs, intervalMs)
+        Some(fromList(resampleLastLoop(rest, intervalMs, b0, first.value, [])))
+      }
+    }
+}
+
+pure func alignInnerLoop(left: Array[TimedPoint], right: Array[TimedPoint], i: int, j: int, nL: int, nR: int, acc: [AlignedPair]) -> [AlignedPair] =
+  if i >= nL || j >= nR then reverse(acc)
+  else {
+    let lp = get(left, i)
+    let rp = get(right, j)
+    if lp.tsMs == rp.tsMs then
+      alignInnerLoop(left, right, i + 1, j + 1, nL, nR, { tsMs: lp.tsMs, left: lp.value, right: rp.value } :: acc)
+    else if lp.tsMs < rp.tsMs then
+      alignInnerLoop(left, right, i + 1, j, nL, nR, acc)
+    else
+      alignInnerLoop(left, right, i, j + 1, nL, nR, acc)
+  }
+
+-- Inner join two timestamp-sorted series on exact timestamp match (O(n + m)).
+export pure func alignInner(left: Array[TimedPoint], right: Array[TimedPoint]) -> Array[AlignedPair]
+  ensures { length(result) <= length(left) && length(result) <= length(right) }
+{
+  let ls = if isSortedByTs(left) then left else fromList(sortedPoints(left))
+  let rs = if isSortedByTs(right) then right else fromList(sortedPoints(right))
+  fromList(alignInnerLoop(ls, rs, 0, 0, length(ls), length(rs), []))
+}
+
+pure func advanceRight(right: Array[TimedPoint], j: int, nR: int, targetTs: int, lastRight: Option[float]) -> (int, Option[float]) =
+  if j >= nR then (j, lastRight)
+  else {
+    let rp = get(right, j)
+    if rp.tsMs <= targetTs then advanceRight(right, j + 1, nR, targetTs, Some(rp.value))
+    else (j, lastRight)
+  }
+
+pure func alignAsOfLoop(left: Array[TimedPoint], right: Array[TimedPoint], i: int, j: int, nL: int, nR: int, lastRight: Option[float], acc: [AlignedPair]) -> [AlignedPair] =
+  if i >= nL then reverse(acc)
+  else {
+    let lp = get(left, i)
+    let (nj, nLast) = advanceRight(right, j, nR, lp.tsMs, lastRight)
+    let nextAcc = match nLast {
+      Some(rv) => { tsMs: lp.tsMs, left: lp.value, right: rv } :: acc,
+      None => acc
+    }
+    alignAsOfLoop(left, right, i + 1, nj, nL, nR, nLast, nextAcc)
+  }
+
+-- Forward-fill as-of join: for each point l in left, pairs l with the latest point r
+-- in right satisfying r.tsMs <= l.tsMs. Leading left points with no prior right point
+-- are omitted.
+export pure func alignAsOf(left: Array[TimedPoint], right: Array[TimedPoint]) -> Array[AlignedPair]
+  ensures { length(result) <= length(left) }
+{
+  let ls = if isSortedByTs(left) then left else fromList(sortedPoints(left))
+  let rs = if isSortedByTs(right) then right else fromList(sortedPoints(right))
+  fromList(alignAsOfLoop(ls, rs, 0, 0, length(ls), length(rs), None, []))
+}

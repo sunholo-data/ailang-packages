@@ -1,0 +1,308 @@
+-- Pure LCS line and token diff, unified diff formatter, stats, and patch application.
+--
+-- Zero effects (! {}). Uses common prefix/suffix trimming plus bottom-up LCS DP
+-- for exact minimal edit scripts (Delete/Insert/Equal).
+
+module sunholo/diff/diff
+
+import std/list (drop, length as listLen, nthOr, reverse as listRev, take)
+import std/math (maxInt, minInt)
+import std/result (Result, Ok, Err)
+import std/string (join, split, words)
+
+export type DiffOp =
+  | Equal(string)
+  | Insert(string)
+  | Delete(string) deriving (Eq)
+
+export type DiffStats = {
+  equal: int,
+  inserted: int,
+  deleted: int
+} deriving (Eq)
+
+pure func zerosRev(count: int, acc: [int]) -> [int] ! {} =
+  if count <= 0 then acc
+  else zerosRev(count - 1, 0 :: acc)
+
+-- Build one bottom-up LCS row from j = n-1 down to 0
+pure func buildLcsRow(
+  ai: string,
+  bItems: [string],
+  nextRow: [int],
+  j: int,
+  rightVal: int,
+  acc: [int]
+) -> [int] ! {} =
+  if j < 0 then acc
+  else {
+    let bj = nthOr(bItems, j, "");
+    let val =
+      if ai == bj then nthOr(nextRow, j + 1, 0) + 1
+      else maxInt(nthOr(nextRow, j, 0), rightVal);
+    buildLcsRow(ai, bItems, nextRow, j - 1, val, val :: acc)
+  }
+
+-- Build all LCS rows bottom-up (rows[i] corresponds to suffix a[i..])
+pure func buildLcsTable(
+  aItems: [string],
+  bItems: [string],
+  i: int,
+  n: int,
+  nextRow: [int],
+  rowsAcc: [[int]]
+) -> [[int]] ! {} =
+  if i < 0 then rowsAcc
+  else {
+    let row = buildLcsRow(nthOr(aItems, i, ""), bItems, nextRow, n - 1, 0, [0]);
+    buildLcsTable(aItems, bItems, i - 1, n, row, row :: rowsAcc)
+  }
+
+pure func backtrackLcs(
+  aItems: [string],
+  bItems: [string],
+  table: [[int]],
+  i: int,
+  j: int,
+  m: int,
+  n: int,
+  accRev: [DiffOp]
+) -> [DiffOp] ! {} =
+  if i >= m && j >= n then listRev(accRev)
+  else if i >= m then
+    backtrackLcs(aItems, bItems, table, i, j + 1, m, n, Insert(nthOr(bItems, j, "")) :: accRev)
+  else if j >= n then
+    backtrackLcs(aItems, bItems, table, i + 1, j, m, n, Delete(nthOr(aItems, i, "")) :: accRev)
+  else {
+    let ai = nthOr(aItems, i, "");
+    let bj = nthOr(bItems, j, "");
+    if ai == bj then
+      backtrackLcs(aItems, bItems, table, i + 1, j + 1, m, n, Equal(ai) :: accRev)
+    else {
+      let down = nthOr(nthOr(table, i + 1, []), j, 0);
+      let right = nthOr(nthOr(table, i, []), j + 1, 0);
+      if down >= right then
+        backtrackLcs(aItems, bItems, table, i + 1, j, m, n, Delete(ai) :: accRev)
+      else
+        backtrackLcs(aItems, bItems, table, i, j + 1, m, n, Insert(bj) :: accRev)
+    }
+  }
+
+pure func commonPrefixCount(aItems: [string], bItems: [string], i: int, limit: int) -> int ! {} =
+  if i >= limit then limit
+  else if nthOr(aItems, i, "") == nthOr(bItems, i, "") then
+    commonPrefixCount(aItems, bItems, i + 1, limit)
+  else i
+
+pure func commonSuffixCount(aItems: [string], bItems: [string], m: int, n: int, prefix: int, k: int) -> int ! {} =
+  if prefix + k >= m || prefix + k >= n then k
+  else if nthOr(aItems, m - 1 - k, "") == nthOr(bItems, n - 1 - k, "") then
+    commonSuffixCount(aItems, bItems, m, n, prefix, k + 1)
+  else k
+
+pure func mapEqual(xs: [string], accRev: [DiffOp]) -> [DiffOp] ! {} =
+  match xs {
+    [] => listRev(accRev),
+    x :: rest => mapEqual(rest, Equal(x) :: accRev)
+  }
+
+pure func mapDelete(xs: [string], accRev: [DiffOp]) -> [DiffOp] ! {} =
+  match xs {
+    [] => listRev(accRev),
+    x :: rest => mapDelete(rest, Delete(x) :: accRev)
+  }
+
+pure func mapInsert(xs: [string], accRev: [DiffOp]) -> [DiffOp] ! {} =
+  match xs {
+    [] => listRev(accRev),
+    x :: rest => mapInsert(rest, Insert(x) :: accRev)
+  }
+
+-- Compute exact LCS diff over two lists of strings
+export pure func diffList(oldItems: [string], newItems: [string]) -> [DiffOp] ! {}
+ensures {
+  listLen(result) <= listLen(oldItems) + listLen(newItems),
+  not (listLen(oldItems) == 0 && listLen(newItems) == 0) || listLen(result) == 0
+}
+{
+  let m = listLen(oldItems);
+  let n = listLen(newItems);
+  let prefix = commonPrefixCount(oldItems, newItems, 0, minInt(m, n));
+  let suffix = commonSuffixCount(oldItems, newItems, m, n, prefix, 0);
+  let prefixOps = mapEqual(take(prefix, oldItems), []);
+  let suffixOps = mapEqual(drop(m - suffix, oldItems), []);
+  let midA = take(m - prefix - suffix, drop(prefix, oldItems));
+  let midB = take(n - prefix - suffix, drop(prefix, newItems));
+  let mm = listLen(midA);
+  let mn = listLen(midB);
+  let midOps =
+    if mm == 0 then mapInsert(midB, [])
+    else if mn == 0 then mapDelete(midA, [])
+    else {
+      let baseRow = zerosRev(mn + 1, []);
+      let table = buildLcsTable(midA, midB, mm - 1, mn, baseRow, [baseRow]);
+      backtrackLcs(midA, midB, table, 0, 0, mm, mn, [])
+    };
+  prefixOps ++ midOps ++ suffixOps
+}
+
+pure func splitTextLines(text: string) -> [string] ! {} =
+  if text == "" then []
+  else split(text, "\n")
+
+-- Compute line-by-line diff between two strings (LF-delimited)
+export pure func diffLines(oldText: string, newText: string) -> [DiffOp] ! {}
+ensures { not (oldText == "" && newText == "") || listLen(result) == 0 }
+{
+  diffList(splitTextLines(oldText), splitTextLines(newText))
+}
+
+-- Compute whitespace-tokenized word diff between two strings
+export pure func diffTokens(oldText: string, newText: string) -> [DiffOp] ! {}
+ensures { not (oldText == "" && newText == "") || listLen(result) == 0 }
+{
+  diffList(words(oldText), words(newText))
+}
+
+pure func statsRec(ops: [DiffOp], eq: int, ins: int, del: int) -> DiffStats ! {} =
+  match ops {
+    [] => { equal: eq, inserted: ins, deleted: del },
+    op :: rest =>
+      match op {
+        Equal(_) => statsRec(rest, eq + 1, ins, del),
+        Insert(_) => statsRec(rest, eq, ins + 1, del),
+        Delete(_) => statsRec(rest, eq, ins, del + 1)
+      }
+  }
+
+-- Count Equal, Insert, and Delete operations in a diff script
+export pure func diffStats(ops: [DiffOp]) -> DiffStats ! {}
+ensures { result.equal >= 0, result.inserted >= 0, result.deleted >= 0 }
+{
+  statsRec(ops, 0, 0, 0)
+}
+
+pure func applyRec(base: [string], ops: [DiffOp], accRev: [string]) -> Result[[string], string] ! {} =
+  match ops {
+    [] =>
+      match base {
+        [] => Ok(listRev(accRev)),
+        left :: _ => Err("applyOps failed: unconsumed base line '${left}'")
+      },
+    op :: rest =>
+      match op {
+        Insert(s) => applyRec(base, rest, s :: accRev),
+        Equal(s) =>
+          match base {
+            [] => Err("applyOps failed: expected Equal '${s}' but base ended"),
+            b :: brest =>
+              if b == s then applyRec(brest, rest, s :: accRev)
+              else Err("applyOps failed: Equal mismatch expected '${s}' got '${b}'")
+          },
+        Delete(s) =>
+          match base {
+            [] => Err("applyOps failed: expected Delete '${s}' but base ended"),
+            b :: brest =>
+              if b == s then applyRec(brest, rest, accRev)
+              else Err("applyOps failed: Delete mismatch expected '${s}' got '${b}'")
+          }
+      }
+  }
+
+-- Apply a diff script to a base sequence, verifying Equal/Delete lines match
+@allow_empty_ok("Applying a diff that deletes all lines legitimately yields Ok([])")
+export pure func applyOps(base: [string], ops: [DiffOp]) -> Result[[string], string] ! {}
+ensures { not (listLen(base) == 0 && listLen(ops) == 0) || (match result { Ok(xs) => listLen(xs) == 0, Err(_) => false }) }
+{
+  applyRec(base, ops, [])
+}
+
+pure func isChangeOp(op: DiffOp) -> bool ! {} =
+  match op {
+    Equal(_) => false,
+    Insert(_) => true,
+    Delete(_) => true
+  }
+
+pure func formatOp(op: DiffOp) -> string ! {} =
+  match op {
+    Equal(s) => " ${s}",
+    Insert(s) => "+${s}",
+    Delete(s) => "-${s}"
+  }
+
+pure func countOld(ops: [DiffOp], start: int, endIdx: int, acc: int) -> int ! {} =
+  if start >= endIdx then acc
+  else
+    match nthOr(ops, start, Equal("")) {
+      Insert(_) => countOld(ops, start + 1, endIdx, acc),
+      _ => countOld(ops, start + 1, endIdx, acc + 1)
+    }
+
+pure func countNew(ops: [DiffOp], start: int, endIdx: int, acc: int) -> int ! {} =
+  if start >= endIdx then acc
+  else
+    match nthOr(ops, start, Equal("")) {
+      Delete(_) => countNew(ops, start + 1, endIdx, acc),
+      _ => countNew(ops, start + 1, endIdx, acc + 1)
+    }
+
+pure func renderRange(ops: [DiffOp], start: int, endIdx: int, accRev: [string]) -> [string] ! {} =
+  if start >= endIdx then listRev(accRev)
+  else renderRange(ops, start + 1, endIdx, formatOp(nthOr(ops, start, Equal(""))) :: accRev)
+
+pure func findNextChange(ops: [DiffOp], i: int, total: int) -> int ! {} =
+  if i >= total then total
+  else if isChangeOp(nthOr(ops, i, Equal(""))) then i
+  else findNextChange(ops, i + 1, total)
+
+pure func extendHunkEnd(ops: [DiffOp], i: int, total: int, ctx: int, trailingEq: int) -> int ! {} =
+  if i >= total then total
+  else if isChangeOp(nthOr(ops, i, Equal(""))) then
+    extendHunkEnd(ops, i + 1, total, ctx, 0)
+  else if trailingEq >= ctx * 2 then
+    i - ctx
+  else
+    extendHunkEnd(ops, i + 1, total, ctx, trailingEq + 1)
+
+pure func buildHunks(ops: [DiffOp], i: int, total: int, ctx: int, oldLine: int, newLine: int, accRev: [string]) -> [string] ! {} = {
+  let changeIdx = findNextChange(ops, i, total);
+  if changeIdx >= total then listRev(accRev)
+  else {
+    let hunkStart = maxInt(i, changeIdx - ctx);
+    let rawEnd = extendHunkEnd(ops, changeIdx + 1, total, ctx, 0);
+    let hunkEnd = minInt(total, if rawEnd > changeIdx then rawEnd else changeIdx + 1);
+    let hunkOldStart = oldLine + countOld(ops, i, hunkStart, 0);
+    let hunkNewStart = newLine + countNew(ops, i, hunkStart, 0);
+    let hunkOldLen = countOld(ops, hunkStart, hunkEnd, 0);
+    let hunkNewLen = countNew(ops, hunkStart, hunkEnd, 0);
+    let header = "@@ -${show(hunkOldStart)},${show(hunkOldLen)} +${show(hunkNewStart)},${show(hunkNewLen)} @@";
+    let body = renderRange(ops, hunkStart, hunkEnd, []);
+    let nextOld = hunkOldStart + hunkOldLen;
+    let nextNew = hunkNewStart + hunkNewLen;
+    let hunkLines = header :: body;
+    buildHunks(ops, hunkEnd, total, ctx, nextOld, nextNew, listRev(hunkLines) ++ accRev)
+  }
+}
+
+-- Format a unified diff (--- fromLabel / +++ toLabel / @@ hunks @@).
+-- Returns "" when oldText == newText.
+export pure func unifiedDiff(
+  oldText: string,
+  newText: string,
+  fromLabel: string,
+  toLabel: string,
+  contextLines: int
+) -> string ! {}
+ensures { not (oldText == newText) || result == "" }
+{
+  if oldText == newText then ""
+  else {
+    let ctx = maxInt(0, contextLines);
+    let ops = diffLines(oldText, newText);
+    let total = listLen(ops);
+    let hunkLines = buildHunks(ops, 0, total, ctx, 1, 1, []);
+    if listLen(hunkLines) == 0 then ""
+    else join("\n", ("--- ${fromLabel}") :: ("+++ ${toLabel}") :: hunkLines)
+  }
+}

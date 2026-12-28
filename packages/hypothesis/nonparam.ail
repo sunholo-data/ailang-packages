@@ -1,0 +1,512 @@
+-- Non-parametric and categorical hypothesis tests.
+--
+-- Zero effects (! {}). Includes Mann-Whitney U (exact DP for small no-tie samples,
+-- tie-corrected continuity-adjusted normal approx otherwise), Wilcoxon signed-rank,
+-- chi-squared goodness-of-fit & independence, Fisher exact 2x2, and two-sample KS.
+
+module sunholo/hypothesis/nonparam
+
+import std/array as A
+import std/list (reverse as listRev, sortBy as listSortBy)
+import std/math (absFloat, exp, floatToInt, intToFloat, isFinite, maxInt, minInt, round, sqrt)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/special_math/gamma (logChoose)
+import pkg/sunholo/special_math/normal (normalCdf)
+import pkg/sunholo/stats_desc/corr (ranks)
+import ./types (Alternative, HypTestResult, chi2Sf, clampP)
+
+pure func allFiniteLoop(xs: Array[float], i: int, n: int) -> bool ! {} =
+  if i >= n then true
+  else if isFinite(A.get(xs, i)) then allFiniteLoop(xs, i + 1, n)
+  else false
+
+pure func allFinite(xs: Array[float]) -> bool ! {} =
+  allFiniteLoop(xs, 0, A.length(xs))
+
+pure func concatToList(xs: Array[float], ys: Array[float]) -> Array[float] ! {} = {
+  let n1 = A.length(xs);
+  let n2 = A.length(ys);
+  let accY = copyBackLoop(ys, n2 - 1, []);
+  let accAll = copyBackLoop(xs, n1 - 1, accY);
+  A.fromList(accAll)
+}
+
+pure func copyBackLoop(xs: Array[float], i: int, acc: [float]) -> [float] ! {} =
+  if i < 0 then acc
+  else copyBackLoop(xs, i - 1, A.get(xs, i) :: acc)
+
+pure func sumSliceLoop(xs: Array[float], i: int, endIdx: int, acc: float) -> float ! {} =
+  if i >= endIdx then acc
+  else sumSliceLoop(xs, i + 1, endIdx, acc + A.get(xs, i))
+
+pure func sortFloatArr(xs: Array[float]) -> Array[float] ! {} =
+  A.fromList(listSortBy(cmpFloat, A.toList(xs)))
+
+-- Compute sum(t^3 - t) over tie runs in a sorted array.
+pure func tieSumLoop(sorted: Array[float], i: int, n: int, runLen: int, acc: float) -> float ! {} =
+  if i >= n then {
+    let rf = intToFloat(runLen);
+    if runLen > 1 then acc + (rf * rf * rf - rf) else acc
+  } else if A.get(sorted, i) == A.get(sorted, i - 1) then
+    tieSumLoop(sorted, i + 1, n, runLen + 1, acc)
+  else {
+    let rf = intToFloat(runLen);
+    let nextAcc = if runLen > 1 then acc + (rf * rf * rf - rf) else acc;
+    tieSumLoop(sorted, i + 1, n, 1, nextAcc)
+  }
+
+pure func hasTiesLoop(sorted: Array[float], i: int, n: int) -> bool ! {} =
+  if i >= n then false
+  else if A.get(sorted, i) == A.get(sorted, i - 1) then true
+  else hasTiesLoop(sorted, i + 1, n)
+
+-- Exact DP count table for Mann-Whitney U: ways to choose k items from {1..m} summing to u + k*(k+1)/2.
+-- We directly compute the distribution of U1 in 0..(n1*n2) using Pascal-like recurrence:
+-- W(n1, n2, u) = W(n1 - 1, n2, u - n2) + W(n1, n2 - 1, u)
+-- Implemented iteratively over rows of size (uMax + 1) using flattened 1D array of size (n1+1)*(uMax+1).
+pure func mwExactPmf(n1: int, n2: int) -> Array[float] ! {} = {
+  let uMax = n1 * n2;
+  let stride = uMax + 1;
+  let init0 = A.make((n1 + 1) * stride, 0.0);
+  let start = A.set(init0, 0, 1.0);
+  let filled = mwOuterLoop(start, 0, n1 + n2, n1, n2, stride);
+  let base = n1 * stride;
+  let total = mwSumRow(filled, base, uMax, 0.0);
+  mwNormalizeRow(filled, base, 0, uMax, total, [])
+}
+
+pure func mwOuterLoop(dp: Array[float], step: int, totalSteps: int, n1: int, n2: int, stride: int) -> Array[float] ! {} =
+  if step >= totalSteps then dp
+  else {
+    -- Add element (step + 1) to either group 1 (adds (step - k) to U) or group 2 (adds 0)
+    -- Iterate k from min(n1, step+1) down to 1 so updates read previous step values in place.
+    let next = mwKLoop(dp, minInt(n1, step + 1), step, n2, stride);
+    mwOuterLoop(next, step + 1, totalSteps, n1, n2, stride)
+  }
+
+pure func mwKLoop(dp: Array[float], k: int, step: int, n2: int, stride: int) -> Array[float] ! {} =
+  if k < 1 then dp
+  else {
+    let m2 = (step + 1) - k;
+    if m2 < 0 || m2 > n2 then mwKLoop(dp, k - 1, step, n2, stride)
+    else {
+      let uLimit = k * m2;
+      let dp1 = mwULoop(dp, k, m2, uLimit, stride);
+      mwKLoop(dp1, k - 1, step, n2, stride)
+    }
+  }
+
+pure func mwULoop(dp: Array[float], k: int, m2: int, u: int, stride: int) -> Array[float] ! {} =
+  if u < 0 then dp
+  else {
+    let stay = A.get(dp, k * stride + u);
+    let take = if u >= m2 then A.get(dp, (k - 1) * stride + (u - m2)) else 0.0;
+    let dp1 = A.set(dp, k * stride + u, stay + take);
+    mwULoop(dp1, k, m2, u - 1, stride)
+  }
+
+pure func mwSumRow(dp: Array[float], base: int, u: int, acc: float) -> float ! {} =
+  if u < 0 then acc
+  else mwSumRow(dp, base, u - 1, acc + A.get(dp, base + u))
+
+pure func mwNormalizeRow(dp: Array[float], base: int, u: int, uMax: int, total: float, accRev: [float]) -> Array[float] ! {} =
+  if u > uMax then A.fromList(listRev(accRev))
+  else mwNormalizeRow(dp, base, u + 1, uMax, total, (A.get(dp, base + u) / total) :: accRev)
+
+pure func mwSumProbLoop(pmf: Array[float], lo: int, hi: int, acc: float) -> float ! {} =
+  if lo > hi then acc
+  else mwSumProbLoop(pmf, lo + 1, hi, acc + A.get(pmf, lo))
+
+-- Two-sample Mann-Whitney U test.
+-- Uses exact DP when n1 + n2 <= 16 and there are no ties; otherwise tie-corrected
+-- continuity-adjusted normal approximation.
+export pure func mannWhitneyU(xs: Array[float], ys: Array[float], alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let n1 = A.length(xs);
+  let n2 = A.length(ys);
+  if n1 < 1 || n2 < 1 then Err("mannWhitneyU requires non-empty samples")
+  else if not allFinite(xs) || not allFinite(ys) then Err("mannWhitneyU requires finite values")
+  else {
+    let combined = concatToList(xs, ys);
+    let n = n1 + n2;
+    let sorted = sortFloatArr(combined);
+    let hasTies = hasTiesLoop(sorted, 1, n);
+    let rks = ranks(combined);
+    let r1 = sumSliceLoop(rks, 0, n1, 0.0);
+    let n1f = intToFloat(n1);
+    let n2f = intToFloat(n2);
+    let u1 = r1 - n1f * (n1f + 1.0) / 2.0;
+    let uMax = n1 * n2;
+    if n <= 16 && not hasTies then {
+      let pmf = mwExactPmf(n1, n2);
+      let uInt = floatToInt(round(u1));
+      let uClamped = maxInt(0, minInt(uMax, uInt));
+      let pLess = mwSumProbLoop(pmf, 0, uClamped, 0.0);
+      let pGreater = mwSumProbLoop(pmf, uClamped, uMax, 0.0);
+      let p = match alt {
+        Less => clampP(pLess),
+        Greater => clampP(pGreater),
+        TwoSided => clampP(2.0 * (if pLess < pGreater then pLess else pGreater))
+      };
+      Ok({
+        statistic: u1,
+        pValue: p,
+        df: None,
+        method: "Mann-Whitney U test (exact)"
+      })
+    } else {
+      let nf = intToFloat(n);
+      let tieSum = tieSumLoop(sorted, 1, n, 1, 0.0);
+      let varFactor = (nf + 1.0) - tieSum / (nf * (nf - 1.0));
+      let variance = (n1f * n2f / 12.0) * varFactor;
+      if variance <= 0.0 then Err("mannWhitneyU: all observations are tied")
+      else {
+        let sigma = sqrt(variance);
+        let mu = n1f * n2f / 2.0;
+        let p = match alt {
+          TwoSided => {
+            let diff = absFloat(u1 - mu) - 0.5;
+            let z = if diff <= 0.0 then 0.0 else diff / sigma;
+            clampP(2.0 * normalCdf(0.0 - z))
+          },
+          Greater => {
+            let z = (u1 - mu - 0.5) / sigma;
+            clampP(normalCdf(0.0 - z))
+          },
+          Less => {
+            let z = (u1 - mu + 0.5) / sigma;
+            clampP(normalCdf(z))
+          }
+        };
+        Ok({
+          statistic: u1,
+          pValue: p,
+          df: None,
+          method: "Mann-Whitney U test (asymptotic)"
+        })
+      }
+    }
+  }
+}
+
+pure func cmpFloat(a: float, b: float) -> int ! {} =
+  if a < b then -1 else if a > b then 1 else 0
+
+pure func collectNonZeroDiffs(xs: Array[float], ys: Array[float], i: int, n: int, absRev: [float], signRev: [bool]) -> ([float], [bool]) ! {} =
+  if i >= n then (listRev(absRev), listRev(signRev))
+  else {
+    let d = A.get(xs, i) - A.get(ys, i);
+    if d == 0.0 then collectNonZeroDiffs(xs, ys, i + 1, n, absRev, signRev)
+    else collectNonZeroDiffs(xs, ys, i + 1, n, absFloat(d) :: absRev, (d > 0.0) :: signRev)
+  }
+
+pure func sumPosRanks(rks: Array[float], signs: [bool], i: int, posAcc: float, negAcc: float) -> (float, float) ! {} =
+  match signs {
+    [] => (posAcc, negAcc),
+    isPos :: rest => {
+      let rk = A.get(rks, i);
+      if isPos then sumPosRanks(rks, rest, i + 1, posAcc + rk, negAcc)
+      else sumPosRanks(rks, rest, i + 1, posAcc, negAcc + rk)
+    }
+  }
+
+-- Wilcoxon signed-rank test on paired differences (zero differences dropped).
+-- Uses tie-corrected normal approximation with 0.5 continuity correction.
+export pure func wilcoxonSignedRank(xs: Array[float], ys: Array[float], alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let n = A.length(xs);
+  if n != A.length(ys) then Err("wilcoxonSignedRank requires equal-length arrays")
+  else if n < 1 then Err("wilcoxonSignedRank requires at least 1 pair")
+  else if not allFinite(xs) || not allFinite(ys) then Err("wilcoxonSignedRank requires finite values")
+  else {
+    let (absList, signList) = collectNonZeroDiffs(xs, ys, 0, n, [], []);
+    let absArr = A.fromList(absList);
+    let nr = A.length(absArr);
+    if nr < 1 then Err("wilcoxonSignedRank: all paired differences are zero")
+    else {
+      let rks = ranks(absArr);
+      let (wPlus, wMinus) = sumPosRanks(rks, signList, 0, 0.0, 0.0);
+      let sorted = sortFloatArr(absArr);
+      let tieSum = tieSumLoop(sorted, 1, nr, 1, 0.0);
+      let nrf = intToFloat(nr);
+      let mu = nrf * (nrf + 1.0) / 4.0;
+      let variance = (nrf * (nrf + 1.0) * (2.0 * nrf + 1.0) - 0.5 * tieSum) / 24.0;
+      if variance <= 0.0 then Err("wilcoxonSignedRank: zero rank variance")
+      else {
+        let sigma = sqrt(variance);
+        let wStat = match alt {
+          TwoSided => if wPlus < wMinus then wPlus else wMinus,
+          _ => wPlus
+        };
+        let p = match alt {
+          TwoSided => {
+            let diff = absFloat(wPlus - mu) - 0.5;
+            let z = if diff <= 0.0 then 0.0 else diff / sigma;
+            clampP(2.0 * normalCdf(0.0 - z))
+          },
+          Greater => {
+            let z = (wPlus - mu - 0.5) / sigma;
+            clampP(normalCdf(0.0 - z))
+          },
+          Less => {
+            let z = (wPlus - mu + 0.5) / sigma;
+            clampP(normalCdf(z))
+          }
+        };
+        Ok({
+          statistic: wStat,
+          pValue: p,
+          df: None,
+          method: "Wilcoxon signed-rank test (asymptotic)"
+        })
+      }
+    }
+  }
+}
+
+pure func gofLoop(obs: Array[float], expArr: Array[float], i: int, n: int, acc: float) -> Result[float, string] ! {} =
+  if i >= n then Ok(acc)
+  else {
+    let o = A.get(obs, i);
+    let e = A.get(expArr, i);
+    if not isFinite(o) || not isFinite(e) then Err("chiSquaredGoodnessOfFit requires finite values")
+    else if o < 0.0 then Err("chiSquaredGoodnessOfFit requires non-negative observed counts")
+    else if e <= 0.0 then Err("chiSquaredGoodnessOfFit requires positive expected counts")
+    else {
+      let d = o - e;
+      gofLoop(obs, expArr, i + 1, n, acc + (d * d) / e)
+    }
+  }
+
+-- Pearson's chi-squared goodness-of-fit test.
+export pure func chiSquaredGoodnessOfFit(observed: Array[float], expected: Array[float]) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0 && r.statistic >= 0.0, Err(msg) => msg != "" } }
+{
+  let n = A.length(observed);
+  if n != A.length(expected) then Err("chiSquaredGoodnessOfFit requires equal-length arrays")
+  else if n < 2 then Err("chiSquaredGoodnessOfFit requires at least 2 categories")
+  else
+    match gofLoop(observed, expected, 0, n, 0.0) {
+      Err(e) => Err(e),
+      Ok(chi2) => {
+        let df = intToFloat(n - 1);
+        Ok({
+          statistic: chi2,
+          pValue: chi2Sf(chi2, df),
+          df: Some(df),
+          method: "chi-squared goodness-of-fit test"
+        })
+      }
+    }
+}
+
+pure func validateTableRows(table: Array[Array[float]], r: int, nRows: int, nCols: int) -> Result[bool, string] ! {} =
+  if r >= nRows then Ok(true)
+  else {
+    let row = A.get(table, r);
+    if A.length(row) != nCols then Err("chiSquaredIndependence requires a rectangular contingency table")
+    else if not allNonNegFinite(row, 0, nCols) then Err("chiSquaredIndependence requires finite non-negative counts")
+    else validateTableRows(table, r + 1, nRows, nCols)
+  }
+
+pure func allNonNegFinite(row: Array[float], c: int, nCols: int) -> bool ! {} =
+  if c >= nCols then true
+  else {
+    let v = A.get(row, c);
+    if isFinite(v) && v >= 0.0 then allNonNegFinite(row, c + 1, nCols)
+    else false
+  }
+
+pure func rowSumLoop(row: Array[float], c: int, nCols: int, acc: float) -> float ! {} =
+  if c >= nCols then acc
+  else rowSumLoop(row, c + 1, nCols, acc + A.get(row, c))
+
+pure func buildRowSums(table: Array[Array[float]], r: int, nRows: int, nCols: int, accRev: [float]) -> Array[float] ! {} =
+  if r >= nRows then A.fromList(listRev(accRev))
+  else buildRowSums(table, r + 1, nRows, nCols, rowSumLoop(A.get(table, r), 0, nCols, 0.0) :: accRev)
+
+pure func colSumAt(table: Array[Array[float]], r: int, nRows: int, c: int, acc: float) -> float ! {} =
+  if r >= nRows then acc
+  else colSumAt(table, r + 1, nRows, c, acc + A.get(A.get(table, r), c))
+
+pure func buildColSums(table: Array[Array[float]], nRows: int, c: int, nCols: int, accRev: [float]) -> Array[float] ! {} =
+  if c >= nCols then A.fromList(listRev(accRev))
+  else buildColSums(table, nRows, c + 1, nCols, colSumAt(table, 0, nRows, c, 0.0) :: accRev)
+
+pure func allPositiveLoop(xs: Array[float], i: int, n: int) -> bool ! {} =
+  if i >= n then true
+  else if A.get(xs, i) > 0.0 then allPositiveLoop(xs, i + 1, n)
+  else false
+
+pure func chi2IndepRow(row: Array[float], rs: float, colSums: Array[float], total: float, c: int, nCols: int, acc: float) -> float ! {} =
+  if c >= nCols then acc
+  else {
+    let e = rs * A.get(colSums, c) / total;
+    let d = A.get(row, c) - e;
+    chi2IndepRow(row, rs, colSums, total, c + 1, nCols, acc + (d * d) / e)
+  }
+
+pure func chi2IndepLoop(table: Array[Array[float]], rowSums: Array[float], colSums: Array[float], total: float, r: int, nRows: int, nCols: int, acc: float) -> float ! {} =
+  if r >= nRows then acc
+  else {
+    let add = chi2IndepRow(A.get(table, r), A.get(rowSums, r), colSums, total, 0, nCols, 0.0);
+    chi2IndepLoop(table, rowSums, colSums, total, r + 1, nRows, nCols, acc + add)
+  }
+
+-- Pearson's chi-squared test of independence on an r x c contingency table (no Yates correction).
+export pure func chiSquaredIndependence(table: Array[Array[float]]) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0 && r.statistic >= 0.0, Err(msg) => msg != "" } }
+{
+  let nRows = A.length(table);
+  if nRows < 2 then Err("chiSquaredIndependence requires at least 2 rows")
+  else {
+    let nCols = A.length(A.get(table, 0));
+    if nCols < 2 then Err("chiSquaredIndependence requires at least 2 columns")
+    else
+      match validateTableRows(table, 0, nRows, nCols) {
+        Err(e) => Err(e),
+        Ok(_) => {
+          let rowSums = buildRowSums(table, 0, nRows, nCols, []);
+          let colSums = buildColSums(table, nRows, 0, nCols, []);
+          if not allPositiveLoop(rowSums, 0, nRows) || not allPositiveLoop(colSums, 0, nCols) then
+            Err("chiSquaredIndependence requires positive row and column totals")
+          else {
+            let total = sumSliceLoop(rowSums, 0, nRows, 0.0);
+            let chi2 = chi2IndepLoop(table, rowSums, colSums, total, 0, nRows, nCols, 0.0);
+            let df = intToFloat((nRows - 1) * (nCols - 1));
+            Ok({
+              statistic: chi2,
+              pValue: chi2Sf(chi2, df),
+              df: Some(df),
+              method: "chi-squared test of independence"
+            })
+          }
+        }
+      }
+  }
+}
+
+pure func hyperProb(x: int, row1: int, row2: int, col1: int, total: int) -> float ! {} =
+  exp(logChoose(row1, x) + logChoose(row2, col1 - x) - logChoose(total, col1))
+
+pure func fisherSumLoop(
+  x: int,
+  hi: int,
+  row1: int,
+  row2: int,
+  col1: int,
+  total: int,
+  mode: int,
+  a: int,
+  pObs: float,
+  acc: float
+) -> float ! {} =
+  if x > hi then acc
+  else {
+    let px = hyperProb(x, row1, row2, col1, total);
+    let include =
+      if mode == 0 then x <= a
+      else if mode == 1 then x >= a
+      else px <= pObs * (1.0 + 1e-12);
+    let nextAcc = if include then acc + px else acc;
+    fisherSumLoop(x + 1, hi, row1, row2, col1, total, mode, a, pObs, nextAcc)
+  }
+
+-- Fisher's exact test for a 2x2 contingency table [[a, b], [c, d]].
+-- Statistic is the sample odds ratio (a*d)/(b*c).
+export pure func fisherExact2x2(a: int, b: int, c: int, d: int, alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  if a < 0 || b < 0 || c < 0 || d < 0 then
+    Err("fisherExact2x2 requires non-negative integer counts")
+  else {
+    let total = a + b + c + d;
+    if total == 0 then Err("fisherExact2x2 requires non-empty table")
+    else {
+      let row1 = a + b;
+      let row2 = c + d;
+      let col1 = a + c;
+      let lo = maxInt(0, col1 - row2);
+      let hi = minInt(row1, col1);
+      let pObs = hyperProb(a, row1, row2, col1, total);
+      let mode = match alt { Less => 0, Greater => 1, TwoSided => 2 };
+      let pRaw = fisherSumLoop(lo, hi, row1, row2, col1, total, mode, a, pObs, 0.0);
+      let odds =
+        if b == 0 || c == 0 then
+          if a == 0 || d == 0 then 0.0 else 1.0 / 0.0
+        else intToFloat(a * d) / intToFloat(b * c);
+      Ok({
+        statistic: odds,
+        pValue: clampP(pRaw),
+        df: None,
+        method: "Fisher exact test (2x2)"
+      })
+    }
+  }
+}
+
+pure func advanceTies(arr: Array[float], i: int, n: int, val: float) -> int ! {} =
+  if i < n && A.get(arr, i) == val then advanceTies(arr, i + 1, n, val)
+  else i
+
+pure func ksMaxDiffLoop(sx: Array[float], sy: Array[float], i: int, j: int, nx: int, ny: int, dMax: float) -> float ! {} =
+  if i >= nx && j >= ny then dMax
+  else {
+    let nextPair =
+      if i >= nx then (i, advanceTies(sy, j, ny, A.get(sy, j)))
+      else if j >= ny then (advanceTies(sx, i, nx, A.get(sx, i)), j)
+      else {
+        let vx = A.get(sx, i);
+        let vy = A.get(sy, j);
+        if vx < vy then (advanceTies(sx, i, nx, vx), j)
+        else if vy < vx then (i, advanceTies(sy, j, ny, vy))
+        else (advanceTies(sx, i, nx, vx), advanceTies(sy, j, ny, vy))
+      };
+    let (i1, j1) = nextPair;
+    let fx = intToFloat(i1) / intToFloat(nx);
+    let fy = intToFloat(j1) / intToFloat(ny);
+    let d = absFloat(fx - fy);
+    let nextMax = if d > dMax then d else dMax;
+    ksMaxDiffLoop(sx, sy, i1, j1, nx, ny, nextMax)
+  }
+
+pure func kolmogorovSfLoop(a2: float, j: int, sign: float, acc: float) -> float ! {} =
+  if j > 200 then acc
+  else {
+    let term = exp(a2 * intToFloat(j * j));
+    if term <= 1e-16 then acc
+    else kolmogorovSfLoop(a2, j + 1, 0.0 - sign, acc + sign * term)
+  }
+
+-- Two-sample Kolmogorov-Smirnov test with Stephens asymptotic p-value.
+export pure func ksTestTwoSample(xs: Array[float], ys: Array[float]) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0 && r.statistic >= 0.0 && r.statistic <= 1.0, Err(msg) => msg != "" } }
+{
+  let nx = A.length(xs);
+  let ny = A.length(ys);
+  if nx < 1 || ny < 1 then Err("ksTestTwoSample requires non-empty samples")
+  else if not allFinite(xs) || not allFinite(ys) then Err("ksTestTwoSample requires finite values")
+  else {
+    let sx = sortFloatArr(xs);
+    let sy = sortFloatArr(ys);
+    let d = ksMaxDiffLoop(sx, sy, 0, 0, nx, ny, 0.0);
+    let p =
+      if d <= 0.0 then 1.0
+      else {
+        let nxf = intToFloat(nx);
+        let nyf = intToFloat(ny);
+        let en = sqrt((nxf * nyf) / (nxf + nyf));
+        let lam = (en + 0.12 + 0.11 / en) * d;
+        clampP(2.0 * kolmogorovSfLoop(-2.0 * lam * lam, 1, 1.0, 0.0))
+      };
+    Ok({
+      statistic: d,
+      pValue: p,
+      df: None,
+      method: "two-sample Kolmogorov-Smirnov test (asymptotic)"
+    })
+  }
+}

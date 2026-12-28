@@ -1,0 +1,139 @@
+module sunholo/ml_split/ml_split_test
+
+import std/array (fromList, get, make, set)
+import std/list (all, contains, length as listLen, sortBy)
+import std/option (None, Some)
+import ./split (bootstrapSplits, kFoldSplit, stratifiedKFold, stratifiedKFoldInt, timeSeriesSplit, trainTestSplit)
+
+pure func cmpInt(a: int, b: int) -> int =
+  if a < b then -1 else if a > b then 1 else 0
+
+pure func isExactPartition(train: [int], test: [int], n: int) -> bool {
+  let sorted = sortBy(cmpInt, train ++ test)
+  let disjoint = all(\x. not contains(train, x), test)
+  let covered = matchesRange(sorted, 0, n)
+  disjoint && covered && listLen(train) + listLen(test) == n
+}
+
+pure func matchesRange(xs: [int], i: int, n: int) -> bool =
+  match xs {
+    [] => i == n,
+    x :: rest => x == i && matchesRange(rest, i + 1, n)
+  }
+
+pure func countClass(labels: Array[string], idxs: [int], target: string, acc: int) -> int =
+  match idxs {
+    [] => acc,
+    i :: rest => countClass(labels, rest, target, if get(labels, i) == target then acc + 1 else acc)
+  }
+
+test "trainTestSplit deterministic replay, partition, and bounds" {
+  let ok = match (trainTestSplit(20, 0.25, 123), trainTestSplit(20, 0.25, 123)) {
+    (Some(a), Some(b)) =>
+      a == b && listLen(a.test) == 5 && listLen(a.train) == 15
+      && isExactPartition(a.train, a.test, 20),
+    _ => false
+  }
+  assert ok
+  assert match trainTestSplit(1, 0.5, 0) { None => true, Some(_) => false }
+  assert match trainTestSplit(10, 0.0, 0) { None => true, Some(_) => false }
+  assert match trainTestSplit(10, 1.0, 0) { None => true, Some(_) => false }
+}
+
+test "kFoldSplit covers every index exactly once across test folds" {
+  let ok = match kFoldSplit(10, 3, false, 0) {
+    Some([f0, f1, f2]) =>
+      f0.test == [0, 1, 2, 3]
+      && f1.test == [4, 5, 6]
+      && f2.test == [7, 8, 9]
+      && isExactPartition(f0.train, f0.test, 10)
+      && isExactPartition(f1.train, f1.test, 10)
+      && isExactPartition(f2.train, f2.test, 10),
+    _ => false
+  }
+  assert ok
+  assert match kFoldSplit(10, 3, true, 99) {
+    Some(ss) => all(\s. isExactPartition(s.train, s.test, 10), ss),
+    None => false
+  }
+  assert match kFoldSplit(2, 3, false, 0) { None => true, Some(_) => false }
+  assert match kFoldSplit(5, 1, false, 0) { None => true, Some(_) => false }
+}
+
+test "stratifiedKFold preserves class balance across folds" {
+  let labels = ["a", "a", "a", "a", "a", "a", "b", "b", "b", "b", "b", "b"]
+  let arr = fromList(labels)
+  let ok = match stratifiedKFold(labels, 3, 42) {
+    Some(ss) =>
+      listLen(ss) == 3
+      && all(\s.
+        isExactPartition(s.train, s.test, 12)
+        && countClass(arr, s.test, "a", 0) == 2
+        && countClass(arr, s.test, "b", 0) == 2,
+      ss),
+    None => false
+  }
+  assert ok
+  assert match stratifiedKFoldInt([0, 0, 1, 1, 1, 0], 3, 7) {
+    Some(ss) => listLen(ss) == 3 && all(\s. isExactPartition(s.train, s.test, 6), ss),
+    None => false
+  }
+  -- Class "b" only has 1 sample < k=2
+  assert match stratifiedKFold(["a", "a", "b"], 2, 0) { None => true, Some(_) => false }
+}
+
+test "timeSeriesSplit has zero look-ahead leakage" {
+  let ok = match timeSeriesSplit(12, 3, 3) {
+    Some([s0, s1, s2]) =>
+      s0.train == [0, 1, 2] && s0.test == [3, 4, 5]
+      && s1.train == [0, 1, 2, 3, 4, 5] && s1.test == [6, 7, 8]
+      && s2.train == [0, 1, 2, 3, 4, 5, 6, 7, 8] && s2.test == [9, 10, 11],
+    _ => false
+  }
+  assert ok
+  assert match timeSeriesSplit(5, 3, 3) { None => true, Some(_) => false }
+  assert match timeSeriesSplit(10, 0, 3) { None => true, Some(_) => false }
+}
+
+test "bootstrapSplits inBag and outOfBag partition 0..n-1" {
+  let ok = match bootstrapSplits(10, 5, 2026) {
+    Some(bs) =>
+      listLen(bs) == 5
+      && all(\b.
+        listLen(b.inBag) == 10
+        && all(\x. not contains(b.inBag, x), b.outOfBag)
+        && all(\x. contains(b.inBag, x) || contains(b.outOfBag, x), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+      bs),
+    None => false
+  }
+  assert ok
+  assert match bootstrapSplits(0, 2, 1) { None => true, Some(_) => false }
+}
+
+-- Property: trainTestSplit is always deterministic and a valid partition
+pure func propTrainTestPartition(seed: int) -> bool
+  properties [forall(seed: int) => trainTestCheck(seed)]
+{
+  trainTestCheck(seed)
+}
+
+pure func trainTestCheck(seed: int) -> bool {
+  match (trainTestSplit(15, 0.3, seed), trainTestSplit(15, 0.3, seed)) {
+    (Some(a), Some(b)) => a == b && isExactPartition(a.train, a.test, 15),
+    _ => false
+  }
+}
+
+-- Property: shuffled kFoldSplit is deterministic and every fold is an exact partition
+pure func propKFoldPartition(seed: int) -> bool
+  properties [forall(seed: int) => kFoldCheck(seed)]
+{
+  kFoldCheck(seed)
+}
+
+pure func kFoldCheck(seed: int) -> bool {
+  match (kFoldSplit(13, 4, true, seed), kFoldSplit(13, 4, true, seed)) {
+    (Some(a), Some(b)) => a == b && all(\s. isExactPartition(s.train, s.test, 13), a),
+    _ => false
+  }
+}

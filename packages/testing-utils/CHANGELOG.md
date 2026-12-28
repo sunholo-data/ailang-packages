@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+Added numeric, list, diff, and golden-fixture assertion helpers while keeping `sunholo/testing_utils` 100% pure (`[effects] max = []`):
+- `assertApprox(expected, actual, relTol, absTol)` and `assertApproxWith(..., context)` matching Python `math.isclose` tolerance semantics with explicit `NaN` and mismatched-infinity rejection.
+- `assertListEq(expected, actual, context)` reporting length mismatch or the first mismatching index and values.
+- `assertDiff(expected, actual, context)` reporting numbered line-by-line differences (`-line:` / `+line:`).
+- `normalizeLineEndings`, `assertGolden`, and `assertGoldenExact` for cross-platform golden fixture comparisons.
+- Added Z3 contracts on exported functions, native tests and property tests (`assertions_test.ail`), and `_smoke.ail`.
+
 ## 0.1.2
 
 Builds again on current AILANG. 0.1.1 joined strings with `++`, which AILANG only allows on lists

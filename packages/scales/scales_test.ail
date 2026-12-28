@@ -1,0 +1,216 @@
+-- Tests, frozen Python reference oracles, and properties for sunholo/scales.
+module sunholo/scales/scales_test
+
+import std/list (length, nth)
+import std/math (absFloat, intToFloat)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import ./scale (LinearScale, LogScale, BandScale, ThresholdScale, linearScale, applyLinear, invertLinear, clampLinear, logScale, applyLog, invertLog, bandScale, bandStep, bandwidth, applyBand, thresholdScale, thresholdIndex, applyThreshold)
+import ./ticks (niceNum, niceDomain, niceStep, niceTicks, logTicks)
+
+pure func approx(a: float, b: float, tol: float) -> bool =
+  absFloat(a - b) <= tol
+
+pure func listApprox(xs: [float], ys: [float], tol: float) -> bool {
+  match (xs, ys) {
+    ([], []) => true,
+    (x :: xt, y :: yt) => approx(x, y, tol) && listApprox(xt, yt, tol),
+    _ => false
+  }
+}
+
+pure func isStrictlyIncreasing(xs: [float]) -> bool {
+  match xs {
+    [] => true,
+    [_] => true,
+    a :: rest =>
+      match rest {
+        [] => true,
+        b :: _ => a < b && isStrictlyIncreasing(rest)
+      }
+  }
+}
+
+-- LinearScale tests
+
+test "linearScale maps, inverts, clamps, and handles reversed domains" {
+  match linearScale(0.0, 100.0, 0.0, 500.0) {
+    Err(_) => false,
+    Ok(s) =>
+      approx(applyLinear(s, 0.0), 0.0, 1e-12) &&
+      approx(applyLinear(s, 50.0), 250.0, 1e-12) &&
+      approx(applyLinear(s, 150.0), 750.0, 1e-12) &&
+      approx(clampLinear(s, -20.0), 0.0, 1e-12) &&
+      approx(clampLinear(s, 150.0), 500.0, 1e-12) &&
+      match invertLinear(s, 125.0) {
+        Ok(x) => approx(x, 25.0, 1e-12),
+        Err(_) => false
+      }
+  } &&
+  match linearScale(100.0, 0.0, 10.0, 210.0) {
+    Err(_) => false,
+    Ok(rev) =>
+      approx(applyLinear(rev, 100.0), 10.0, 1e-12) &&
+      approx(applyLinear(rev, 0.0), 210.0, 1e-12) &&
+      approx(clampLinear(rev, 150.0), 10.0, 1e-12) &&
+      approx(clampLinear(rev, -50.0), 210.0, 1e-12)
+  }
+}
+
+test "linearScale rejects degenerate domain and invertLinear rejects degenerate range" {
+  (match linearScale(5.0, 5.0, 0.0, 10.0) { Err(_) => true, Ok(_) => false }) &&
+  (match linearScale(0.0, 10.0, 7.0, 7.0) {
+    Err(_) => false,
+    Ok(s) => match invertLinear(s, 7.0) { Err(_) => true, Ok(_) => false }
+  })
+}
+
+-- LogScale tests
+
+test "logScale maps decades evenly and inverts accurately" {
+  match logScale(1.0, 1000.0, 0.0, 300.0, 10.0) {
+    Err(_) => false,
+    Ok(s) =>
+      (match applyLog(s, 10.0) { Ok(y) => approx(y, 100.0, 1e-9), Err(_) => false }) &&
+      (match applyLog(s, 100.0) { Ok(y) => approx(y, 200.0, 1e-9), Err(_) => false }) &&
+      (match applyLog(s, 0.0) { Err(_) => true, Ok(_) => false }) &&
+      (match applyLog(s, -5.0) { Err(_) => true, Ok(_) => false }) &&
+      (match invertLog(s, 200.0) { Ok(x) => approx(x, 100.0, 1e-9), Err(_) => false })
+  } &&
+  (match logScale(0.0, 10.0, 0.0, 100.0, 10.0) { Err(_) => true, Ok(_) => false }) &&
+  (match logScale(1.0, 10.0, 0.0, 100.0, 1.0) { Err(_) => true, Ok(_) => false })
+}
+
+-- BandScale tests (frozen Python D3 oracle)
+
+test "oracle bandScale matches D3 step, bandwidth, and band positions" {
+  match bandScale(["A", "B", "C", "D"], 0.0, 400.0, 0.2, 0.1) {
+    Err(_) => false,
+    Ok(s) =>
+      approx(bandStep(s), 100.0, 1e-12) &&
+      approx(bandwidth(s), 80.0, 1e-12) &&
+      (match applyBand(s, "A") { Some(v) => approx(v, 10.0, 1e-12), None => false }) &&
+      (match applyBand(s, "B") { Some(v) => approx(v, 110.0, 1e-12), None => false }) &&
+      (match applyBand(s, "C") { Some(v) => approx(v, 210.0, 1e-12), None => false }) &&
+      (match applyBand(s, "D") { Some(v) => approx(v, 310.0, 1e-12), None => false }) &&
+      applyBand(s, "Z") == None
+  } &&
+  match bandScale(["X", "Y", "Z"], 50.0, 350.0, 0.0, 0.0) {
+    Err(_) => false,
+    Ok(s) =>
+      approx(bandStep(s), 100.0, 1e-12) &&
+      approx(bandwidth(s), 100.0, 1e-12) &&
+      (match applyBand(s, "X") { Some(v) => approx(v, 50.0, 1e-12), None => false }) &&
+      (match applyBand(s, "Z") { Some(v) => approx(v, 250.0, 1e-12), None => false })
+  } &&
+  (match bandScale(["A"], 0.0, 100.0, 1.0, 0.0) { Err(_) => true, Ok(_) => false }) &&
+  (match bandScale(["A"], 0.0, 100.0, 0.1, -0.1) { Err(_) => true, Ok(_) => false })
+}
+
+-- ThresholdScale tests
+
+test "thresholdScale classifies boundaries and rejects invalid definitions" {
+  match thresholdScale([0.0, 10.0, 100.0], ["cold", "mild", "warm", "hot"]) {
+    Err(_) => false,
+    Ok(s) =>
+      applyThreshold(s, -1.0) == Some("cold") &&
+      applyThreshold(s, 0.0) == Some("mild") &&
+      applyThreshold(s, 9.99) == Some("mild") &&
+      applyThreshold(s, 10.0) == Some("warm") &&
+      applyThreshold(s, 100.0) == Some("hot") &&
+      thresholdIndex([0.0, 10.0, 100.0], 50.0) == 2
+  } &&
+  (match thresholdScale([1.0, 2.0], ["a", "b"]) { Err(_) => true, Ok(_) => false }) &&
+  (match thresholdScale([5.0, 5.0], ["a", "b", "c"]) { Err(_) => true, Ok(_) => false }) &&
+  (match thresholdScale([5.0, 2.0], ["a", "b", "c"]) { Err(_) => true, Ok(_) => false })
+}
+
+-- Frozen Python oracle vectors: Heckbert niceDomain & niceTicks
+
+test "oracle niceDomain and niceTicks match Python Heckbert vectors" {
+  let (l1, h1) = niceDomain(0.0, 100.0, 5);
+  let (l2, h2) = niceDomain(0.3, 9.7, 5);
+  let (l3, h3) = niceDomain(-12.5, 37.2, 6);
+  let (l4, h4) = niceDomain(105.0, 543.0, 5);
+  let (l5, h5) = niceDomain(0.0012, 0.0089, 5);
+  let (l6, h6) = niceDomain(5.0, 5.0, 5);
+  let (l7, h7) = niceDomain(10.0, 0.0, 5);
+  approx(l1, 0.0, 1e-12) && approx(h1, 100.0, 1e-12) &&
+  approx(l2, 0.0, 1e-12) && approx(h2, 10.0, 1e-12) &&
+  approx(l3, -20.0, 1e-12) && approx(h3, 40.0, 1e-12) &&
+  approx(l4, 100.0, 1e-12) && approx(h4, 600.0, 1e-12) &&
+  approx(l5, 0.0, 1e-12) && approx(h5, 0.01, 1e-12) &&
+  approx(l6, 2.0, 1e-12) && approx(h6, 8.0, 1e-12) &&
+  approx(l7, 0.0, 1e-12) && approx(h7, 10.0, 1e-12) &&
+  listApprox(niceTicks(0.0, 100.0, 5), [0.0, 20.0, 40.0, 60.0, 80.0, 100.0], 1e-12) &&
+  listApprox(niceTicks(0.3, 9.7, 5), [0.0, 2.0, 4.0, 6.0, 8.0, 10.0], 1e-12) &&
+  listApprox(niceTicks(-12.5, 37.2, 6), [-20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0], 1e-12) &&
+  listApprox(niceTicks(105.0, 543.0, 5), [100.0, 200.0, 300.0, 400.0, 500.0, 600.0], 1e-12) &&
+  listApprox(niceTicks(0.0012, 0.0089, 5), [0.0, 0.002, 0.004, 0.006, 0.008, 0.01], 1e-12) &&
+  listApprox(niceTicks(1000.0, 9999.0, 5), [0.0, 2000.0, 4000.0, 6000.0, 8000.0, 10000.0], 1e-12) &&
+  listApprox(niceTicks(5.0, 5.0, 5), [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 1e-12) &&
+  approx(niceNum(2.3, true), 2.0, 1e-12) &&
+  approx(niceNum(2.3, false), 5.0, 1e-12)
+}
+
+test "logTicks produces exact powers and rejects invalid inputs" {
+  listApprox(logTicks(1.0, 1000.0, 10.0), [1.0, 10.0, 100.0, 1000.0], 1e-9) &&
+  listApprox(logTicks(0.005, 500.0, 10.0), [0.01, 0.1, 1.0, 10.0, 100.0], 1e-9) &&
+  listApprox(logTicks(1.0, 16.0, 2.0), [1.0, 2.0, 4.0, 8.0, 16.0], 1e-9) &&
+  length(logTicks(2.0, 8.0, 10.0)) == 0 &&
+  length(logTicks(0.0, 100.0, 10.0)) == 0 &&
+  length(logTicks(1.0, 100.0, 1.0)) == 0
+}
+
+-- Property tests
+
+property "linearScale and invertLinear round-trip for bounded integers" {
+  forall(x: int) => {
+    let xf = intToFloat(x) * 0.25;
+    match linearScale(-100.0, 250.0, 10.0, 710.0) {
+      Ok(s) => match invertLinear(s, applyLinear(s, xf)) {
+        Ok(rt) => approx(rt, xf, 1e-9),
+        Err(_) => false
+      },
+      Err(_) => false
+    }
+  }
+}
+
+property "linearScale with increasing domain and range is strictly monotone" {
+  forall(a: int, d: int) => {
+    let step = if d <= 0 then 1 else d;
+    let x1 = intToFloat(a);
+    let x2 = intToFloat(a) + intToFloat(step);
+    match linearScale(0.0, 100.0, -50.0, 150.0) {
+      Ok(s) => applyLinear(s, x1) < applyLinear(s, x2),
+      Err(_) => false
+    }
+  }
+}
+
+property "logScale and invertLog round-trip for positive inputs" {
+  forall(n: int) => {
+    let x = intToFloat(if n < 0 then 0 - n else n) + 1.0;
+    match logScale(1.0, 10000.0, 0.0, 400.0, 10.0) {
+      Ok(s) => match applyLog(s, x) {
+        Ok(y) => match invertLog(s, y) {
+          Ok(rt) => approx(rt, x, 1e-6 * x + 1e-9),
+          Err(_) => false
+        },
+        Err(_) => false
+      },
+      Err(_) => false
+    }
+  }
+}
+
+property "niceDomain encloses input and niceTicks are strictly increasing" {
+  forall(a: int, span: int) => {
+    let lo = intToFloat(a);
+    let hi = lo + intToFloat((if span < 0 then 0 - span else span) + 1);
+    let (nLo, nHi) = niceDomain(lo, hi, 5);
+    let ts = niceTicks(lo, hi, 5);
+    nLo <= lo && nHi >= hi && length(ts) >= 2 && isStrictlyIncreasing(ts)
+  }
+}

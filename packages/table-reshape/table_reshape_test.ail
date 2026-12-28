@@ -1,0 +1,188 @@
+module sunholo/table_reshape/table_reshape_test
+
+import std/list as List
+import std/option (Some, None)
+import std/result (Ok, Err, isErr)
+import pkg/sunholo/table_core/types (
+  TInt, TFloat, TStr,
+  VInt, VFloat, VStr, VNull,
+  colInt, colFloat, colStr, colStrDense, colIntDense
+)
+import pkg/sunholo/table_core/table (
+  empty, fromColumns, rowCount, colCount, colNames, schema,
+  getCell, toRows, isValidTable
+)
+import ./reshape (
+  pivotLonger, pivotWider, separate, unite,
+  fillDown, fillUp, dropNa, replaceNa
+)
+
+-- Oracle / unit tests
+
+test "oracle pivotLonger and pivotWider round-trip" {
+  let wide = match fromColumns([
+    { name: "country", col: colStrDense(["US", "FR"]) },
+    { name: "y2024", col: colFloat([Some(1.5), None]) },
+    { name: "y2025", col: colFloat([Some(2.0), Some(3.0)]) }
+  ]) {
+    Ok(t) => t,
+    Err(_) => empty()
+  };
+  let ok = match pivotLonger(wide, ["y2024", "y2025"], "year", "gdp") {
+    Err(_) => false,
+    Ok(long) =>
+      isValidTable(long) &&
+      colNames(long) == ["country", "year", "gdp"] &&
+      toRows(long) == [
+        [VStr("US"), VStr("y2024"), VFloat(1.5)],
+        [VStr("US"), VStr("y2025"), VFloat(2.0)],
+        [VStr("FR"), VStr("y2024"), VNull],
+        [VStr("FR"), VStr("y2025"), VFloat(3.0)]
+      ] &&
+      match pivotWider(long, ["country"], "year", "gdp") {
+        Err(_) => false,
+        Ok(back) =>
+          isValidTable(back) &&
+          schema(back) == schema(wide) &&
+          toRows(back) == toRows(wide)
+      }
+  };
+  let mixedType = match fromColumns([
+    { name: "a", col: colIntDense([1]) },
+    { name: "b", col: colStrDense(["x"]) }
+  ]) { Ok(t) => t, Err(_) => empty() };
+  let dupPivot = match fromColumns([
+    { name: "id", col: colIntDense([1, 1]) },
+    { name: "k", col: colStrDense(["a", "a"]) },
+    { name: "v", col: colIntDense([10, 20]) }
+  ]) { Ok(t) => t, Err(_) => empty() };
+  ok &&
+  isErr(pivotLonger(wide, [], "k", "v")) &&
+  isErr(pivotLonger(wide, ["y2024"], "country", "v")) &&
+  isErr(pivotLonger(mixedType, ["a", "b"], "k", "v")) &&
+  isErr(pivotWider(dupPivot, ["id"], "k", "v"))
+}
+
+test "separate and unite preserve position and handle short/extra/null splits" {
+  let t = match fromColumns([
+    { name: "id", col: colIntDense([1, 2, 3, 4]) },
+    { name: "code", col: colStr([Some("a-b-c"), Some("x-y"), Some("solo"), None]) },
+    { name: "tail", col: colIntDense([10, 20, 30, 40]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let sepOk = match separate(t, "code", ["p1", "p2"], "-") {
+    Err(_) => false,
+    Ok(s) =>
+      isValidTable(s) &&
+      colNames(s) == ["id", "p1", "p2", "tail"] &&
+      toRows(s) == [
+        [VInt(1), VStr("a"), VStr("b-c"), VInt(10)],
+        [VInt(2), VStr("x"), VStr("y"), VInt(20)],
+        [VInt(3), VStr("solo"), VNull, VInt(30)],
+        [VInt(4), VNull, VNull, VInt(40)]
+      ] &&
+      match unite(s, "joined", ["p1", "p2"], ":") {
+        Err(_) => false,
+        Ok(u) =>
+          isValidTable(u) &&
+          colNames(u) == ["id", "joined", "tail"] &&
+          getCell(u, 0, "joined") == Ok(VStr("a:b-c")) &&
+          getCell(u, 2, "joined") == Ok(VStr("solo:NA"))
+      }
+  };
+  let intTbl = match fromColumns([{ name: "n", col: colIntDense([1]) }]) { Ok(x) => x, Err(_) => empty() };
+  sepOk &&
+  isErr(separate(intTbl, "n", ["a", "b"], "-")) &&
+  isErr(separate(t, "code", ["id", "ok"], "-")) &&
+  isErr(unite(t, "id", ["code"], "-"))
+}
+
+test "fillDown, fillUp, dropNa, and replaceNa" {
+  let t = match fromColumns([
+    { name: "g", col: colStr([None, Some("a"), None, None, Some("b"), None]) },
+    { name: "x", col: colInt([Some(1), Some(2), None, Some(4), Some(5), Some(6)]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let fdOk = match fillDown(t, "g") {
+    Ok(f) => toRows(f) == [
+      [VNull, VInt(1)],
+      [VStr("a"), VInt(2)],
+      [VStr("a"), VNull],
+      [VStr("a"), VInt(4)],
+      [VStr("b"), VInt(5)],
+      [VStr("b"), VInt(6)]
+    ],
+    Err(_) => false
+  };
+  let fuOk = match fillUp(t, "g") {
+    Ok(f) => toRows(f) == [
+      [VStr("a"), VInt(1)],
+      [VStr("a"), VInt(2)],
+      [VStr("b"), VNull],
+      [VStr("b"), VInt(4)],
+      [VStr("b"), VInt(5)],
+      [VNull, VInt(6)]
+    ],
+    Err(_) => false
+  };
+  let dropAll = match dropNa(t, []) {
+    Ok(d) => rowCount(d) == 2 && getCell(d, 0, "x") == Ok(VInt(2)),
+    Err(_) => false
+  };
+  let dropX = match dropNa(t, ["x"]) {
+    Ok(d) => rowCount(d) == 5,
+    Err(_) => false
+  };
+  let repOk = match replaceNa(t, "x", VInt(99)) {
+    Ok(r) => getCell(r, 2, "x") == Ok(VInt(99)),
+    Err(_) => false
+  };
+  fdOk && fuOk && dropAll && dropX && repOk &&
+  isErr(fillDown(t, "missing")) &&
+  isErr(fillUp(t, "missing")) &&
+  isErr(replaceNa(t, "x", VStr("bad")))
+}
+
+-- Property tests
+
+property "pivotLonger followed by pivotWider round-trips numeric wide tables" {
+  forall(nRaw: int) =>
+    let n = if nRaw < 0 then 1 else (nRaw % 12) + 1 in
+    let ids = List.range(0, n) in
+    let wide = match fromColumns([
+      { name: "id", col: colIntDense(ids) },
+      { name: "m1", col: colFloat(List.map(\i. if i % 4 == 0 then None else Some(0.5), ids)) },
+      { name: "m2", col: colFloat(List.map(\i. Some(1.25), ids)) }
+    ]) { Ok(x) => x, Err(_) => empty() } in
+    match pivotLonger(wide, ["m1", "m2"], "metric", "val") {
+      Err(_) => false,
+      Ok(long) =>
+        match pivotWider(long, ["id"], "metric", "val") {
+          Err(_) => false,
+          Ok(rt) =>
+            isValidTable(rt) &&
+            schema(rt) == schema(wide) &&
+            toRows(rt) == toRows(wide)
+        }
+    }
+}
+
+property "fillDown and fillUp are idempotent" {
+  forall(seedRaw: int) =>
+    let k = if seedRaw < 0 then 0 else seedRaw % 5 in
+    let vals = List.map(\i. if (i + k) % 3 == 0 then None else Some(i), List.range(0, 8)) in
+    let t = match fromColumns([{ name: "v", col: colInt(vals) }]) { Ok(x) => x, Err(_) => empty() } in
+    match (fillDown(t, "v"), fillUp(t, "v")) {
+      (Ok(d1), Ok(u1)) =>
+        match (fillDown(d1, "v"), fillUp(u1, "v")) {
+          (Ok(d2), Ok(u2)) =>
+            toRows(d1) == toRows(d2) && toRows(u1) == toRows(u2),
+          _ => false
+        },
+      _ => false
+    }
+}

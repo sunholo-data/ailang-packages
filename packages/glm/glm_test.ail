@@ -1,0 +1,216 @@
+-- Tests and frozen Python reference oracles for sunholo/glm.
+module sunholo/glm/glm_test
+
+import std/array (fromList, get as arrGet, length as arrLen)
+import std/list (map, range)
+import std/math (absFloat, intToFloat)
+import std/result (Err, Ok)
+import pkg/sunholo/ndarray/matrix (Matrix, fromRows, matvec, transpose)
+import ./types (
+  Binomial, Gaussian, InvalidHyperparam, Poisson, ShapeError,
+  isPositiveMaxIter, isValidGlmTol, isValidPenalty,
+  predictCount, predictLinear, predictProb, sigmoid
+)
+import ./fit (fitLasso, fitLogistic, fitOls, fitPoisson, fitRidge, fitWls)
+
+pure func approx(a: float, b: float, tol: float) -> bool =
+  absFloat(a - b) <= tol
+
+pure func arrApprox(a: Array[float], b: Array[float], i: int, n: int, tol: float) -> bool =
+  if i >= n then true
+  else if approx(arrGet(a, i), arrGet(b, i), tol) then arrApprox(a, b, i + 1, n, tol)
+  else false
+
+test "validators, sigmoid, and error cases" {
+  isValidPenalty(0.0) && !isValidPenalty(-0.1) &&
+  isValidGlmTol(1e-8) && !isValidGlmTol(0.0) &&
+  isPositiveMaxIter(10) && !isPositiveMaxIter(0) &&
+  approx(sigmoid(0.0), 0.5, 1e-12) &&
+  sigmoid(100.0) <= 1.0 && sigmoid(-100.0) >= 0.0 &&
+  (match fromRows([[1.0, 0.0], [1.0, 1.0]]) {
+    Ok(x) =>
+      (match fitOls(x, #[1.0]) { Err(ShapeError(_)) => true, _ => false }) &&
+      (match fitRidge(x, #[1.0, 2.0], -1.0) { Err(InvalidHyperparam(_)) => true, _ => false }) &&
+      (match fitLogistic(x, #[0.0, 2.0], 20, 1e-8) { Err(InvalidHyperparam(_)) => true, _ => false }) &&
+      (match fitPoisson(x, #[1.0, -1.0], 20, 1e-8) { Err(InvalidHyperparam(_)) => true, _ => false }),
+    Err(_) => false
+  })
+}
+
+test "Python oracle: OLS broom summary (coefs, SE, t, p, R2, adjR2, deviance)" {
+  match fromRows([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0], [1.0, 3.0]]) {
+    Err(_) => false,
+    Ok(x) =>
+      match fitOls(x, #[1.0, 2.0, 5.0, 8.0]) {
+        Err(_) => false,
+        Ok(s) =>
+          s.family == Gaussian && s.converged &&
+          arrApprox(s.coefs, #[0.4, 2.4], 0, 2, 1e-10) &&
+          arrApprox(s.stdErrors, #[0.6480740698407861, 0.34641016151377546], 0, 2, 1e-10) &&
+          arrApprox(s.testStats, #[0.6172133998483654, 6.928203230275511], 0, 2, 1e-9) &&
+          arrGet(s.pValues, 0) > 0.5 && arrGet(s.pValues, 0) < 0.7 &&
+          arrGet(s.pValues, 1) > 0.0 && arrGet(s.pValues, 1) < 0.03 &&
+          approx(s.deviance, 1.2, 1e-10) &&
+          approx(s.rSquared, 0.96, 1e-10) &&
+          approx(s.adjRSquared, 0.94, 1e-10) &&
+          (match predictLinear(x, s.coefs) {
+            Ok(p) => arrApprox(p, s.fitted, 0, 4, 1e-12),
+            Err(_) => false
+          })
+      }
+  }
+}
+
+test "Python oracle: WLS, Ridge, and Lasso coordinate descent" {
+  match (fromRows([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0], [1.0, 3.0]]),
+         fromRows([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, -1.0]])) {
+    (Ok(x), Ok(xla)) =>
+      (match fitWls(x, #[1.0, 2.0, 5.0, 8.0], #[1.0, 2.0, 1.0, 4.0]) {
+        Ok(s) => s.converged && arrApprox(s.coefs, #[0.05, 2.6], 0, 2, 1e-10),
+        Err(_) => false
+      }) &&
+      (match fitRidge(x, #[1.0, 2.0, 5.0, 8.0], 1.0) {
+        Ok(s) => s.converged && arrApprox(s.coefs, #[0.6153846153846155, 2.1538461538461537], 0, 2, 1e-10),
+        Err(_) => false
+      }) &&
+      (match fitLasso(xla, #[3.0, 0.1, 3.1, 5.9], 0.2, 500, 1e-10) {
+        Ok(s) => s.converged && arrApprox(s.coefs, #[2.85, 0.0], 0, 2, 1e-8),
+        Err(_) => false
+      }),
+    _ => false
+  }
+}
+
+test "Python oracle: Logistic IRLS (coefs, deviance, AIC, predictProb)" {
+  match fromRows([[1.0, -2.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 2.0], [1.0, 3.0]]) {
+    Err(_) => false,
+    Ok(x) =>
+      match fitLogistic(x, #[0.0, 0.0, 0.0, 1.0, 0.0, 1.0], 50, 1e-10) {
+        Err(_) => false,
+        Ok(s) =>
+          s.family == Binomial && s.converged &&
+          arrApprox(s.coefs, #[-1.8086466274614994, 1.1446617092145115], 0, 2, 1e-8) &&
+          approx(s.deviance, 4.880249656657234, 1e-8) &&
+          approx(s.aic, 8.880249656657234, 1e-8) &&
+          arrGet(s.pValues, 0) >= 0.0 && arrGet(s.pValues, 0) <= 1.0 &&
+          (match predictProb(x, s.coefs) {
+            Ok(ps) => arrApprox(ps, s.fitted, 0, 6, 1e-12),
+            Err(_) => false
+          })
+      }
+  }
+}
+
+test "Python oracle: Poisson IRLS (coefs, deviance, AIC, predictCount)" {
+  match fromRows([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0], [1.0, 3.0], [1.0, 4.0]]) {
+    Err(_) => false,
+    Ok(x) =>
+      match fitPoisson(x, #[1.0, 2.0, 4.0, 9.0, 18.0], 50, 1e-10) {
+        Err(_) => false,
+        Ok(s) =>
+          s.family == Poisson && s.converged &&
+          arrApprox(s.coefs, #[-0.0324870777235503, 0.7323647812648435], 0, 2, 1e-8) &&
+          approx(s.deviance, 0.019968256978331985, 1e-8) &&
+          approx(s.aic, 20.690546367510372, 1e-8) &&
+          (match predictCount(x, s.coefs) {
+            Ok(mu) => arrApprox(mu, s.fitted, 0, 5, 1e-12),
+            Err(_) => false
+          })
+      }
+  }
+}
+
+property "OLS recovers exact linear coefficients b0 + b1*x1 + b2*x2 with R^2 == 1" {
+  forall(a: int, b: int, c: int) => {
+    let b0 = intToFloat((a % 11) - 5)
+    let b1 = intToFloat((b % 11) - 5)
+    let b2 = intToFloat((c % 11) - 5)
+    match fromRows([
+      [1.0, 0.0, 1.0],
+      [1.0, 1.0, 0.0],
+      [1.0, 2.0, 3.0],
+      [1.0, 3.0, 1.0],
+      [1.0, -1.0, 2.0]
+    ]) {
+      Ok(x) => {
+        let y = #[
+          b0 + 0.0 * b1 + 1.0 * b2,
+          b0 + 1.0 * b1 + 0.0 * b2,
+          b0 + 2.0 * b1 + 3.0 * b2,
+          b0 + 3.0 * b1 + 1.0 * b2,
+          b0 - 1.0 * b1 + 2.0 * b2
+        ]
+        match fitOls(x, y) {
+          Ok(s) =>
+            arrLen(s.coefs) == 3 &&
+            arrApprox(s.coefs, #[b0, b1, b2], 0, 3, 1e-9) &&
+            approx(s.deviance, 0.0, 1e-12),
+          Err(_) => false
+        }
+      },
+      Err(_) => false
+    }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Optimality conditions on random data: true of the exact answer by definition,
+-- so they need no reference values.
+-- ---------------------------------------------------------------------------
+
+pure func hash(x: int, rounds: int) -> int =
+  if rounds == 0 then x
+  else hash((x * x % 2147483647 + x * 48271 + 12345) % 2147483647, rounds - 1)
+
+pure func rnd(seed: int) -> float =
+  intToFloat(hash(seed + 17, 5)) / 2147483647.0 * 2.0 - 1.0
+
+pure func randomDesign(n: int, p: int) -> Matrix =
+  { rows: n, cols: p, data: fromList(map(\k. if k % p == 0 then 1.0 else rnd(k), range(0, n * p))) }
+
+pure func signal(x: Matrix, i: int) -> float =
+  0.4 + 1.5 * arrGet(x.data, i * x.cols + 1) - 0.8 * arrGet(x.data, i * x.cols + 2)
+
+-- X^T * r / n
+pure func meanScore(x: Matrix, r: Array[float]) -> Array[float] =
+  match matvec(transpose(x), r) {
+    Ok(g) => fromList(map(\j. arrGet(g, j) / intToFloat(x.rows), range(0, x.cols))),
+    Err(_) => fromList([])
+  }
+
+-- Lasso: the score equals alpha * sign(b) where b != 0 and stays within alpha where b == 0.
+pure func lassoOptimal(g: Array[float], b: Array[float], alpha: float, j: int) -> bool =
+  if j >= arrLen(b) then arrLen(g) == arrLen(b)
+  else {
+    let bj = arrGet(b, j)
+    let ok = if bj > 0.0 then approx(arrGet(g, j), alpha, 1e-9)
+      else if bj < 0.0 then approx(arrGet(g, j), 0.0 - alpha, 1e-9)
+      else absFloat(arrGet(g, j)) <= alpha + 1e-9
+    if ok then lassoOptimal(g, b, alpha, j + 1) else false
+  }
+
+test "Lasso satisfies its optimality conditions, with some coefficients exactly zero" {
+  let x = randomDesign(80, 8)
+  let y = fromList(map(\i. signal(x, i) + 0.1 * rnd(500000 + i), range(0, 80)))
+  match fitLasso(x, y, 0.05, 1000, 1e-12) {
+    Ok(s) => s.converged && arrGet(s.coefs, 1) > 1.0 && arrGet(s.coefs, 2) < -0.4 && arrGet(s.coefs, 7) == 0.0 &&
+      lassoOptimal(meanScore(x, s.residuals), s.coefs, 0.05, 0),
+    Err(_) => false
+  }
+}
+
+test "OLS, Logistic and Poisson residuals are orthogonal to the design" {
+  let x = randomDesign(80, 5)
+  let zero = #[0.0, 0.0, 0.0, 0.0, 0.0]
+  let y = fromList(map(\i. signal(x, i) + rnd(600000 + i), range(0, 80)))
+  let bin = fromList(map(\i. if signal(x, i) + 2.0 * rnd(700000 + i) > 0.0 then 1.0 else 0.0, range(0, 80)))
+  let cnt = fromList(map(\i. intToFloat(i % 5), range(0, 80)))
+  match (fitOls(x, y), fitLogistic(x, bin, 50, 1e-10), fitPoisson(x, cnt, 50, 1e-10)) {
+    (Ok(a), Ok(b), Ok(c)) =>
+      b.converged && c.converged &&
+      arrApprox(meanScore(x, a.residuals), zero, 0, 5, 1e-13) &&
+      arrApprox(meanScore(x, b.residuals), zero, 0, 5, 1e-12) &&
+      arrApprox(meanScore(x, c.residuals), zero, 0, 5, 1e-12),
+    _ => false
+  }
+}

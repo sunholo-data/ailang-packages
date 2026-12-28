@@ -52,8 +52,12 @@ as `{t, url, item}`) and `hits` (each GA4 hit as `{host, tid, en, params}`); `sp
 reads it against the spec and writes the next QA round. The browser half is not part of this
 package: it needs a browser, which AILANG does not drive. The comparison never records a pass.
 
-Parameters are compared one by one: a fixed value must match, a `{{variable}}` must be present and
-non-empty. A key with `[]` is checked in every element of the array (`ecommerce.items[].item_id`).
+Parameters are compared one by one: a fixed value must match, a `{{variable}}` must be present,
+non-empty, of its dictionary type and one of its allowed values. Since 0.5.0 a `{{variable}}` can also be
+held to the value it must carry: a visit's `expect: {E07: {promo.discount: 20}}` (the result of the
+visit's own test inputs), or the parameter's `from_url: "/models/([^/?#]+)"` (the first group of a
+pattern matched on the URL of the page that pushed; `ignore_case: true` where only case may differ). A
+mismatch fails and says where the expectation came from. A key with `[]` is checked in every element of the array (`ecommerce.items[].item_id`).
 `site.checks: [datalayer]` judges the data layer only; leave it out to judge GA4 hits as well. An
 event's `live` field, the version the client has released, holds back a changed event as
 "waiting for release" until `live` catches up with `changed`.

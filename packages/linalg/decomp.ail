@@ -1,0 +1,491 @@
+-- Pure direct matrix factorizations and linear solvers over sunholo/ndarray:
+-- partial-pivoted LU, determinant, solve, inverse, Cholesky, Householder QR, leastSquares.
+module sunholo/linalg/decomp
+
+import std/array (axpy, dot, fromList, get as arrGet, length as arrLen, make as arrMake, map, scale, set as arrSet, slice, updateMany)
+import std/list (map as listMap, nthOr, reverse)
+import std/math (absFloat, isFinite, sqrt)
+import std/result (Err, Ok, Result)
+import pkg/sunholo/ndarray/matrix (Matrix, isValidMatrix)
+import ./types (
+  DimensionMismatch, LinalgError, LuResult, NotPositiveDefinite, QrResult, SingularMatrix,
+  isSquareDims, isTallOrSquare
+)
+
+-- ---------------------------------------------------------------------------
+-- Pure flat Array[float] helpers (tail-recursive)
+-- ---------------------------------------------------------------------------
+
+pure func maxAbsArrLoop(a: Array[float], i: int, n: int, best: float) -> float =
+  if i >= n then best
+  else {
+    let v = absFloat(arrGet(a, i))
+    maxAbsArrLoop(a, i + 1, n, if v > best then v else best)
+  }
+
+pure func allFiniteLoop(a: Array[float], i: int, n: int) -> bool =
+  if i >= n then true
+  else if !isFinite(arrGet(a, i)) then false
+  else allFiniteLoop(a, i + 1, n)
+
+pure func iotaLoop(i: int, acc: [int]) -> [int] =
+  if i < 0 then acc
+  else iotaLoop(i - 1, i :: acc)
+
+pure func swapRowWrites(data: Array[float], cols: int, r1: int, r2: int, c: int, acc: [(int, float)]) -> [(int, float)] =
+  if c < 0 then acc
+  else {
+    let i1 = r1 * cols + c
+    let i2 = r2 * cols + c
+    swapRowWrites(data, cols, r1, r2, c - 1, (i1, arrGet(data, i2)) :: (i2, arrGet(data, i1)) :: acc)
+  }
+
+pure func swapRows(data: Array[float], cols: int, r1: int, r2: int) -> Array[float] =
+  if r1 == r2 then data
+  else updateMany(data, swapRowWrites(data, cols, r1, r2, cols - 1, []))
+
+pure func swapIntArr(a: Array[int], i: int, j: int) -> Array[int] =
+  if i == j then a
+  else updateMany(a, [(i, arrGet(a, j)), (j, arrGet(a, i))])
+
+-- ---------------------------------------------------------------------------
+-- Partial-pivoted LU decomposition (packed in-place style over immutable Array[float])
+-- ---------------------------------------------------------------------------
+
+pure func findPivotLoop(work: Array[float], n: int, k: int, i: int, bestRow: int, bestVal: float) -> (int, float) =
+  if i >= n then (bestRow, bestVal)
+  else {
+    let v = absFloat(arrGet(work, i * n + k))
+    if v > bestVal then findPivotLoop(work, n, k, i + 1, i, v)
+    else findPivotLoop(work, n, k, i + 1, bestRow, bestVal)
+  }
+
+pure func elimRowWrites(work: Array[float], n: int, k: int, i: int, mult: float, j: int, acc: [(int, float)]) -> [(int, float)] =
+  if j >= n then acc
+  else {
+    let idx = i * n + j
+    let updated = arrGet(work, idx) - mult * arrGet(work, k * n + j)
+    elimRowWrites(work, n, k, i, mult, j + 1, (idx, updated) :: acc)
+  }
+
+pure func elimColWrites(work: Array[float], n: int, k: int, pivVal: float, i: int, acc: [(int, float)]) -> [(int, float)] =
+  if i >= n then acc
+  else {
+    let mult = arrGet(work, i * n + k) / pivVal
+    let acc1 = (i * n + k, mult) :: acc
+    let acc2 = elimRowWrites(work, n, k, i, mult, k + 1, acc1)
+    elimColWrites(work, n, k, pivVal, i + 1, acc2)
+  }
+
+pure func luFactorLoop(
+  work: Array[float],
+  piv: Array[int],
+  sign: float,
+  n: int,
+  k: int,
+  tol: float
+) -> Result[(Array[float], Array[int], float), LinalgError] =
+  if k >= n then Ok((work, piv, sign))
+  else {
+    let (pivRow, pivAbs) = findPivotLoop(work, n, k, k + 1, k, absFloat(arrGet(work, k * n + k)))
+    if !isFinite(pivAbs) || pivAbs <= tol then
+      Err(SingularMatrix("matrix is singular or nearly singular"))
+    else {
+      let work1 = swapRows(work, n, k, pivRow)
+      let piv1 = swapIntArr(piv, k, pivRow)
+      let sign1 = if pivRow != k then 0.0 - sign else sign
+      let pivVal = arrGet(work1, k * n + k)
+      let writes = elimColWrites(work1, n, k, pivVal, k + 1, [])
+      let work2 = updateMany(work1, writes)
+      luFactorLoop(work2, piv1, sign1, n, k + 1, tol)
+    }
+  }
+
+pure func extractLLoop(work: Array[float], n: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / n
+    let c = idx % n
+    let v = if r == c then 1.0 else if r > c then arrGet(work, idx) else 0.0
+    extractLLoop(work, n, idx - 1, v :: acc)
+  }
+
+pure func extractULoop(work: Array[float], n: int, idx: int, acc: [float]) -> [float] =
+  if idx < 0 then acc
+  else {
+    let r = idx / n
+    let c = idx % n
+    let v = if r <= c then arrGet(work, idx) else 0.0
+    extractULoop(work, n, idx - 1, v :: acc)
+  }
+
+-- Compute partial-pivoted LU factorization such that P * A = L * U.
+export pure func lu(a: Matrix) -> Result[LuResult, LinalgError]
+  ensures {
+    match result {
+      Ok(res) => res.l.rows == a.rows && res.l.cols == a.cols && res.u.rows == a.rows && res.u.cols == a.cols && arrLen(res.piv) == a.rows,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
+    Err(DimensionMismatch("lu requires a non-empty square matrix"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(SingularMatrix("matrix contains non-finite entries"))
+  else {
+    let n = a.rows
+    let mx = maxAbsArrLoop(a.data, 0, arrLen(a.data), 0.0)
+    let tol = 1.0e-14 * (if mx > 0.0 then mx else 1.0)
+    let piv0 = fromList(iotaLoop(n - 1, []))
+    match luFactorLoop(a.data, piv0, 1.0, n, 0, tol) {
+      Err(e) => Err(e),
+      Ok((packed, piv, sign)) =>
+        Ok({
+          l: { rows: n, cols: n, data: fromList(extractLLoop(packed, n, n * n - 1, [])) },
+          u: { rows: n, cols: n, data: fromList(extractULoop(packed, n, n * n - 1, [])) },
+          piv: piv,
+          sign: sign
+        })
+    }
+  }
+}
+
+pure func diagProdLoop(data: Array[float], n: int, i: int, acc: float) -> float =
+  if i >= n then acc
+  else diagProdLoop(data, n, i + 1, acc * arrGet(data, i * n + i))
+
+-- Determinant of a square matrix; returns Ok(0.0) when singular.
+export pure func det(a: Matrix) -> Result[float, LinalgError]
+  ensures {
+    match result {
+      Ok(_) => isSquareDims(a.rows, a.cols),
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
+    Err(DimensionMismatch("det requires a non-empty square matrix"))
+  else {
+    match lu(a) {
+      Err(SingularMatrix(_)) => Ok(0.0),
+      Err(e) => Err(e),
+      Ok(res) => Ok(res.sign * diagProdLoop(res.u.data, a.rows, 0, 1.0))
+    }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Forward/backward substitution from LU
+-- ---------------------------------------------------------------------------
+
+pure func permuteVecLoop(b: Array[float], piv: Array[int], i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else permuteVecLoop(b, piv, i - 1, arrGet(b, arrGet(piv, i)) :: acc)
+
+pure func dotRowSlice(data: Array[float], rowBase: int, x: Array[float], j: int, stop: int, acc: float) -> float =
+  if j >= stop then acc
+  else dotRowSlice(data, rowBase, x, j + 1, stop, acc + arrGet(data, rowBase + j) * arrGet(x, j))
+
+pure func forwardSubLoop(lData: Array[float], pb: Array[float], y: Array[float], n: int, i: int) -> Array[float] =
+  if i >= n then y
+  else {
+    let s = dotRowSlice(lData, i * n, y, 0, i, 0.0)
+    forwardSubLoop(lData, pb, arrSet(y, i, arrGet(pb, i) - s), n, i + 1)
+  }
+
+pure func backSubLoop(uData: Array[float], y: Array[float], x: Array[float], n: int, i: int) -> Array[float] =
+  if i < 0 then x
+  else {
+    let s = dotRowSlice(uData, i * n, x, i + 1, n, 0.0)
+    let diagVal = arrGet(uData, i * n + i)
+    backSubLoop(uData, y, arrSet(x, i, (arrGet(y, i) - s) / diagVal), n, i - 1)
+  }
+
+pure func luSolveVec(res: LuResult, b: Array[float], n: int) -> Array[float] = {
+  let pb = fromList(permuteVecLoop(b, res.piv, n - 1, []))
+  let y = forwardSubLoop(res.l.data, pb, arrMake(n, 0.0), n, 0)
+  backSubLoop(res.u.data, y, arrMake(n, 0.0), n, n - 1)
+}
+
+-- Solve A * x = b using partial-pivoted LU factorization.
+export pure func solve(a: Matrix, b: Array[float]) -> Result[Array[float], LinalgError]
+  ensures {
+    match result {
+      Ok(x) => arrLen(x) == a.rows && arrLen(b) == a.rows,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
+    Err(DimensionMismatch("solve requires a non-empty square matrix"))
+  else if arrLen(b) != a.rows then
+    Err(DimensionMismatch("rhs vector length must match matrix dimension"))
+  else {
+    match lu(a) {
+      Err(e) => Err(e),
+      Ok(res) => Ok(luSolveVec(res, b, a.rows))
+    }
+  }
+}
+
+pure func invColWrites(colVec: Array[float], n: int, c: int, r: int, acc: [(int, float)]) -> [(int, float)] =
+  if r < 0 then acc
+  else invColWrites(colVec, n, c, r - 1, (r * n + c, arrGet(colVec, r)) :: acc)
+
+pure func invLoop(res: LuResult, n: int, c: int, acc: [(int, float)]) -> [(int, float)] =
+  if c >= n then acc
+  else {
+    let eCol = arrSet(arrMake(n, 0.0), c, 1.0)
+    let xCol = luSolveVec(res, eCol, n)
+    invLoop(res, n, c + 1, invColWrites(xCol, n, c, n - 1, acc))
+  }
+
+-- Invert a square nonsingular matrix via a single LU factorization.
+export pure func inv(a: Matrix) -> Result[Matrix, LinalgError]
+  ensures {
+    match result {
+      Ok(m) => m.rows == a.rows && m.cols == a.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
+    Err(DimensionMismatch("inv requires a non-empty square matrix"))
+  else {
+    let n = a.rows
+    match lu(a) {
+      Err(e) => Err(e),
+      Ok(res) => {
+        let writes = invLoop(res, n, 0, [])
+        Ok({ rows: n, cols: n, data: updateMany(arrMake(n * n, 0.0), writes) })
+      }
+    }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Cholesky decomposition (L * L^T = A for SPD matrices)
+-- ---------------------------------------------------------------------------
+
+pure func checkSymLoop(data: Array[float], n: int, i: int, j: int, tol: float) -> bool =
+  if i >= n then true
+  else if j >= n then checkSymLoop(data, n, i + 1, i + 2, tol)
+  else if absFloat(arrGet(data, i * n + j) - arrGet(data, j * n + i)) > tol then false
+  else checkSymLoop(data, n, i, j + 1, tol)
+
+pure func cholDot(l: Array[float], n: int, i: int, j: int, k: int, acc: float) -> float =
+  if k >= j then acc
+  else cholDot(l, n, i, j, k + 1, acc + arrGet(l, i * n + k) * arrGet(l, j * n + k))
+
+pure func cholRowLoop(a: Array[float], l: Array[float], n: int, i: int, j: int) -> Result[Array[float], LinalgError] =
+  if i >= n then Ok(l)
+  else if j > i then cholRowLoop(a, l, n, i + 1, 0)
+  else {
+    let sum = cholDot(l, n, i, j, 0, 0.0)
+    if i == j then {
+      let d = arrGet(a, i * n + i) - sum
+      if !isFinite(d) || d <= 0.0 then
+        Err(NotPositiveDefinite("matrix is not symmetric positive definite"))
+      else
+        cholRowLoop(a, arrSet(l, i * n + i, sqrt(d)), n, i + 1, 0)
+    } else {
+      let val = (arrGet(a, i * n + j) - sum) / arrGet(l, j * n + j)
+      cholRowLoop(a, arrSet(l, i * n + j, val), n, i, j + 1)
+    }
+  }
+
+-- Cholesky decomposition returning lower-triangular L such that L * L^T == A.
+export pure func cholesky(a: Matrix) -> Result[Matrix, LinalgError]
+  ensures {
+    match result {
+      Ok(l) => l.rows == a.rows && l.cols == a.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
+    Err(DimensionMismatch("cholesky requires a non-empty square matrix"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(NotPositiveDefinite("matrix contains non-finite entries"))
+  else {
+    let n = a.rows
+    let mx = maxAbsArrLoop(a.data, 0, arrLen(a.data), 0.0)
+    let symTol = 1.0e-10 * (if mx > 0.0 then mx else 1.0)
+    if !checkSymLoop(a.data, n, 0, 1, symTol) then
+      Err(NotPositiveDefinite("matrix is not symmetric"))
+    else {
+      match cholRowLoop(a.data, arrMake(n * n, 0.0), n, 0, 0) {
+        Err(e) => Err(e),
+        Ok(lData) => Ok({ rows: n, cols: n, data: lData })
+      }
+    }
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Thin Householder QR (m >= n) and linear least squares
+-- ---------------------------------------------------------------------------
+
+-- Largest finite range in which a column's sum of squares is trusted as it is.
+-- Outside it, squaring may have overflowed or underflowed, so the column is
+-- divided by its largest entry first.
+pure func isSafeSumSq(s: float) -> bool = s > 1.0e-200 && s < 1.0e200
+
+pure func leadingZeroWrites(k: int, i: int, acc: [(int, float)]) -> [(int, float)] =
+  if i >= k then acc
+  else leadingZeroWrites(k, i + 1, (i, 0.0) :: acc)
+
+-- Turn a column whose part from row k down has length 1 into the Householder
+-- vector v = x + sign(x_k) * e_k (zero above row k), with beta = 2 / (v . v).
+pure func reflectorOfUnit(unit: Array[float], k: int) -> (Array[float], float) = {
+  let xk = arrGet(unit, k)
+  let vk = if xk >= 0.0 then xk + 1.0 else xk - 1.0
+  let v = updateMany(unit, leadingZeroWrites(k, 0, [(k, vk)]))
+  (v, 2.0 / dot(v, v))
+}
+
+-- Householder reflection (v, beta) that clears column `col` below row k.
+-- beta == 0.0 means the column is already zero from row k down: nothing to do.
+pure func reflector(col: Array[float], k: int, m: int) -> (Array[float], float) = {
+  let tail = slice(col, k, m)
+  let s = dot(tail, tail)
+  if isSafeSumSq(s) then reflectorOfUnit(scale(1.0 / sqrt(s), col), k)
+  else {
+    let mx = maxAbsArrLoop(tail, 0, m - k, 0.0)
+    if mx == 0.0 then (col, 0.0)
+    else {
+      let scaled = map(\x. x / mx, col)
+      let t = slice(scaled, k, m)
+      reflectorOfUnit(scale(1.0 / sqrt(dot(t, t)), scaled), k)
+    }
+  }
+}
+
+pure func columnLoop(data: Array[float], n: int, j: int, i: int, acc: [float]) -> [float] =
+  if i < 0 then acc
+  else columnLoop(data, n, j, i - 1, arrGet(data, i * n + j) :: acc)
+
+-- Columns j, j-1, ..., 0 of a row-major m x n array, put in front of `acc`.
+pure func columnsLoop(data: Array[float], m: int, n: int, j: int, acc: [Array[float]]) -> [Array[float]] =
+  if j < 0 then acc
+  else columnsLoop(data, m, n, j - 1, fromList(columnLoop(data, n, j, m - 1, [])) :: acc)
+
+-- (I - beta * v * v^T) * x
+pure func reflect(v: Array[float], beta: float, x: Array[float]) -> Array[float] =
+  axpy(0.0 - beta * dot(v, x), v, x)
+
+pure func reflectAll(v: Array[float], beta: float, xs: [Array[float]]) -> [Array[float]] =
+  listMap(\x. reflect(v, beta, x), xs)
+
+-- Reduce the first n of `cols` to upper-triangular form. Each reflection is
+-- applied only to the columns not yet finished, so the work is about m * n^2.
+-- Columns after the first n (a right-hand side) are transformed as well.
+-- Returns the finished columns, last first; the columns after the first n; and
+-- the reflections, last first.
+pure func reduceLoop(
+  cols: [Array[float]],
+  m: int,
+  n: int,
+  k: int,
+  done: [Array[float]],
+  refs: [(int, Array[float], float)]
+) -> ([Array[float]], [Array[float]], [(int, Array[float], float)]) =
+  if k >= n then (done, cols, refs)
+  else match cols {
+    [] => (done, cols, refs),
+    col :: rest => {
+      let (v, beta) = reflector(col, k, m)
+      if beta == 0.0 then reduceLoop(rest, m, n, k + 1, col :: done, refs)
+      else reduceLoop(reflectAll(v, beta, rest), m, n, k + 1, reflect(v, beta, col) :: done, (k, v, beta) :: refs)
+    }
+  }
+
+pure func unitColumn(m: int, j: int) -> Array[float] = arrSet(arrMake(m, 0.0), j, 1.0)
+
+-- Columns of the thin Q = H_0 * H_1 * ... * H_(n-1) * I. The last reflection goes
+-- first, and H_k leaves unit column j alone while j < k, so column k joins at step k.
+-- `refs` holds only the reflections that did something; j is the next column to add.
+pure func thinQLoop(refs: [(int, Array[float], float)], m: int, j: int, qCols: [Array[float]]) -> [Array[float]] =
+  match refs {
+    [] => if j < 0 then qCols else thinQLoop(refs, m, j - 1, unitColumn(m, j) :: qCols),
+    (k, v, beta) :: rest =>
+      if j >= k then thinQLoop(refs, m, j - 1, unitColumn(m, j) :: qCols)
+      else thinQLoop(rest, m, j, reflectAll(v, beta, qCols))
+  }
+
+-- Row-major entries of a matrix given by its columns.
+pure func rowMajorLoop(cols: Array[Array[float]], n: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then rowMajorLoop(cols, n, r - 1, n - 1, acc)
+  else rowMajorLoop(cols, n, r, c - 1, arrGet(arrGet(cols, c), r) :: acc)
+
+-- R from the finished columns; entries below the diagonal are rounding residue and become 0.
+pure func upperLoop(cols: Array[Array[float]], n: int, r: int, c: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else if c < 0 then upperLoop(cols, n, r - 1, n - 1, acc)
+  else {
+    let val = if r <= c then arrGet(arrGet(cols, c), r) else 0.0
+    upperLoop(cols, n, r, c - 1, val :: acc)
+  }
+
+pure func upperFrom(done: [Array[float]], n: int) -> Array[float] =
+  fromList(upperLoop(fromList(reverse(done)), n, n - 1, n - 1, []))
+
+-- Thin Householder QR decomposition for m >= n: A = Q * R with Q (m x n) orthonormal and R (n x n) upper triangular.
+export pure func qr(a: Matrix) -> Result[QrResult, LinalgError]
+  ensures {
+    match result {
+      Ok(res) => res.q.rows == a.rows && res.q.cols == a.cols && res.r.rows == a.cols && res.r.cols == a.cols,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isTallOrSquare(a.rows, a.cols) then
+    Err(DimensionMismatch("qr requires a non-empty matrix with rows >= cols"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(SingularMatrix("matrix contains non-finite entries"))
+  else {
+    let m = a.rows
+    let n = a.cols
+    let (done, _, refs) = reduceLoop(columnsLoop(a.data, m, n, n - 1, []), m, n, 0, [], [])
+    let qCols = fromList(thinQLoop(refs, m, n - 1, []))
+    Ok({
+      q: { rows: m, cols: n, data: fromList(rowMajorLoop(qCols, n, m - 1, n - 1, [])) },
+      r: { rows: n, cols: n, data: upperFrom(done, n) }
+    })
+  }
+}
+
+pure func checkRDiag(rData: Array[float], n: int, i: int, tol: float) -> bool =
+  if i >= n then true
+  else if absFloat(arrGet(rData, i * n + i)) <= tol then false
+  else checkRDiag(rData, n, i + 1, tol)
+
+-- Solve full-rank linear least squares min ||A*x - b||_2 via thin Householder QR.
+export pure func leastSquares(a: Matrix, b: Array[float]) -> Result[Array[float], LinalgError]
+  ensures {
+    match result {
+      Ok(x) => arrLen(x) == a.cols && arrLen(b) == a.rows,
+      Err(_) => true
+    }
+  }
+{
+  if !isValidMatrix(a) || !isTallOrSquare(a.rows, a.cols) then
+    Err(DimensionMismatch("leastSquares requires a non-empty matrix with rows >= cols"))
+  else if arrLen(b) != a.rows then
+    Err(DimensionMismatch("rhs vector length must match matrix row count"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(SingularMatrix("matrix contains non-finite entries"))
+  else {
+    -- Q is never formed: the reflections turn b into Q^T * b directly.
+    let n = a.cols
+    let (done, rhs, _) = reduceLoop(columnsLoop(a.data, a.rows, n, n - 1, [b]), a.rows, n, 0, [], [])
+    let r = upperFrom(done, n)
+    let mx = maxAbsArrLoop(r, 0, n * n, 0.0)
+    let tol = 1.0e-13 * (if mx > 0.0 then mx else 1.0)
+    if !checkRDiag(r, n, 0, tol) then
+      Err(SingularMatrix("design matrix is rank deficient"))
+    else
+      Ok(backSubLoop(r, nthOr(rhs, 0, b), arrMake(n, 0.0), n, n - 1))
+  }
+}

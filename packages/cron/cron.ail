@@ -1,0 +1,350 @@
+-- Pure 5-field POSIX/Vixie cron expression parser and scheduler over std/datetime.
+--
+-- Zero effects (! {}). All timestamps are UTC Unix milliseconds.
+-- Fields: minute (0..59) hour (0..23) dom (1..31) month (1..12) dow (0..6, 7=Sun).
+-- Macros: @yearly/@annually, @monthly, @weekly, @daily/@midnight, @hourly.
+
+module sunholo/cron/cron
+
+import std/datetime (year as dtYear, month as dtMonth, day as dtDay, weekday as dtWeekday, hour as dtHour, minute as dtMinute, makeDate)
+import std/list (contains as listContains, length as listLen, reverse as listRev, sortBy)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAtOr, charCode, length as strLen, split, stringToInt, toUpper, trim, words)
+
+export type CronExpr = {
+  minutes: [int],
+  hours: [int],
+  doms: [int],
+  months: [int],
+  dows: [int],
+  domWildcard: bool,
+  dowWildcard: bool,
+  source: string
+} deriving (Eq)
+
+pure func expandMacro(s: string) -> string ! {} =
+  match toUpper(s) {
+    "@YEARLY" => "0 0 1 1 *",
+    "@ANNUALLY" => "0 0 1 1 *",
+    "@MONTHLY" => "0 0 1 * *",
+    "@WEEKLY" => "0 0 * * 0",
+    "@DAILY" => "0 0 * * *",
+    "@MIDNIGHT" => "0 0 * * *",
+    "@HOURLY" => "0 * * * *",
+    _ => s
+  }
+
+pure func isDigits(s: string) -> bool ! {} = {
+  let n = strLen(s);
+  if n == 0 then false else allDigitsLoop(s, 0, n)
+}
+
+pure func allDigitsLoop(s: string, i: int, n: int) -> bool ! {} = {
+  if i >= n then true
+  else {
+    let code = charCode(charAtOr(s, i, ""));
+    if code >= 48 && code <= 57 then allDigitsLoop(s, i + 1, n)
+    else false
+  }
+}
+
+pure func monthNameToInt(name: string) -> Option[int] ! {} =
+  match toUpper(name) {
+    "JAN" => Some(1),
+    "FEB" => Some(2),
+    "MAR" => Some(3),
+    "APR" => Some(4),
+    "MAY" => Some(5),
+    "JUN" => Some(6),
+    "JUL" => Some(7),
+    "AUG" => Some(8),
+    "SEP" => Some(9),
+    "OCT" => Some(10),
+    "NOV" => Some(11),
+    "DEC" => Some(12),
+    _ => None
+  }
+
+pure func dowNameToInt(name: string) -> Option[int] ! {} =
+  match toUpper(name) {
+    "SUN" => Some(0),
+    "MON" => Some(1),
+    "TUE" => Some(2),
+    "WED" => Some(3),
+    "THU" => Some(4),
+    "FRI" => Some(5),
+    "SAT" => Some(6),
+    _ => None
+  }
+
+-- kind: 0 = numeric, 1 = month, 2 = dow (accepts 7 as Sunday)
+pure func parseAtom(tok: string, minVal: int, maxVal: int, kind: int) -> Result[int, string] ! {} = {
+  let t = trim(tok);
+  let named =
+    if kind == 1 then monthNameToInt(t)
+    else if kind == 2 then dowNameToInt(t)
+    else None;
+  match named {
+    Some(v) => Ok(v),
+    None =>
+      if not isDigits(t) then Err("invalid cron value '${t}'")
+      else
+        match stringToInt(t) {
+          None => Err("integer overflow in cron value '${t}'"),
+          Some(v) =>
+            if v < minVal || v > maxVal then
+              Err("cron value ${show(v)} out of range ${show(minVal)}..${show(maxVal)}")
+            else Ok(v)
+        }
+  }
+}
+
+pure func expandRange(lo: int, hi: int, step: int, kind: int, acc: [int]) -> [int] ! {} = {
+  if lo > hi then acc
+  else {
+    let norm = if kind == 2 && lo == 7 then 0 else lo;
+    expandRange(lo + step, hi, step, kind, norm :: acc)
+  }
+}
+
+pure func dedupSortedLoop(xs: [int], hasPrev: bool, prev: int, acc: [int]) -> [int] ! {} =
+  match xs {
+    [] => listRev(acc),
+    x :: rest =>
+      if hasPrev && x == prev then dedupSortedLoop(rest, true, prev, acc)
+      else dedupSortedLoop(rest, true, x, x :: acc)
+  }
+
+pure func sortUnique(xs: [int]) -> [int] ! {} = {
+  let sorted = sortBy(\a b. if a < b then -1 else if a > b then 1 else 0, xs);
+  dedupSortedLoop(sorted, false, 0, [])
+}
+
+pure func parseStep(s: string) -> Result[int, string] ! {} = {
+  let t = trim(s);
+  if not isDigits(t) then Err("invalid cron step '${t}'")
+  else
+    match stringToInt(t) {
+      None => Err("integer overflow in cron step '${t}'"),
+      Some(v) => if v <= 0 then Err("cron step must be >= 1, got ${show(v)}") else Ok(v)
+    }
+}
+
+pure func parseFieldItem(item: string, minVal: int, maxVal: int, kind: int) -> Result[[int], string] ! {} = {
+  let trimmed = trim(item);
+  if trimmed == "" then Err("empty item in cron field list")
+  else {
+    let slashParts = split(trimmed, "/");
+    let stepRes = match slashParts {
+      [base] => Ok((base, 1, false)),
+      [base, stepStr] =>
+        match parseStep(stepStr) {
+          Err(e) => Err(e),
+          Ok(st) => Ok((base, st, true))
+        },
+      _ => Err("invalid '/' syntax in cron field '${trimmed}'")
+    };
+    match stepRes {
+      Err(e) => Err(e),
+      Ok((baseRaw, step, hasStep)) => {
+        let base = trim(baseRaw);
+        let normMax = if kind == 2 && base == "*" then 6 else maxVal;
+        if base == "*" then Ok(expandRange(minVal, normMax, step, kind, []))
+        else {
+          let dashParts = split(base, "-");
+          match dashParts {
+            [single] =>
+              match parseAtom(single, minVal, maxVal, kind) {
+                Err(e) => Err(e),
+                Ok(v) =>
+                  if hasStep then {
+                    let hi = if kind == 2 && v == 7 then 6 else if kind == 2 then 6 else maxVal;
+                    let lo = if kind == 2 && v == 7 then 0 else v;
+                    Ok(expandRange(lo, hi, step, kind, []))
+                  } else {
+                    let norm = if kind == 2 && v == 7 then 0 else v;
+                    Ok([norm])
+                  }
+              },
+            [loStr, hiStr] =>
+              match (parseAtom(loStr, minVal, maxVal, kind), parseAtom(hiStr, minVal, maxVal, kind)) {
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+                (Ok(lo), Ok(hi)) =>
+                  if lo > hi then Err("cron range start ${show(lo)} > end ${show(hi)}")
+                  else Ok(expandRange(lo, hi, step, kind, []))
+              },
+            _ => Err("invalid range syntax in cron field '${base}'")
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func parseFieldItems(items: [string], minVal: int, maxVal: int, kind: int, acc: [int]) -> Result[[int], string] ! {} =
+  match items {
+    [] =>
+      let uniq = sortUnique(acc) in
+      if listLen(uniq) == 0 then Err("cron field produced no values")
+      else Ok(uniq),
+    it :: rest =>
+      match parseFieldItem(it, minVal, maxVal, kind) {
+        Err(e) => Err(e),
+        Ok(vals) => parseFieldItems(rest, minVal, maxVal, kind, vals ++ acc)
+      }
+  }
+
+pure func parseField(field: string, minVal: int, maxVal: int, kind: int) -> Result[[int], string] ! {} =
+  parseFieldItems(split(trim(field), ","), minVal, maxVal, kind, [])
+
+-- Parse a 5-field cron expression or macro (@hourly, @daily, @weekly, @monthly, @yearly).
+export pure func parse(expr: string) -> Result[CronExpr, string] ! {}
+ensures { match result { Ok(c) => listLen(c.minutes) > 0 && listLen(c.hours) > 0 && listLen(c.doms) > 0 && listLen(c.months) > 0 && listLen(c.dows) > 0, Err(msg) => msg != "" } }
+{
+  let trimmed = trim(expr);
+  if trimmed == "" then Err("empty cron expression")
+  else {
+    let expanded = expandMacro(trimmed);
+    let fields = words(expanded);
+    match fields {
+      [minF, hourF, domF, monF, dowF] =>
+        match parseField(minF, 0, 59, 0) {
+          Err(e) => Err("minute field: ${e}"),
+          Ok(mins) =>
+            match parseField(hourF, 0, 23, 0) {
+              Err(e) => Err("hour field: ${e}"),
+              Ok(hrs) =>
+                match parseField(domF, 1, 31, 0) {
+                  Err(e) => Err("day-of-month field: ${e}"),
+                  Ok(doms) =>
+                    match parseField(monF, 1, 12, 1) {
+                      Err(e) => Err("month field: ${e}"),
+                      Ok(mons) =>
+                        match parseField(dowF, 0, 7, 2) {
+                          Err(e) => Err("day-of-week field: ${e}"),
+                          Ok(dows) =>
+                            Ok({
+                              minutes: mins,
+                              hours: hrs,
+                              doms: doms,
+                              months: mons,
+                              dows: dows,
+                              domWildcard: trim(domF) == "*",
+                              dowWildcard: trim(dowF) == "*",
+                              source: trimmed
+                            })
+                        }
+                    }
+                }
+            }
+        },
+      _ => Err("cron expression must have 5 fields (min hour dom month dow)")
+    }
+  }
+}
+
+pure func dayMatches(expr: CronExpr, dom: int, dow: int) -> bool ! {} = {
+  let domOk = listContains(expr.doms, dom);
+  let dowOk = listContains(expr.dows, dow);
+  if not expr.domWildcard && not expr.dowWildcard then domOk || dowOk
+  else domOk && dowOk
+}
+
+-- True iff the given UTC timestamp (Unix ms) matches the cron expression.
+export pure func matchesMs(expr: CronExpr, utcMs: int) -> bool ! {}
+ensures { not result || (listContains(expr.minutes, dtMinute(utcMs)) && listContains(expr.hours, dtHour(utcMs)) && listContains(expr.months, dtMonth(utcMs))) }
+{
+  let m = dtMinute(utcMs);
+  let h = dtHour(utcMs);
+  let dom = dtDay(utcMs);
+  let mon = dtMonth(utcMs);
+  let dow = dtWeekday(utcMs);
+  listContains(expr.minutes, m) &&
+  listContains(expr.hours, h) &&
+  listContains(expr.months, mon) &&
+  dayMatches(expr, dom, dow)
+}
+
+pure func firstGreaterOrEqual(sorted: [int], target: int) -> Option[int] ! {} =
+  match sorted {
+    [] => None,
+    x :: rest => if x >= target then Some(x) else firstGreaterOrEqual(rest, target)
+  }
+
+pure func floorDiv(a: int, b: int) -> int ! {} =
+  if a >= 0 || a % b == 0 then a / b
+  else (a / b) - 1
+
+pure func firstMonthOrNextYear(expr: CronExpr, y: int, m: int) -> int ! {} =
+  match firstGreaterOrEqual(expr.months, m) {
+    Some(nm) => makeDate(y, nm, 1),
+    None =>
+      match expr.months {
+        fm :: _ => makeDate(y + 1, fm, 1),
+        [] => makeDate(y + 1, 1, 1)
+      }
+  }
+
+pure func searchNext(expr: CronExpr, t: int, maxYear: int, fuel: int) -> Option[int] ! {} = {
+  if fuel <= 0 then None
+  else {
+    let y = dtYear(t);
+    if y > maxYear then None
+    else {
+      let mon = dtMonth(t);
+      if not listContains(expr.months, mon) then
+        searchNext(expr, firstMonthOrNextYear(expr, y, mon), maxYear, fuel - 1)
+      else {
+        let dom = dtDay(t);
+        let dow = dtWeekday(t);
+        if not dayMatches(expr, dom, dow) then
+          searchNext(expr, makeDate(y, mon, dom) + 86400000, maxYear, fuel - 1)
+        else {
+          let h = dtHour(t);
+          if not listContains(expr.hours, h) then
+            match firstGreaterOrEqual(expr.hours, h) {
+              Some(nh) => searchNext(expr, makeDate(y, mon, dom) + nh * 3600000, maxYear, fuel - 1),
+              None => searchNext(expr, makeDate(y, mon, dom) + 86400000, maxYear, fuel - 1)
+            }
+          else {
+            let m = dtMinute(t);
+            if not listContains(expr.minutes, m) then
+              match firstGreaterOrEqual(expr.minutes, m) {
+                Some(nm) => searchNext(expr, makeDate(y, mon, dom) + h * 3600000 + nm * 60000, maxYear, fuel - 1),
+                None => searchNext(expr, makeDate(y, mon, dom) + (h + 1) * 3600000, maxYear, fuel - 1)
+              }
+            else Some(t)
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Return the earliest minute timestamp (:00.000Z) strictly after afterUtcMs matching expr.
+-- Searches up to 100 years ahead; returns None for impossible schedules (e.g. Feb 30).
+export pure func nextRunMs(expr: CronExpr, afterUtcMs: int) -> Option[int] ! {}
+ensures { match result { Some(ts) => ts > afterUtcMs && ts % 60000 == 0, None => true } }
+{
+  let start = (floorDiv(afterUtcMs, 60000) + 1) * 60000;
+  let maxYear = dtYear(start) + 100;
+  searchNext(expr, start, maxYear, 50000)
+}
+
+pure func nextNLoop(expr: CronExpr, cursor: int, remaining: int, acc: [int]) -> [int] ! {} =
+  if remaining <= 0 then listRev(acc)
+  else
+    match nextRunMs(expr, cursor) {
+      None => listRev(acc),
+      Some(ts) => nextNLoop(expr, ts, remaining - 1, ts :: acc)
+    }
+
+-- Return up to n consecutive future matching UTC timestamps strictly after afterUtcMs.
+export pure func nextNRunsMs(expr: CronExpr, afterUtcMs: int, n: int) -> [int] ! {}
+ensures { listLen(result) <= (if n < 0 then 0 else n) }
+{
+  if n <= 0 then []
+  else nextNLoop(expr, afterUtcMs, n, [])
+}

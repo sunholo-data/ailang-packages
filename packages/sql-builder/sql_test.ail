@@ -1,0 +1,112 @@
+module sunholo/sql_builder/sql_test
+
+import std/list (length as listLength)
+import std/string (contains, fromCharCode)
+import ./sql (
+  DuckDb, Sqlite, Postgres,
+  PNull, PBool, PInt, PFloat, PText,
+  Col, QualifiedCol, Lit, Param, Eq, Neq, Lt, Lte, Gt, Gte,
+  And, Or, Not, In, IsNull, IsNotNull, Like, Between, UnsafeRaw,
+  InnerJoin, LeftJoin, Asc, Desc,
+  escapeString, quoteString, quoteIdent, renderLiteral,
+  selectFrom, distinct, columns, whereExpr, andWhere, join, groupBy, having, orderBy, limit, offset,
+  insertInto, updateTable, updateWhere, deleteFrom, deleteWhere,
+  countExprParams, buildSelect, buildInsert, buildUpdate, buildDelete
+)
+
+test "safe quoting strips NUL and doubles quotes" {
+  let nul = fromCharCode(0)
+  escapeString("O'Brien${nul}") == "O''Brien" &&
+  quoteString("'; DROP TABLE x; --") == "'''; DROP TABLE x; --'" &&
+  quoteIdent("user\"name${nul}") == "\"user\"\"name\"" &&
+  renderLiteral(PNull) == "NULL" &&
+  renderLiteral(PBool(true)) == "TRUE" &&
+  renderLiteral(PInt(42)) == "42" &&
+  renderLiteral(PFloat(1.5)) == "1.5" &&
+  renderLiteral(PText("it's")) == "'it''s'"
+}
+
+test "buildSelect renders Postgres/DuckDB numbered placeholders and SQLite ?" {
+  let q = offset(20, limit(10, orderBy(Col("created_at"), Desc,
+    andWhere(Gte(Col("age"), Param(PInt(21))),
+      whereExpr(Eq(Col("status"), Param(PText("active"))),
+        columns([Col("id"), Col("name")], distinct(selectFrom("users"))))))))
+  let pg = buildSelect(Postgres, q)
+  let dk = buildSelect(DuckDb, q)
+  let sq = buildSelect(Sqlite, q)
+  pg.sql == "SELECT DISTINCT \"id\", \"name\" FROM \"users\" WHERE ((\"status\" = $1) AND (\"age\" >= $2)) ORDER BY \"created_at\" DESC LIMIT 10 OFFSET 20" &&
+  dk.sql == pg.sql &&
+  pg.params == [PText("active"), PInt(21)] &&
+  sq.sql == "SELECT DISTINCT \"id\", \"name\" FROM \"users\" WHERE ((\"status\" = ?) AND (\"age\" >= ?)) ORDER BY \"created_at\" DESC LIMIT 10 OFFSET 20" &&
+  sq.params == [PText("active"), PInt(21)]
+}
+
+test "joins, groupBy, having, IN, BETWEEN, LIKE, IS NULL" {
+  let q = having(Gt(Col("cnt"), Param(PInt(5))),
+    groupBy([QualifiedCol("u", "dept")],
+      whereExpr(
+        And(
+          In(QualifiedCol("u", "role"), [PText("admin"), PText("editor")]),
+          And(
+            Between(QualifiedCol("o", "total"), PFloat(10.0), PFloat(99.5)),
+            And(Like(QualifiedCol("u", "name"), PText("A%")), IsNull(QualifiedCol("u", "deleted_at")))
+          )
+        ),
+        join(LeftJoin, "orders", Eq(QualifiedCol("u", "id"), QualifiedCol("o", "user_id")),
+          selectFrom("u")))))
+  let built = buildSelect(Postgres, q)
+  contains(built.sql, "LEFT JOIN \"orders\" ON (\"u\".\"id\" = \"o\".\"user_id\")") &&
+  contains(built.sql, "(\"u\".\"role\" IN ($1, $2))") &&
+  contains(built.sql, "(\"o\".\"total\" BETWEEN $3 AND $4)") &&
+  contains(built.sql, "(\"u\".\"name\" LIKE $5)") &&
+  contains(built.sql, "(\"u\".\"deleted_at\" IS NULL)") &&
+  contains(built.sql, "GROUP BY \"u\".\"dept\" HAVING (\"cnt\" > $6)") &&
+  listLength(built.params) == 6
+}
+
+test "empty IN renders valid always-false predicate without consuming params" {
+  let built = buildSelect(Postgres, whereExpr(In(Col("id"), []), selectFrom("items")))
+  built.sql == "SELECT * FROM \"items\" WHERE (1 = 0)" && built.params == []
+}
+
+test "injection payloads in values stay bound as parameters" {
+  let payload = "admin' OR '1'='1"
+  let built = buildSelect(Postgres, whereExpr(Eq(Col("name"), Param(PText(payload))), selectFrom("users")))
+  not contains(built.sql, "DROP") &&
+  not contains(built.sql, payload) &&
+  built.params == [PText(payload)]
+}
+
+test "buildInsert, buildUpdate, and buildDelete across dialects" {
+  let ins = buildInsert(Postgres, insertInto("users", [("name", PText("Ada")), ("age", PInt(36))]))
+  let insSq = buildInsert(Sqlite, insertInto("users", [("name", PText("Ada")), ("age", PInt(36))]))
+  let upd = buildUpdate(Postgres, updateWhere(Eq(Col("id"), Param(PInt(7))), updateTable("users", [("name", PText("Grace"))])))
+  let del = buildDelete(Sqlite, deleteWhere(IsNotNull(Col("archived_at")), deleteFrom("users")))
+  ins.sql == "INSERT INTO \"users\" (\"name\", \"age\") VALUES ($1, $2)" &&
+  ins.params == [PText("Ada"), PInt(36)] &&
+  insSq.sql == "INSERT INTO \"users\" (\"name\", \"age\") VALUES (?, ?)" &&
+  upd.sql == "UPDATE \"users\" SET \"name\" = $1 WHERE (\"id\" = $2)" &&
+  upd.params == [PText("Grace"), PInt(7)] &&
+  del.sql == "DELETE FROM \"users\" WHERE (\"archived_at\" IS NOT NULL)" &&
+  del.params == []
+}
+
+test "comparison operators and Lit/Not/Or/UnsafeRaw" {
+  let nul = fromCharCode(0)
+  let e = Or(Neq(Col("a"), Lit(PInt(1))), Not(And(Lt(Col("b"), Lit(PInt(2))), And(Lte(Col("c"), Lit(PInt(3))), UnsafeRaw("1=1${nul}")))))
+  let built = buildSelect(DuckDb, whereExpr(e, selectFrom("t")))
+  contains(built.sql, "<> 1") &&
+  contains(built.sql, "NOT ") &&
+  contains(built.sql, "1=1") &&
+  not contains(built.sql, nul) &&
+  countExprParams(e) == 0 &&
+  built.params == []
+}
+
+property "buildSelect param count matches countExprParams for where clause" {
+  forall(a: int, b: int) => listLength((buildSelect(Postgres, whereExpr(And(Eq(Col("a"), Param(PInt(a))), Gt(Col("b"), Param(PInt(b)))), selectFrom("t")))).params) == countExprParams(And(Eq(Col("a"), Param(PInt(a))), Gt(Col("b"), Param(PInt(b)))))
+}
+
+property "quoteString always wraps in single quotes with no NUL" {
+  forall(s: string) => not contains(quoteString(s), fromCharCode(0)) && contains(quoteString(s), "'")
+}

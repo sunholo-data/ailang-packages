@@ -1,0 +1,118 @@
+module sunholo/todo/list
+
+-- A to-do list for a long job. The model sends the whole list each time, so the newest call in the conversation is
+-- the list, and a harness that saves its conversations has saved it too. Pure.
+import std/ai (Message, ToolCall, ToolSchema)
+import std/json (Json, decode, encode, getArray, getString, ja, jo, js, kv)
+import std/list (filter, length as listLength, map, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, split, trim)
+
+export type State = Open | Doing | Done | Dropped deriving (Eq)
+
+export type Item = { text: string, state: State } deriving (Eq)
+
+export pure func tool() -> ToolSchema ! {}
+ensures { result.name == "todo" }
+{
+  let item = jo([
+    kv("type", js("object")),
+    kv("properties", jo([
+      kv("text", jo([kv("type", js("string")), kv("description", js("A few words"))])),
+      kv("state", jo([kv("type", js("string")), kv("enum", ja([js("open"), js("doing"), js("done"), js("dropped")]))]))
+    ])),
+    kv("required", ja([js("text"), js("state")]))
+  ])
+  {
+    name: "todo",
+    description: "Keep a to-do list, which the person sees. Use it for a job of three or more steps, or when the person asks for several things: list each one. Send the whole list every time; it replaces the last one. Mark a step doing when you start it and done as soon as it is, not all at the end. Call it together with the next tool you need, never alone.",
+    parameters: encode(jo([kv("type", js("object")), kv("properties", jo([kv("items", jo([kv("type", js("array")), kv("items", item)]))])), kv("required", ja([js("items")]))]))
+  }
+}
+
+pure func stateOf(s: string) -> Option[State] tests [("open", Some(Open)), ("", Some(Open)), ("doing", Some(Doing)), ("done", Some(Done)), ("dropped", Some(Dropped)), ("Done!", None)] { match s {
+  "open" => Some(Open),
+  "" => Some(Open),
+  "doing" => Some(Doing),
+  "done" => Some(Done),
+  "dropped" => Some(Dropped),
+  _ => None
+} }
+
+pure func each(js: [Json], n: int, before: [Item]) -> Result[[Item], string] = match js {
+  [] => Ok(reverse(before)),
+  j :: rest => {
+    let text = trim(join(" ", split(getOrElse(getString(j, "text"), ""), "\n")))
+    let said = getOrElse(getString(j, "state"), "")
+    if text == "" then Err("item ${show(n)} has no `text`") else match stateOf(said) {
+      None => Err("item ${show(n)} has the state ${said}; the choices are open, doing, done and dropped"),
+      Some(s) => each(rest, n + 1, { text: text, state: s } :: before)
+    }
+  }
+}
+
+-- The list in a call's arguments, or what the model should be told is wrong with them. An empty list clears it.
+export pure func parse(arguments: string) -> Result[[Item], string] ! {}
+ensures { match result { Ok(_) => true, Err(why) => why != "" } }
+= match decode(arguments) {
+  Err(_) => Err("the arguments are not valid JSON"),
+  Ok(j) => match getArray(j, "items") { None => Err("`items` must be a list"), Some(js) => each(js, 1, []) }
+}
+
+pure func count(items: [Item], s: State) -> int = listLength(filter(\i. i.state == s, items))
+
+-- True while something is still to be done.
+export pure func unfinished(items: [Item]) -> bool ! {}
+ensures { listLength(items) > 0 || not result }
+= count(items, Open) + count(items, Doing) > 0
+
+-- One line: how far it is, and what is being done now. Dropped items don't count.
+export pure func progress(items: [Item]) -> string ! {}
+ensures { result != "" }
+tests [([], "The list is empty"), ([{ text: "a", state: Done }, { text: "b", state: Doing }, { text: "c", state: Dropped }], "1 of 2 done, now: b"), ([{ text: "a", state: Open }], "0 of 1 done")]
+{
+  let all = listLength(items) - count(items, Dropped)
+  let now = map(\i. i.text, filter(\i. i.state == Doing, items))
+  if listLength(items) == 0 then "The list is empty" else "${show(count(items, Done))} of ${show(all)} done${if listLength(now) == 0 then "" else ", now: ${join("; ", now)}"}"
+}
+
+-- What the todo tool answers.
+export pure func take(arguments: string) -> string ! {}
+ensures { result != "" }
+= match parse(arguments) { Err(e) => "error: ${e}. The list was not changed.", Ok(items) => "${progress(items)}." }
+
+pure func mark(s: State) -> string = match s { Open => "○", Doing => "◐", Done => "●", Dropped => "–" }
+
+-- For the person: one row for each item. The text is the model's, so clean it before it goes to a terminal.
+export pure func rows(items: [Item]) -> [string] ! {}
+ensures { listLength(result) == listLength(items) }
+= map(\i. "${mark(i.state)} ${i.text}", items)
+
+-- At most `most` rows, for a small space: what is finished makes way first.
+export pure func few(items: [Item], most: int) -> [Item] ! {}
+requires { most > 0 }
+ensures { listLength(result) <= most }
+{
+  let over = listLength(items) - most
+  if over <= 0 then items else first(most, without(items, over))
+}
+
+pure func without(items: [Item], n: int) -> [Item] = match items {
+  [] => [],
+  i :: rest => if n > 0 && (i.state == Done || i.state == Dropped) then without(rest, n - 1) else i :: without(rest, n)
+}
+
+pure func first(n: int, items: [Item]) -> [Item] = match items { [] => [], i :: rest => if n <= 0 then [] else i :: first(n - 1, rest) }
+
+-- The list as it stands: the newest call that was in order. Give it the whole conversation, with what was left out for room.
+export pure func current(messages: [Message]) -> [Item] ! {}
+ensures { listLength(messages) > 0 || listLength(result) == 0 }
+= newest(reverse(messages))
+
+pure func newest(ms: [Message]) -> [Item] = match ms { [] => [], m :: rest => match inCalls(reverse(m.tool_calls)) { Some(items) => items, None => newest(rest) } }
+
+pure func inCalls(cs: [ToolCall]) -> Option[[Item]] = match cs {
+  [] => None,
+  c :: rest => if c.name != "todo" then inCalls(rest) else match parse(c.arguments) { Ok(items) => Some(items), Err(_) => inCalls(rest) }
+}

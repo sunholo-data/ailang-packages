@@ -1,0 +1,45 @@
+module sunholo/openai_responses/wire_test
+import std/ai (Message)
+import std/json (Json, decode, encode, getArray, getObject, getString, jo, kv, js)
+import std/list (map)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains)
+import ./wire (Native, Text, ToolNamed, ToolArguments, request, finished, pieceOf)
+
+pure func said(role: string, content: string) -> Message = { role: role, content: content, tool_calls: [], tool_call_id: "", media: [] }
+
+pure func step() -> [Message] = [said("system", "Be brief."), said("user", "hi"), { said("assistant", "") | tool_calls: [{ id: "c1", name: "read", arguments: "{}" }] }, { said("tool", "text") | tool_call_id: "c1" }]
+
+pure func kinds(body: string) -> [string] = match decode(body) { Ok(j) => map(\i. getOrElse(getString(i, "type"), ""), getOrElse(getArray(j, "input"), [])), Err(e) => [e] }
+
+test "a step goes back in OpenAI's own form when it was kept" {
+  let kept = [{ call: "c1", items: [jo([kv("type", js("reasoning"))]), jo([kv("type", js("function_call"))])] }]
+  kinds(request("m", "", "k", step(), kept, [])) == ["message", "reasoning", "function_call", "function_call_output"]
+}
+
+test "without it the step is rebuilt, and the system prompt is not a message" {
+  let body = request("m", "low", "k", step(), [], [])
+  kinds(body) == ["message", "function_call", "function_call_output"] && contains(body, "\"instructions\":\"Be brief.\"") && contains(body, "\"effort\":\"low\"")
+}
+
+test "the last event gives text, calls and counts with reasoning apart" {
+  match finished("{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]},{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"n\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":7,\"output_tokens_details\":{\"reasoning_tokens\":5}}}}") {
+    Ok(f) => f.content == "ok" && f.finish == "tool_calls" && f.tokensIn == 9 && f.cached == 4 && f.thinking == 5 && f.tokensOut == 2,
+    Err(_) => false
+  }
+}
+
+test "a cut-off reply and a failed one are told apart" {
+  (match finished("{\"type\":\"response.incomplete\",\"response\":{\"output\":[]}}") { Ok(f) => f.finish == "length", Err(_) => false })
+    && (match finished("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"x\"}}}") { Ok(_) => false, Err(t) => t.retryable })
+}
+
+pure func piece(s: string) -> string = match decode(s) { Ok(j) => show(pieceOf(j)), Err(e) => e }
+
+test "pieces say which tool call they belong to" {
+  piece("{\"type\":\"response.output_text.delta\",\"delta\":\"a\"}") == show(Some(Text("a")))
+    && piece("{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"b\"}") == show(Some(ToolArguments(2, "b")))
+    && piece("{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"name\":\"read\"}}") == show(Some(ToolNamed(2, "read")))
+    && piece("{\"type\":\"response.created\"}") == "None"
+}

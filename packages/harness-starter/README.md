@@ -1,0 +1,20 @@
+# Harness starter
+
+A small coding agent for the terminal: a loop, six tools, helpers for parts of a job, streaming
+Markdown, a chat prompt, saved sessions, undo, skills, a to-do list, questions, MCP servers, web pages and room for long conversations, in about 340 lines. It runs on Claude or OpenAI: the model's name decides which.
+Your own names for models, and commands that fetch keys, go in `~/.harness/models`: see [`model_choice`](../model-choice).
+Ask it for a tool of your own, and it writes one in `~/.harness/extensions` and uses it at once: see [`extensions`](../extensions).
+
+> [!WARNING]
+> It runs the model's commands and writes files without asking first.
+
+```sh
+ailang install sunholo/harness_starter
+export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY
+harness-starter                         # chat, with the first model that has a key
+harness-starter -m luna                 # choose one; --models lists them
+harness-starter "fix the failing test"  # one job
+harness-starter --resume                # go on with the last one in this folder
+```
+
+To make your own, copy `main.ail` and `ailang.toml`. [AGENT.md](AGENT.md) says what to change where.

@@ -1,0 +1,104 @@
+module sunholo/skills/file
+
+-- A skill is a folder with a SKILL.md: a few settings between two lines of ---, then instructions. The model is
+-- told only names and descriptions, and opens the one it needs. Pure.
+import std/ai (ToolSchema)
+import std/list (any, drop, filter, foldl, length as listLength, map, reverse)
+import std/string (chars, contains, endsWith, find, join, length, replace, split, startsWith, substring, toLower, trim)
+
+-- `manual` ones are for the person to call: the model is not told of them.
+export type Skill = { name: string, about: string, dir: string, manual: bool } deriving (Eq)
+
+type Field = { key: string, value: string }
+
+pure func isFence(l: string) -> bool = trim(l) == "---"
+
+-- (settings, instructions), as lines.
+pure func halves(text: string) -> ([string], [string]) = match split(replace(text, "\r\n", "\n"), "\n") {
+  l :: rest => if isFence(l) then cut(rest, [], l :: rest) else ([], l :: rest),
+  [] => ([], [])
+}
+
+-- Without a second fence there are no settings.
+pure func cut(ls: [string], head: [string], all: [string]) -> ([string], [string]) = match ls {
+  [] => ([], all),
+  l :: rest => if isFence(l) then (reverse(head), rest) else cut(rest, l :: head, all)
+}
+
+pure func indented(l: string) -> bool = trim(l) == "" || startsWith(l, " ") || startsWith(l, "\t")
+
+pure func isBlock(v: string) -> bool = startsWith(v, ">") || startsWith(v, "|")
+
+-- Only the part of YAML that skills use: `key: value`, with indented lines going on from it.
+pure func fields(ls: [string]) -> [Field] = reverse(foldl(\out l. match out {
+  f :: rest => if indented(l) then { f | value: trim("${if isBlock(f.value) then "" else f.value} ${trim(l)}") } :: rest else more(out, l),
+  [] => more(out, l)
+}, [], ls))
+
+pure func more(out: [Field], l: string) -> [Field] {
+  let at = find(l, ":")
+  if at < 1 || startsWith(l, "#") then out else { key: trim(substring(l, 0, at)), value: trim(substring(l, at + 1, length(l))) } :: out
+}
+
+pure func unquoted(v: string) -> string tests [("\"a \\\"b\\\"\"", "a \"b\""), ("'it''s'", "it's"), ("plain", "plain"), ("\"", "\""), (">", "")] {
+  let inner = if length(v) < 2 then v else substring(v, 1, length(v) - 1)
+  if isBlock(v) then "" else if length(v) > 1 && startsWith(v, "\"") && endsWith(v, "\"") then replace(inner, "\\\"", "\"")
+  else if length(v) > 1 && startsWith(v, "'") && endsWith(v, "'") then replace(inner, "''", "'") else v
+}
+
+pure func setting(fs: [Field], key: string) -> string = match filter(\f. f.key == key, fs) { f :: _ => unquoted(f.value), [] => "" }
+
+pure func isTrue(v: string) -> bool = toLower(v) == "true"
+
+pure func folderName(dir: string) -> string = match reverse(filter(\p. p != "", split(dir, "/"))) { p :: _ => p, [] => "skill" }
+
+-- A name is typed after a slash, so anything else than these characters is not one.
+export pure func isName(s: string) -> bool ! {}
+ensures { not result || s != "" }
+tests [("a-b_2.c", true), ("", false), ("a b", false), ("a/b", false)]
+{ s != "" && not any(\c. not contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.", c), chars(s)) }
+
+-- `text` is SKILL.md. Without a usable name of its own, a skill is called by its folder.
+export pure func parse(dir: string, text: string) -> Skill ! {}
+ensures { result.dir == dir }
+{
+  let (head, _) = halves(text)
+  let fs = fields(head)
+  let own = setting(fs, "name")
+  { name: if isName(own) then own else folderName(dir), about: setting(fs, "description"), dir: dir, manual: isTrue(setting(fs, "disable-model-invocation")) || isTrue(setting(fs, "hide")) }
+}
+
+-- The instructions, without the settings.
+export pure func body(text: string) -> string ! {}
+ensures { length(result) <= length(text) }
+= match halves(text) { (_, ls) => trim(join("\n", ls)) }
+
+pure func short(s: string, most: int) -> string = if length(s) <= most then s else "${substring(s, 0, most)}..."
+
+-- For the system prompt, or empty if there is nothing to tell. Descriptions are cut at `most` characters.
+export pure func catalog(skills: [Skill], most: int) -> string ! {}
+requires { most > 0 }
+ensures { listLength(skills) > 0 || result == "" }
+= match filter(\s. not s.manual, skills) {
+  [] => "",
+  some => "\n\n# Skills\nInstructions for particular jobs. When a job matches one, open it with the skill tool before you start, and follow it. Don't open one that doesn't match.\n${join("\n", map(\s. if s.about == "" then "- ${s.name}" else "- ${s.name}: ${short(s.about, most)}", some))}"
+}
+
+-- For the person: one row for each.
+export pure func rows(skills: [Skill], most: int) -> [string] ! {}
+requires { most > 0 }
+ensures { listLength(result) == listLength(skills) }
+= map(\s. "/${s.name}  ${short(s.about, most)}", skills)
+
+-- Offer it if there are skills.
+export pure func tool() -> ToolSchema ! {}
+ensures { result.name == "skill" }
+= { name: "skill", description: "Open a skill: instructions for a particular kind of job. Returns the instructions and the folder that holds the files they mention.", parameters: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"The name as listed under Skills\"}},\"required\":[\"name\"]}" }
+
+-- What a person's /name words means to the model. Instructions may say where the words go, with $ARGUMENTS.
+export pure func request(name: string, opened: string, words: string) -> string ! {}
+ensures { contains(result, name) }
+{
+  let filled = replace(opened, "$ARGUMENTS", words)
+  "Use the skill ${name} for this${if words == "" then "." else ": ${words}"}\n\n${filled}"
+}

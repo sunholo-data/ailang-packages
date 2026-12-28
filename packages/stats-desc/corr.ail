@@ -1,0 +1,178 @@
+-- Pure bivariate statistics, correlation coefficients, and average-tie ranking.
+--
+-- All functions are pure (! {}) and total on invalid/mismatched inputs (returning None).
+module sunholo/stats_desc/corr
+
+import std/array (fromList, get, length, updateMany)
+import std/list (reverse, sortBy)
+import std/math (intToFloat, sqrt)
+import std/option (None, Option, Some)
+
+-- Clamp a correlation coefficient into [-1.0, 1.0] to eliminate tiny float overshoot.
+export pure func clampCorr(r: float) -> float
+  ensures { result >= -1.0, result <= 1.0 }
+{
+  if r < -1.0 then -1.0 else if r > 1.0 then 1.0 else r
+}
+
+pure func sumLoop(xs: Array[float], i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else sumLoop(xs, i + 1, n, acc + get(xs, i))
+
+pure func covSumsLoop(xs: Array[float], ys: Array[float], i: int, n: int, mx: float, my: float, sxy: float, sxx: float, syy: float) -> (float, float, float) =
+  if i >= n then (sxy, sxx, syy)
+  else {
+    let dx = get(xs, i) - mx
+    let dy = get(ys, i) - my
+    covSumsLoop(xs, ys, i + 1, n, mx, my, sxy + dx * dy, sxx + dx * dx, syy + dy * dy)
+  }
+
+-- Sample covariance (divides by N - 1). Returns None if lengths differ or N < 2.
+export pure func covariance(xs: Array[float], ys: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) >= 2 && length(xs) == length(ys), None => true } }
+{
+  let n = length(xs)
+  if n < 2 || n != length(ys) then None
+  else {
+    let nf = intToFloat(n)
+    let mx = sumLoop(xs, 0, n, 0.0) / nf
+    let my = sumLoop(ys, 0, n, 0.0) / nf
+    let (sxy, _, _) = covSumsLoop(xs, ys, 0, n, mx, my, 0.0, 0.0, 0.0)
+    Some(sxy / intToFloat(n - 1))
+  }
+}
+
+-- Population covariance (divides by N). Returns None if lengths differ or empty.
+export pure func popCovariance(xs: Array[float], ys: Array[float]) -> Option[float]
+  ensures { match result { Some(_) => length(xs) > 0 && length(xs) == length(ys), None => true } }
+{
+  let n = length(xs)
+  if n == 0 || n != length(ys) then None
+  else {
+    let nf = intToFloat(n)
+    let mx = sumLoop(xs, 0, n, 0.0) / nf
+    let my = sumLoop(ys, 0, n, 0.0) / nf
+    let (sxy, _, _) = covSumsLoop(xs, ys, 0, n, mx, my, 0.0, 0.0, 0.0)
+    Some(sxy / nf)
+  }
+}
+
+-- Pearson product-moment correlation coefficient in [-1.0, 1.0].
+-- Returns None if lengths differ, N < 2, or either series has zero variance.
+export pure func pearsonCorr(xs: Array[float], ys: Array[float]) -> Option[float]
+  ensures { match result { Some(r) => r >= -1.0 && r <= 1.0 && length(xs) >= 2 && length(xs) == length(ys), None => true } }
+{
+  let n = length(xs)
+  if n < 2 || n != length(ys) then None
+  else {
+    let nf = intToFloat(n)
+    let mx = sumLoop(xs, 0, n, 0.0) / nf
+    let my = sumLoop(ys, 0, n, 0.0) / nf
+    let (sxy, sxx, syy) = covSumsLoop(xs, ys, 0, n, mx, my, 0.0, 0.0, 0.0)
+    let denom = sqrt(sxx * syy)
+    if denom <= 0.0 then None
+    else Some(clampCorr(sxy / denom))
+  }
+}
+
+pure func indexedPairsLoop(xs: Array[float], i: int, n: int, acc: [(float, int)]) -> [(float, int)] =
+  if i >= n then reverse(acc)
+  else indexedPairsLoop(xs, i + 1, n, (get(xs, i), i) :: acc)
+
+pure func cmpPair(a: (float, int), b: (float, int)) -> int {
+  let (va, ia) = a
+  let (vb, ib) = b
+  if va < vb then -1 else if va > vb then 1 else if ia < ib then -1 else if ia > ib then 1 else 0
+}
+
+pure func findTieEnd(sorted: Array[(float, int)], j: int, n: int, target: float) -> int =
+  if j + 1 >= n then j
+  else {
+    let (vn, _) = get(sorted, j + 1)
+    if vn == target then findTieEnd(sorted, j + 1, n, target) else j
+  }
+
+pure func pushTieWrites(sorted: Array[(float, int)], k: int, endIdx: int, avgRank: float, acc: [(int, float)]) -> [(int, float)] =
+  if k > endIdx then acc
+  else {
+    let (_, origIdx) = get(sorted, k)
+    pushTieWrites(sorted, k + 1, endIdx, avgRank, (origIdx, avgRank) :: acc)
+  }
+
+pure func buildRankWrites(sorted: Array[(float, int)], i: int, n: int, acc: [(int, float)]) -> [(int, float)] =
+  if i >= n then acc
+  else {
+    let (v, _) = get(sorted, i)
+    let endIdx = findTieEnd(sorted, i, n, v)
+    let avgRank = 0.5 * intToFloat(i + endIdx) + 1.0
+    let nextAcc = pushTieWrites(sorted, i, endIdx, avgRank, acc)
+    buildRankWrites(sorted, endIdx + 1, n, nextAcc)
+  }
+
+-- Compute 1-based fractional ranks with average ties.
+-- Matches scipy.stats.rankdata(xs, method='average') and R rank(x, ties.method='average').
+export pure func ranks(xs: Array[float]) -> Array[float]
+  ensures { length(result) == length(xs) }
+{
+  let n = length(xs)
+  if n == 0 then fromList([])
+  else {
+    let sorted = fromList(sortBy(cmpPair, indexedPairsLoop(xs, 0, n, [])))
+    let writes = buildRankWrites(sorted, 0, n, [])
+    let base = fromList(zerosList(n, []))
+    updateMany(base, writes)
+  }
+}
+
+pure func zerosList(remaining: int, acc: [float]) -> [float] =
+  if remaining <= 0 then acc else zerosList(remaining - 1, 0.0 :: acc)
+
+-- Spearman rank correlation coefficient in [-1.0, 1.0] (using average-tie ranks).
+-- Returns None if lengths differ, N < 2, or either series is constant.
+export pure func spearmanCorr(xs: Array[float], ys: Array[float]) -> Option[float]
+  ensures { match result { Some(r) => r >= -1.0 && r <= 1.0 && length(xs) >= 2 && length(xs) == length(ys), None => true } }
+{
+  if length(xs) < 2 || length(xs) != length(ys) then None
+  else pearsonCorr(ranks(xs), ranks(ys))
+}
+
+pure func kendallInner(xs: Array[float], ys: Array[float], i: int, j: int, n: int, c: int, d: int, tx: int, ty: int) -> (int, int, int, int) =
+  if j >= n then (c, d, tx, ty)
+  else {
+    let dx = get(xs, i) - get(xs, j)
+    let dy = get(ys, i) - get(ys, j)
+    if dx == 0.0 && dy == 0.0 then
+      kendallInner(xs, ys, i, j + 1, n, c, d, tx + 1, ty + 1)
+    else if dx == 0.0 then
+      kendallInner(xs, ys, i, j + 1, n, c, d, tx + 1, ty)
+    else if dy == 0.0 then
+      kendallInner(xs, ys, i, j + 1, n, c, d, tx, ty + 1)
+    else if dx * dy > 0.0 then
+      kendallInner(xs, ys, i, j + 1, n, c + 1, d, tx, ty)
+    else
+      kendallInner(xs, ys, i, j + 1, n, c, d + 1, tx, ty)
+  }
+
+pure func kendallOuter(xs: Array[float], ys: Array[float], i: int, n: int, c: int, d: int, tx: int, ty: int) -> (int, int, int, int) =
+  if i >= n - 1 then (c, d, tx, ty)
+  else {
+    let (c1, d1, tx1, ty1) = kendallInner(xs, ys, i, i + 1, n, c, d, tx, ty)
+    kendallOuter(xs, ys, i + 1, n, c1, d1, tx1, ty1)
+  }
+
+-- Kendall's tau-b rank correlation coefficient (adjusts for ties).
+-- Matches scipy.stats.kendalltau and R cor(x, y, method='kendall').
+-- Returns None if lengths differ, N < 2, or all x (or all y) values are tied.
+export pure func kendallTau(xs: Array[float], ys: Array[float]) -> Option[float]
+  ensures { match result { Some(r) => r >= -1.0 && r <= 1.0 && length(xs) >= 2 && length(xs) == length(ys), None => true } }
+{
+  let n = length(xs)
+  if n < 2 || n != length(ys) then None
+  else {
+    let (c, d, tx, ty) = kendallOuter(xs, ys, 0, n, 0, 0, 0, 0)
+    let n0 = (n * (n - 1)) / 2
+    let denom = sqrt(intToFloat(n0 - tx) * intToFloat(n0 - ty))
+    if denom <= 0.0 then None
+    else Some(clampCorr(intToFloat(c - d) / denom))
+  }
+}

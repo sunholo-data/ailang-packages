@@ -1,0 +1,283 @@
+module sunholo/csv/csv_test
+
+import std/list (length as listLen)
+import std/map (getOrElse, size as mapSize)
+import std/option (Some, None)
+import std/result (Ok, Err, isOk, isErr)
+import ./types (
+  CsvOptions, CsvError, ColumnType,
+  UnclosedQuote, UnexpectedQuote, InvalidOption,
+  InferEmpty, InferInt, InferFloat, InferBool, InferString,
+  defaultOptions, tsvOptions, isValidOption, validateOptions,
+  formatError, columnTypeRank, mergeColumnType, columnTypeName
+)
+import ./parser (
+  parse, parseWith, parseRecords, parseRecordsWith,
+  needsQuoting, escapeField, stringify, stringifyWith,
+  inferCellType, inferColumnType, inferSchema
+)
+
+-- Frozen Python 3.14 csv.reader oracle vectors (strict=True, newline="")
+
+test "oracle: basic LF CSV" {
+  parse("a,b,c\n1,2,3\n4,5,6\n") == Ok([["a", "b", "c"], ["1", "2", "3"], ["4", "5", "6"]])
+}
+
+test "oracle: CRLF CSV" {
+  parse("a,b,c\r\n1,2,3\r\n4,5,6\r\n") == Ok([["a", "b", "c"], ["1", "2", "3"], ["4", "5", "6"]])
+}
+
+test "oracle: no trailing newline" {
+  parse("a,b\n1,2") == Ok([["a", "b"], ["1", "2"]])
+}
+
+test "oracle: quoted fields with embedded commas" {
+  parse("name,city\n\"Doe, Jane\",\"Austin, TX\"\n") == Ok([["name", "city"], ["Doe, Jane", "Austin, TX"]])
+}
+
+test "oracle: escaped double quotes" {
+  parse("say\n\"He said \"\"hi\"\"\"\n\"\"\"quoted\"\"\"\n\"\"\"\"\n") ==
+    Ok([["say"], ["He said \"hi\""], ["\"quoted\""], ["\""]])
+}
+
+test "oracle: embedded LF inside quoted field" {
+  parse("id,note\n1,\"line1\nline2\"\n2,\"a\nb\nc\"\n") ==
+    Ok([["id", "note"], ["1", "line1\nline2"], ["2", "a\nb\nc"]])
+}
+
+test "oracle: embedded CRLF preserved verbatim inside quoted field" {
+  parse("id,note\r\n1,\"line1\r\nline2\"\r\n") ==
+    Ok([["id", "note"], ["1", "line1\r\nline2"]])
+}
+
+test "oracle: empty fields and all-empty row" {
+  parse(",a,,b,\n,,,,\n") == Ok([["", "a", "", "b", ""], ["", "", "", "", ""]])
+}
+
+test "oracle: quoted empty fields" {
+  parse("\"\",\"a\",\"\"\n") == Ok([["", "a", ""]])
+}
+
+test "oracle: TSV with quoted embedded tab" {
+  parseWith(tsvOptions(), "a\tb\tc\n1\t\"x\ty\"\t3\n") ==
+    Ok([["a", "b", "c"], ["1", "x\ty", "3"]])
+}
+
+test "oracle: single unquoted value" {
+  parse("hello") == Ok([["hello"]])
+}
+
+test "oracle: empty input" {
+  parse("") == Ok([])
+}
+
+test "oracle: standalone CR line ending" {
+  parse("a,b\r1,2\r") == Ok([["a", "b"], ["1", "2"]])
+}
+
+test "oracle: quoted single empty field preserved with skipEmptyLines" {
+  parse("\"\"\n") == Ok([[""]])
+}
+
+test "options: trimFields trims unquoted but preserves quoted whitespace" {
+  let opts = { defaultOptions() | trimFields: true };
+  parseWith(opts, " a , \" b \" , c \n") == Ok([["a", " b ", "c"]])
+}
+
+test "options: skipEmptyLines true vs false" {
+  let skipTrue = parse("a,b\n\n\nc,d\n");
+  let optsKeep = { defaultOptions() | skipEmptyLines: false };
+  let skipFalse = parseWith(optsKeep, "a,b\n\nc,d\n");
+  skipTrue == Ok([["a", "b"], ["c", "d"]]) &&
+  skipFalse == Ok([["a", "b"], [""], ["c", "d"]])
+}
+
+test "options: semicolon European delimiter" {
+  let opts = { defaultOptions() | delimiter: ";", trimFields: true };
+  parseWith(opts, "name;amount\nalpha; 1,25\nbeta;\"2;50\"\n") ==
+    Ok([["name", "amount"], ["alpha", "1,25"], ["beta", "2;50"]])
+}
+
+test "options: custom single-quote char" {
+  let opts = { defaultOptions() | quote: "'" };
+  parseWith(opts, "'a,b','it''s'\n") == Ok([["a,b", "it's"]])
+}
+
+-- Structured error tests
+
+test "error: unclosed quote at EOF reports opening position" {
+  parse("a,b\n\"hello,world\nnext") == Err(UnclosedQuote(2, 1))
+}
+
+test "error: unclosed quote on second field" {
+  parse("a,\"unclosed") == Err(UnclosedQuote(1, 3))
+}
+
+test "error: unexpected quote in unquoted field" {
+  parse("a,b\"c,d") == Err(UnexpectedQuote(1, 4))
+}
+
+test "error: trailing junk after closing quote" {
+  parse("\"abc\"def,g") == Err(UnexpectedQuote(1, 6))
+}
+
+test "error: invalid options rejected" {
+  let emptyDelim = { defaultOptions() | delimiter: "" };
+  let sameChars = { defaultOptions() | delimiter: "\"", quote: "\"" };
+  let nlDelim = { defaultOptions() | delimiter: "\n" };
+  let multiQuote = { defaultOptions() | quote: "''" };
+  !isValidOption(emptyDelim) &&
+  !isValidOption(sameChars) &&
+  !isValidOption(nlDelim) &&
+  !isValidOption(multiQuote) &&
+  isErr(validateOptions(emptyDelim)) &&
+  isErr(parseWith(sameChars, "a,b")) &&
+  isOk(validateOptions(defaultOptions())) &&
+  isOk(validateOptions(tsvOptions()))
+}
+
+test "error: formatError messages are non-empty and descriptive" {
+  formatError(UnclosedQuote(2, 5)) == "unclosed quote at line 2, col 5" &&
+  formatError(UnexpectedQuote(1, 3)) == "unexpected quote at line 1, col 3" &&
+  formatError(InvalidOption("bad")) == "invalid CSV option: bad"
+}
+
+-- Frozen Python 3.14 csv.writer oracle vectors (lineterminator="\r\n", QUOTE_MINIMAL)
+
+test "oracle writer: simple rows" {
+  stringify([["a", "b"], ["1", "2"]]) == "a,b\r\n1,2\r\n"
+}
+
+test "oracle writer: embedded comma" {
+  stringify([["a,b", "c"]]) == "\"a,b\",c\r\n"
+}
+
+test "oracle writer: embedded quote" {
+  stringify([["he said \"hi\"", "ok"]]) == "\"he said \"\"hi\"\"\",ok\r\n"
+}
+
+test "oracle writer: embedded LF and CRLF and CR" {
+  stringify([["line1\nline2", "x"]]) == "\"line1\nline2\",x\r\n" &&
+  stringify([["line1\r\nline2", "x"]]) == "\"line1\r\nline2\",x\r\n" &&
+  stringify([["a\rb", "c"]]) == "\"a\rb\",c\r\n"
+}
+
+test "oracle writer: empty fields" {
+  stringify([["", "a", ""]]) == ",a,\r\n"
+}
+
+test "oracle writer: all quotes" {
+  stringify([["\"\"", "\""]]) == "\"\"\"\"\"\",\"\"\"\"\r\n"
+}
+
+test "oracle writer: empty row list" {
+  stringify([]) == ""
+}
+
+test "writer: needsQuoting checks delimiter, quote, LF, CR" {
+  let opts = defaultOptions();
+  needsQuoting(opts, "a,b") &&
+  needsQuoting(opts, "a\"b") &&
+  needsQuoting(opts, "a\nb") &&
+  needsQuoting(opts, "a\rb") &&
+  !needsQuoting(opts, "plain text 123")
+}
+
+-- Record mapping tests
+
+test "parseRecords: maps header names to row values" {
+  match parseRecords("name,age,city\nAlice,30,NYC\nBob,25\n") {
+    Ok([r1, r2]) =>
+      mapSize(r1) == 3 &&
+      getOrElse(r1, "name", "") == "Alice" &&
+      getOrElse(r1, "age", "") == "30" &&
+      getOrElse(r1, "city", "") == "NYC" &&
+      getOrElse(r2, "name", "") == "Bob" &&
+      getOrElse(r2, "city", "MISSING") == "",
+    _ => false
+  }
+}
+
+test "parseRecords: empty and header-only inputs" {
+  (match parseRecords("") { Ok([]) => true, _ => false }) &&
+  (match parseRecords("a,b,c\n") { Ok([]) => true, _ => false })
+}
+
+test "parseRecordsWith: TSV delimiter" {
+  match parseRecordsWith(tsvOptions(), "k\tv\nfoo\tbar\n") {
+    Ok([r]) => getOrElse(r, "k", "") == "foo" && getOrElse(r, "v", "") == "bar",
+    _ => false
+  }
+}
+
+-- Column type inference tests
+
+test "inferCellType: classifies int, float, bool, empty, string" {
+  inferCellType("") == InferEmpty &&
+  inferCellType("   ") == InferEmpty &&
+  inferCellType("42") == InferInt &&
+  inferCellType("-17") == InferInt &&
+  inferCellType("3.14") == InferFloat &&
+  inferCellType("1e-5") == InferFloat &&
+  inferCellType("true") == InferBool &&
+  inferCellType("FALSE") == InferBool &&
+  inferCellType("NaN") == InferString &&
+  inferCellType("Inf") == InferString &&
+  inferCellType("hello") == InferString
+}
+
+test "inferColumnType and inferSchema: lattice widening and headers" {
+  let rows = [
+    ["id", "score", "flag", "label", "blank"],
+    ["1", "10", "true", "a", ""],
+    ["2", "3.5", "false", "123", "  "],
+    ["", "7", "", "b", ""]
+  ];
+  inferSchema(rows, true) == [InferInt, InferFloat, InferBool, InferString, InferEmpty] &&
+  inferColumnType(["1", "", "2", "3.0"]) == InferFloat &&
+  inferColumnType(["", " "]) == InferEmpty &&
+  inferColumnType(["true", "1"]) == InferString &&
+  columnTypeName(InferFloat) == "float" &&
+  columnTypeRank(InferEmpty) < columnTypeRank(InferString)
+}
+
+test "round-trip: complex multi-row CSV with quotes, commas, newlines, UTF-8" {
+  let rows = [
+    ["name", "quote", "multi", "price"],
+    ["Café", "a \"b\" c", "line1\nline2", "1,234.50"],
+    ["日本語", "x,y,z", "r1\r\nr2", "0"],
+    ["", "", "plain", "42"]
+  ];
+  parse(stringify(rows)) == Ok(rows) &&
+  parseWith(tsvOptions(), stringifyWith(tsvOptions(), rows)) == Ok(rows)
+}
+
+-- Property tests
+
+property "stringify/parse round-trip on single 3-column row" {
+  forall(a: string, b: string, c: string) =>
+    let rows = [[a, b, c]] in
+    let opts = { defaultOptions() | skipEmptyLines: false } in
+    parseWith(opts, stringifyWith(opts, rows)) == Ok(rows)
+}
+
+property "mergeColumnType is commutative" {
+  forall(x: int, y: int) =>
+    let toCol = \n.
+      let m = if n < 0 then (0 - n) % 5 else n % 5 in
+      if m == 0 then InferEmpty
+      else if m == 1 then InferBool
+      else if m == 2 then InferInt
+      else if m == 3 then InferFloat
+      else InferString in
+    let a = toCol(x) in
+    let b = toCol(y) in
+    mergeColumnType(a, b) == mergeColumnType(b, a)
+}
+
+property "escapeField output never needs quoting if originally unquoted" {
+  forall(s: string) =>
+    let opts = defaultOptions() in
+    if !needsQuoting(opts, s) then escapeField(opts, s) == s
+    else true
+}

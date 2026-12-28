@@ -1,0 +1,200 @@
+module sunholo/table_clean/table_clean_test
+
+import std/list as List
+import std/option (Some, None)
+import std/result (Ok, Err, isErr)
+import pkg/sunholo/table_core/types (
+  TInt, TFloat, TStr,
+  VInt, VFloat, VStr, VNull,
+  colInt, colFloat, colStr, colStrDense, colIntDense
+)
+import pkg/sunholo/table_core/table (
+  empty, fromColumns, rowCount, colCount, colNames,
+  getCell, toRows, isValidTable
+)
+import ./clean (
+  cleanName, cleanNames,
+  removeEmptyRows, removeEmptyCols, dedupRows,
+  tabyl, crosstab, compareSchemas
+)
+
+-- Oracle / unit tests
+
+test "oracle cleanName normalizes camelCase, acronyms, spaces, digits, and empty" {
+  cleanName("First Name") == "first_name" &&
+  cleanName("  Hello---World!!  ") == "hello_world" &&
+  cleanName("fooBarBaz") == "foo_bar_baz" &&
+  cleanName("HTTPStatusCode") == "http_status_code" &&
+  cleanName("2026Revenue") == "x_2026_revenue" &&
+  cleanName("___") == "col" &&
+  cleanName("") == "col" &&
+  cleanName("already_clean_2") == "already_clean_2"
+}
+
+test "cleanNames resolves collisions deterministically with _2, _3" {
+  let t = match fromColumns([
+    { name: "First Name", col: colIntDense([1]) },
+    { name: "first_name", col: colIntDense([2]) },
+    { name: "FIRST-NAME", col: colIntDense([3]) },
+    { name: "first_name_2", col: colIntDense([4]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let c = cleanNames(t);
+  isValidTable(c) &&
+  colNames(c) == ["first_name", "first_name_2", "first_name_3", "first_name_2_2"]
+}
+
+test "removeEmptyRows and removeEmptyCols" {
+  let t = match fromColumns([
+    { name: "a", col: colInt([Some(1), None, Some(3)]) },
+    { name: "empty_col", col: colStr([None, None, None]) },
+    { name: "b", col: colStr([None, None, Some("z")]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let rr = removeEmptyRows(t);
+  let rc = removeEmptyCols(t);
+  let both = removeEmptyCols(removeEmptyRows(t));
+  let allEmpty = match fromColumns([{ name: "x", col: colInt([None, None]) }]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  isValidTable(rr) && rowCount(rr) == 2 &&
+  isValidTable(rc) && colNames(rc) == ["a", "b"] &&
+  toRows(both) == [[VInt(1), VNull], [VInt(3), VStr("z")]] &&
+  rowCount(removeEmptyCols(allEmpty)) == 0 &&
+  colCount(removeEmptyCols(allEmpty)) == 0
+}
+
+test "dedupRows retains first occurrence and validates columns" {
+  let t = match fromColumns([
+    { name: "k", col: colStr([Some("a"), Some("b"), Some("a"), None, None]) },
+    { name: "v", col: colIntDense([10, 20, 30, 40, 50]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let ok = match dedupRows(t, ["k"]) {
+    Ok(d) =>
+      isValidTable(d) &&
+      toRows(d) == [
+        [VStr("a"), VInt(10)],
+        [VStr("b"), VInt(20)],
+        [VNull, VInt(40)]
+      ],
+    Err(_) => false
+  };
+  ok && isErr(dedupRows(t, ["missing"]))
+}
+
+test "oracle tabyl matches janitor::tabyl percentages and valid_percent" {
+  let t = match fromColumns([
+    { name: "grp", col: colStr([Some("a"), Some("b"), Some("a"), None, Some("a")]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let ok = match tabyl(t, "grp") {
+    Ok(tb) =>
+      isValidTable(tb) &&
+      colNames(tb) == ["grp", "n", "percent", "valid_percent"] &&
+      toRows(tb) == [
+        [VStr("a"), VInt(3), VFloat(0.6), VFloat(0.75)],
+        [VStr("b"), VInt(1), VFloat(0.2), VFloat(0.25)],
+        [VNull, VInt(1), VFloat(0.2), VNull]
+      ],
+    Err(_) => false
+  };
+  ok && isErr(tabyl(t, "nope"))
+}
+
+test "oracle crosstab produces 2-way contingency counts" {
+  let t = match fromColumns([
+    { name: "dept", col: colStrDense(["eng", "eng", "sales", "eng", "sales"]) },
+    { name: "lvl", col: colStr([Some("sr"), Some("jr"), Some("sr"), Some("sr"), None]) }
+  ]) {
+    Ok(x) => x,
+    Err(_) => empty()
+  };
+  let ok = match crosstab(t, "dept", "lvl") {
+    Ok(ct) =>
+      isValidTable(ct) &&
+      colNames(ct) == ["dept", "sr", "jr", "NA"] &&
+      toRows(ct) == [
+        [VStr("eng"), VInt(2), VInt(1), VInt(0)],
+        [VStr("sales"), VInt(1), VInt(0), VInt(1)]
+      ],
+    Err(_) => false
+  };
+  ok && isErr(crosstab(t, "nope", "lvl")) && isErr(crosstab(t, "dept", "nope"))
+}
+
+test "compareSchemas partitions matching, mismatched, and exclusive columns" {
+  let t1 = match fromColumns([
+    { name: "id", col: colIntDense([1]) },
+    { name: "val", col: colIntDense([2]) },
+    { name: "only_a", col: colStrDense(["x"]) }
+  ]) { Ok(x) => x, Err(_) => empty() };
+  let t2 = match fromColumns([
+    { name: "id", col: colIntDense([1]) },
+    { name: "val", col: colFloat([Some(2.0)]) },
+    { name: "only_b", col: colStrDense(["y"]) }
+  ]) { Ok(x) => x, Err(_) => empty() };
+  let d = compareSchemas(t1, t2);
+  d.onlyLeft == [("only_a", TStr)] &&
+  d.onlyRight == [("only_b", TStr)] &&
+  d.typeMismatch == [("val", TInt, TFloat)] &&
+  d.matching == [("id", TInt)]
+}
+
+-- Property tests
+
+property "cleanName is idempotent across arbitrary strings" {
+  forall(s: string) =>
+    let once = cleanName(s) in
+    cleanName(once) == once
+}
+
+property "dedupRows is idempotent and never increases row count" {
+  forall(nRaw: int) =>
+    let n = if nRaw < 0 then 0 else nRaw % 20 in
+    let t = match fromColumns([
+      { name: "k", col: colIntDense(List.map(\i. i % 5, List.range(0, n))) },
+      { name: "v", col: colIntDense(List.range(0, n)) }
+    ]) { Ok(x) => x, Err(_) => empty() } in
+    match dedupRows(t, ["k"]) {
+      Err(_) => false,
+      Ok(d1) =>
+        match dedupRows(d1, ["k"]) {
+          Err(_) => false,
+          Ok(d2) =>
+            isValidTable(d1) &&
+            rowCount(d1) <= rowCount(t) &&
+            toRows(d1) == toRows(d2)
+        }
+    }
+}
+
+property "tabyl counts always sum to input rowCount" {
+  forall(nRaw: int) =>
+    let n = if nRaw < 0 then 0 else nRaw % 20 in
+    let t = match fromColumns([
+      { name: "c", col: colInt(List.map(\i. if i % 4 == 0 then None else Some(i % 3), List.range(0, n))) }
+    ]) { Ok(x) => x, Err(_) => empty() } in
+    match tabyl(t, "c") {
+      Err(_) => false,
+      Ok(tb) =>
+        let total = List.foldl(
+          \acc row. match row {
+            _ :: VInt(cnt) :: _ => acc + cnt,
+            _ => acc
+          },
+          0,
+          toRows(tb)
+        ) in
+        total == n
+    }
+}

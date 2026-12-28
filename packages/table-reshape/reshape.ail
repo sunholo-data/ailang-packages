@@ -1,0 +1,537 @@
+module sunholo/table_reshape/reshape
+
+import std/array as Array
+import std/list as List
+import std/map as Map
+import std/math (isNaN)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (floatToStr, intToStr, join, length as strLen, split)
+import pkg/sunholo/table_core/types (
+  ColType, TInt, TFloat, TStr, TBool,
+  CellValue, VInt, VFloat, VStr, VBool, VNull,
+  Column, ColInt, ColFloat, ColStr, ColBool,
+  NamedColumn, Table,
+  TableError, DuplicateColumn, ColumnNotFound, TypeMismatch, SchemaMismatch,
+  colType, colTypeName, colCellAt, formatCell
+)
+import pkg/sunholo/table_core/table (
+  empty, fromColumns, rowCount, colCount, colNames, hasColumn,
+  getColumn, takeRows, replaceColumn, isValidTable
+)
+
+pure func cellKey(c: CellValue) -> string ! {} {
+  match c {
+    VNull => "N",
+    VInt(i) => "I:${intToStr(i)}",
+    VFloat(f) => if isNaN(f) then "F:NaN" else if f == 0.0 then "F:0" else "F:${floatToStr(f)}",
+    VStr(s) => "S:${intToStr(strLen(s))}:${s}",
+    VBool(b) => if b then "B:1" else "B:0"
+  }
+}
+
+pure func rowKey(cells: [CellValue]) -> string ! {} {
+  join("\x1f", List.map(cellKey, cells))
+}
+
+pure func cellsToColumn(ct: ColType, values: [CellValue]) -> Column ! {} {
+  match ct {
+    TInt => ColInt(Array.fromList(List.map(\c. match c { VInt(v) => Some(v), _ => None }, values))),
+    TFloat => ColFloat(Array.fromList(List.map(\c. match c { VFloat(v) => Some(v), _ => None }, values))),
+    TStr => ColStr(Array.fromList(List.map(\c. match c { VStr(v) => Some(v), _ => None }, values))),
+    TBool => ColBool(Array.fromList(List.map(\c. match c { VBool(v) => Some(v), _ => None }, values)))
+  }
+}
+
+pure func validateUniqueExisting(
+  t: Table,
+  cols: [string],
+  seen: Map[string, bool]
+) -> Option[TableError] ! {} {
+  match cols {
+    [] => None,
+    c :: rest =>
+      if Map.member(seen, c) then Some(DuplicateColumn(c))
+      else if !hasColumn(t, c) then Some(ColumnNotFound(c))
+      else validateUniqueExisting(t, rest, Map.insert(seen, c, true))
+  }
+}
+
+pure func checkUniformColType(
+  t: Table,
+  cols: [string],
+  expected: ColType
+) -> Option[TableError] ! {} {
+  match cols {
+    [] => None,
+    c :: rest =>
+      match getColumn(t, c) {
+        Err(e) => Some(e),
+        Ok(col) =>
+          if colType(col) != expected then
+            Some(SchemaMismatch("pivotLonger column '${c}' has type ${colTypeName(colType(col))}, expected ${colTypeName(expected)}"))
+          else
+            checkUniformColType(t, rest, expected)
+      }
+  }
+}
+
+pure func lookupCols(t: Table, names: [string]) -> [Column] ! {} {
+  List.filterMap(\n. match getColumn(t, n) { Ok(c) => Some(c), Err(_) => None }, names)
+}
+
+pure func repeatIndices(nrows: int, times: int) -> [int] ! {} {
+  List.flatMap(\ri. List.map(\_. ri, List.range(0, times)), List.range(0, nrows))
+}
+
+-- Unpivot multiple same-typed columns into (namesTo, valuesTo) rows, preserving row and column order.
+export pure func pivotLonger(
+  tbl: Table,
+  cols: [string],
+  namesTo: string,
+  valuesTo: string
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) =>
+      rowCount(out) == rowCount(tbl) * List.length(cols) &&
+      hasColumn(out, namesTo) &&
+      hasColumn(out, valuesTo) &&
+      isValidTable(out)
+  }
+}
+{
+  if List.length(cols) == 0 then
+    Err(SchemaMismatch("pivotLonger requires at least one column"))
+  else if namesTo == valuesTo then
+    Err(DuplicateColumn(valuesTo))
+  else
+    match validateUniqueExisting(tbl, cols, Map.empty()) {
+      Some(e) => Err(e),
+      None =>
+        let pivotSet = Map.fromList(List.map(\c. (c, true), cols));
+        let idCols = List.filter(\n. !Map.member(pivotSet, n), colNames(tbl));
+        let idSet = Map.fromList(List.map(\c. (c, true), idCols));
+        if Map.member(idSet, namesTo) then
+          Err(DuplicateColumn(namesTo))
+        else if Map.member(idSet, valuesTo) then
+          Err(DuplicateColumn(valuesTo))
+        else
+          let firstCol = match cols {
+            c :: _ => getColumn(tbl, c),
+            [] => Err(SchemaMismatch("empty pivot columns"))
+          };
+          match firstCol {
+            Err(e) => Err(e),
+            Ok(fc) =>
+              let valType = colType(fc);
+              match checkUniformColType(tbl, cols, valType) {
+                Some(e) => Err(e),
+                None =>
+                  let nrows = rowCount(tbl);
+                  let k = List.length(cols);
+                  let repIdxs = repeatIndices(nrows, k);
+                  let pivotCols = lookupCols(tbl, cols);
+                  let nameVals = List.flatMap(\_. List.map(\cn. VStr(cn), cols), List.range(0, nrows));
+                  let dataVals = List.flatMap(
+                    \ri. List.map(\pc. match colCellAt(pc, ri) { Some(v) => v, None => VNull }, pivotCols),
+                    List.range(0, nrows)
+                  );
+                  let idNamed = List.filterMap(
+                    \idn. match getColumn(tbl, idn) {
+                      Ok(c) =>
+                        let vals = List.map(\ri. match colCellAt(c, ri) { Some(v) => v, None => VNull }, repIdxs) in
+                        Some({ name: idn, col: cellsToColumn(colType(c), vals) }),
+                      Err(_) => None
+                    },
+                    idCols
+                  );
+                  let tailNamed = [
+                    { name: namesTo, col: cellsToColumn(TStr, nameVals) },
+                    { name: valuesTo, col: cellsToColumn(valType, dataVals) }
+                  ];
+                  fromColumns(List.concat(idNamed, tailNamed))
+              }
+          }
+    }
+}
+
+-- Pivot long rows into wide columns using idCols, namesFrom, and valuesFrom.
+-- Preserves first-seen ID row order and first-seen pivoted column order.
+export pure func pivotWider(
+  tbl: Table,
+  idCols: [string],
+  namesFrom: string,
+  valuesFrom: string
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) >= List.length(idCols) && isValidTable(out)
+  }
+}
+{
+  match validateUniqueExisting(tbl, idCols, Map.empty()) {
+    Some(e) => Err(e),
+    None =>
+      match (getColumn(tbl, namesFrom), getColumn(tbl, valuesFrom)) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(nameCol), Ok(valCol)) =>
+          let idSet = Map.fromList(List.map(\c. (c, true), idCols));
+          let idColObjs = lookupCols(tbl, idCols);
+          let valType = colType(valCol);
+          let buildRes = pivotWiderScan(
+            0, rowCount(tbl), idColObjs, nameCol, valCol, idSet,
+            [], Map.empty(), [], Map.empty(), Map.empty()
+          );
+          match buildRes {
+            Err(e) => Err(e),
+            Ok(st) => match st {
+              (idOrder, idValsMap, pivotNames, cellMap) =>
+                let idNamed = List.map(
+                  \pair. match pair {
+                    (ci, idn) =>
+                      let ct = match List.nth(idColObjs, ci) { Some(c) => colType(c), None => TStr } in
+                      let vals = List.map(
+                        \ik. match List.nth(Map.getOrElse(idValsMap, ik, []), ci) { Some(v) => v, None => VNull },
+                        idOrder
+                      ) in
+                      { name: idn, col: cellsToColumn(ct, vals) }
+                  },
+                  List.enumerate(idCols)
+                );
+                let pivotNamed = List.map(
+                  \pn.
+                    let vals = List.map(
+                      \ik. Map.getOrElse(cellMap, "${ik}\x1e${pn}", VNull),
+                      idOrder
+                    ) in
+                    { name: pn, col: cellsToColumn(valType, vals) },
+                  pivotNames
+                );
+                fromColumns(List.concat(idNamed, pivotNamed))
+            }
+          }
+      }
+  }
+}
+
+pure func pivotWiderScan(
+  ri: int,
+  nrows: int,
+  idCols: [Column],
+  nameCol: Column,
+  valCol: Column,
+  idSet: Map[string, bool],
+  idOrderRev: [string],
+  idValsMap: Map[string, [CellValue]],
+  pivotNamesRev: [string],
+  pivotSeen: Map[string, bool],
+  cellMap: Map[string, CellValue]
+) -> Result[(list[string], Map[string, list[CellValue]], list[string], Map[string, CellValue]), TableError] ! {} {
+  if ri >= nrows then
+    Ok((List.reverse(idOrderRev), idValsMap, List.reverse(pivotNamesRev), cellMap))
+  else
+    let nameCell = match colCellAt(nameCol, ri) { Some(v) => v, None => VNull };
+    match nameCell {
+      VNull => Err(SchemaMismatch("pivotWider encountered VNull in namesFrom at row ${intToStr(ri)}")),
+      _ =>
+        let pn = formatCell(nameCell);
+        if Map.member(idSet, pn) then
+          Err(DuplicateColumn(pn))
+        else
+          let idVals = List.map(\c. match colCellAt(c, ri) { Some(v) => v, None => VNull }, idCols);
+          let ik = rowKey(idVals);
+          let ck = "${ik}\x1e${pn}";
+          if Map.member(cellMap, ck) then
+            Err(SchemaMismatch("pivotWider duplicate entry for key '${pn}' at row ${intToStr(ri)}"))
+          else
+            let val = match colCellAt(valCol, ri) { Some(v) => v, None => VNull };
+            let nextIdOrder = if Map.member(idValsMap, ik) then idOrderRev else ik :: idOrderRev;
+            let nextIdVals = if Map.member(idValsMap, ik) then idValsMap else Map.insert(idValsMap, ik, idVals);
+            let nextPivNames = if Map.member(pivotSeen, pn) then pivotNamesRev else pn :: pivotNamesRev;
+            let nextPivSeen = if Map.member(pivotSeen, pn) then pivotSeen else Map.insert(pivotSeen, pn, true);
+            pivotWiderScan(
+              ri + 1, nrows, idCols, nameCol, valCol, idSet,
+              nextIdOrder, nextIdVals, nextPivNames, nextPivSeen,
+              Map.insert(cellMap, ck, val)
+            )
+    }
+}
+
+-- Split a string into exactly n Option[string] parts on sep (trailing parts joined in slot n-1).
+pure func splitIntoN(s: string, sep: string, n: int) -> [Option[string]] ! {} {
+  let parts = split(s, sep);
+  splitPartsLoop(parts, sep, n, [])
+}
+
+pure func splitPartsLoop(
+  parts: [string],
+  sep: string,
+  remaining: int,
+  acc: [Option[string]]
+) -> [Option[string]] ! {} {
+  if remaining <= 0 then
+    List.reverse(acc)
+  else if remaining == 1 then
+    match parts {
+      [] => List.reverse(None :: acc),
+      _ => List.reverse(Some(join(sep, parts)) :: acc)
+    }
+  else
+    match parts {
+      [] => splitPartsLoop([], sep, remaining - 1, None :: acc),
+      h :: t => splitPartsLoop(t, sep, remaining - 1, Some(h) :: acc)
+    }
+}
+
+pure func validateUniqueNames(names: [string], seen: Map[string, bool]) -> Option[TableError] ! {} {
+  match names {
+    [] => None,
+    n :: rest =>
+      if Map.member(seen, n) then Some(DuplicateColumn(n))
+      else validateUniqueNames(rest, Map.insert(seen, n, true))
+  }
+}
+
+-- Split a TStr column into multiple TStr columns inserted at the original column position.
+export pure func separate(
+  tbl: Table,
+  colName: string,
+  into: [string],
+  sep: string
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) == rowCount(tbl) && isValidTable(out)
+  }
+}
+{
+  if List.length(into) == 0 then
+    Err(SchemaMismatch("separate requires at least one target column name"))
+  else if sep == "" then
+    Err(SchemaMismatch("separate delimiter cannot be empty"))
+  else
+    match validateUniqueNames(into, Map.empty()) {
+      Some(e) => Err(e),
+      None =>
+        match getColumn(tbl, colName) {
+          Err(e) => Err(e),
+          Ok(col) =>
+            match col {
+              ColStr(arr) =>
+                let keptNames = List.filter(\n. n != colName, colNames(tbl));
+                let keptSet = Map.fromList(List.map(\n. (n, true), keptNames));
+                let collision = List.find(\n. Map.member(keptSet, n), into);
+                match collision {
+                  Some(dup) => Err(DuplicateColumn(dup)),
+                  None =>
+                    let k = List.length(into);
+                    let rowSplits = List.map(
+                      \opt. match opt {
+                        None => List.map(\_. None, List.range(0, k)),
+                        Some(s) => splitIntoN(s, sep, k)
+                      },
+                      Array.toList(arr)
+                    );
+                    let newNamed = List.map(
+                      \pair. match pair {
+                        (ci, target) =>
+                          let opts = List.map(
+                            \rs. match List.nth(rs, ci) { Some(v) => v, None => None },
+                            rowSplits
+                          ) in
+                          { name: target, col: ColStr(Array.fromList(opts)) }
+                      },
+                      List.enumerate(into)
+                    );
+                    let assembled = List.flatMap(
+                      \n. if n == colName then newNamed
+                          else match getColumn(tbl, n) {
+                            Ok(c) => [{ name: n, col: c }],
+                            Err(_) => []
+                          },
+                      colNames(tbl)
+                    );
+                    fromColumns(assembled)
+                },
+              _ => Err(SchemaMismatch("separate requires a string column, got ${colTypeName(colType(col))}"))
+            }
+        }
+    }
+}
+
+-- Join multiple columns into a single TStr column inserted at the first united column's position.
+export pure func unite(
+  tbl: Table,
+  newCol: string,
+  cols: [string],
+  sep: string
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) == rowCount(tbl) && hasColumn(out, newCol) && isValidTable(out)
+  }
+}
+{
+  if List.length(cols) == 0 then
+    Err(SchemaMismatch("unite requires at least one column"))
+  else
+    match validateUniqueExisting(tbl, cols, Map.empty()) {
+      Some(e) => Err(e),
+      None =>
+        let removeSet = Map.fromList(List.map(\c. (c, true), cols));
+        let remainingNames = List.filter(\n. !Map.member(removeSet, n), colNames(tbl));
+        if List.contains(remainingNames, newCol) then
+          Err(DuplicateColumn(newCol))
+        else
+          let srcCols = lookupCols(tbl, cols);
+          let nrows = rowCount(tbl);
+          let joined = List.map(
+            \ri.
+              let parts = List.map(
+                \c. formatCell(match colCellAt(c, ri) { Some(v) => v, None => VNull }),
+                srcCols
+              ) in
+              Some(join(sep, parts)),
+            List.range(0, nrows)
+          );
+          let unitedNamed = { name: newCol, col: ColStr(Array.fromList(joined)) };
+          let firstPos = match List.findIndex(\n. Map.member(removeSet, n), colNames(tbl)) {
+            Some(i) => i,
+            None => 0
+          };
+          let assembled = List.flatMap(
+            \pair. match pair {
+              (idx, n) =>
+                if idx == firstPos then [unitedNamed]
+                else if Map.member(removeSet, n) then []
+                else match getColumn(tbl, n) {
+                  Ok(c) => [{ name: n, col: c }],
+                  Err(_) => []
+                }
+            },
+            List.enumerate(colNames(tbl))
+          );
+          fromColumns(assembled)
+    }
+}
+
+pure func fillForwardList[a](xs: [Option[a]], last: Option[a], acc: [Option[a]]) -> [Option[a]] ! {} {
+  match xs {
+    [] => List.reverse(acc),
+    None :: rest => fillForwardList(rest, last, last :: acc),
+    Some(v) :: rest => fillForwardList(rest, Some(v), Some(v) :: acc)
+  }
+}
+
+pure func fillColForward(col: Column) -> Column ! {} {
+  match col {
+    ColInt(a) => ColInt(Array.fromList(fillForwardList(Array.toList(a), None, []))),
+    ColFloat(a) => ColFloat(Array.fromList(fillForwardList(Array.toList(a), None, []))),
+    ColStr(a) => ColStr(Array.fromList(fillForwardList(Array.toList(a), None, []))),
+    ColBool(a) => ColBool(Array.fromList(fillForwardList(Array.toList(a), None, [])))
+  }
+}
+
+pure func fillColBackward(col: Column) -> Column ! {} {
+  match col {
+    ColInt(a) => ColInt(Array.fromList(List.reverse(fillForwardList(List.reverse(Array.toList(a)), None, [])))),
+    ColFloat(a) => ColFloat(Array.fromList(List.reverse(fillForwardList(List.reverse(Array.toList(a)), None, [])))),
+    ColStr(a) => ColStr(Array.fromList(List.reverse(fillForwardList(List.reverse(Array.toList(a)), None, [])))),
+    ColBool(a) => ColBool(Array.fromList(List.reverse(fillForwardList(List.reverse(Array.toList(a)), None, []))))
+  }
+}
+
+-- Last-observation-carried-forward (LOCF) fill on a column. Leading NAs stay NA.
+export pure func fillDown(tbl: Table, colName: string) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => !hasColumn(tbl, colName),
+    Ok(out) => rowCount(out) == rowCount(tbl) && colCount(out) == colCount(tbl) && isValidTable(out)
+  }
+}
+{
+  match getColumn(tbl, colName) {
+    Err(e) => Err(e),
+    Ok(col) => replaceColumn(tbl, colName, fillColForward(col))
+  }
+}
+
+-- Next-observation-carried-backward (NOCB) fill on a column. Trailing NAs stay NA.
+export pure func fillUp(tbl: Table, colName: string) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => !hasColumn(tbl, colName),
+    Ok(out) => rowCount(out) == rowCount(tbl) && colCount(out) == colCount(tbl) && isValidTable(out)
+  }
+}
+{
+  match getColumn(tbl, colName) {
+    Err(e) => Err(e),
+    Ok(col) => replaceColumn(tbl, colName, fillColBackward(col))
+  }
+}
+
+-- Drop rows where any column in cols is VNull (checks all columns if cols is empty).
+export pure func dropNa(tbl: Table, cols: [string]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(tbl) && rowCount(out) <= rowCount(tbl) && isValidTable(out)
+  }
+}
+{
+  let effCols = if List.length(cols) == 0 then colNames(tbl) else cols;
+  match validateUniqueExisting(tbl, effCols, Map.empty()) {
+    Some(e) => Err(e),
+    None =>
+      let checkCols = lookupCols(tbl, effCols);
+      let keep = List.foldl(
+        \acc ri.
+          let hasMissing = List.any(
+            \c. match colCellAt(c, ri) { Some(VNull) => true, None => true, _ => false },
+            checkCols
+          ) in
+          if hasMissing then acc else ri :: acc,
+        [],
+        List.range(0, rowCount(tbl))
+      );
+      takeRows(tbl, List.reverse(keep))
+  }
+}
+
+-- Replace all VNull entries in colName with replacement (type-checked against the column).
+export pure func replaceNa(
+  tbl: Table,
+  colName: string,
+  replacement: CellValue
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) == rowCount(tbl) && colCount(out) == colCount(tbl) && isValidTable(out)
+  }
+}
+{
+  match getColumn(tbl, colName) {
+    Err(e) => Err(e),
+    Ok(col) =>
+      match (col, replacement) {
+        (ColInt(a), VInt(v)) =>
+          replaceColumn(tbl, colName, ColInt(Array.fromList(List.map(\o. match o { None => Some(v), s => s }, Array.toList(a))))),
+        (ColFloat(a), VFloat(v)) =>
+          replaceColumn(tbl, colName, ColFloat(Array.fromList(List.map(\o. match o { None => Some(v), s => s }, Array.toList(a))))),
+        (ColStr(a), VStr(v)) =>
+          replaceColumn(tbl, colName, ColStr(Array.fromList(List.map(\o. match o { None => Some(v), s => s }, Array.toList(a))))),
+        (ColBool(a), VBool(v)) =>
+          replaceColumn(tbl, colName, ColBool(Array.fromList(List.map(\o. match o { None => Some(v), s => s }, Array.toList(a))))),
+        (_, VNull) => Ok(tbl),
+        _ => Err(TypeMismatch(colName, 0, colType(col), replacement))
+      }
+  }
+}

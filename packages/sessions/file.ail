@@ -1,0 +1,78 @@
+module sunholo/sessions/file
+
+-- What a session file holds, as text. Pure: store.ail reads and writes it.
+-- One JSON line each: first about the session, then what happened, oldest first.
+import std/ai (Message)
+import std/json (Json, decode as parseJson, encode as print, getString, getArray, get, jo, ja, kv, js)
+import std/list (filter, filterMap, head, last, length as listLength, map)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains, split, trim)
+import pkg/sunholo/compaction/log (Entry, sent, decode as entry)
+
+-- What the person was using. A later line with a new model replaces the first one's.
+export type About = { model: string, effort: string, cwd: string } deriving (Eq)
+
+-- A model's step as its provider wrote it: `by` is the provider, `call` the id of the step's first tool call.
+export type Step = { call: string, items: [Json] }
+export type Kept = { by: string, step: Step }
+
+-- `rows` has every line that is JSON, for finding your own.
+export type Session = { path: string, about: About, log: [Entry], kept: [Kept], rows: [Json] }
+
+pure func field(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+pure func json(line: string) -> Option[Json] = if trim(line) == "" then None else match parseJson(line) { Ok(j) => Some(j), Err(_) => None }
+
+-- The first line. `more` is what else your harness wants to know when it resumes.
+export pure func header(a: About, more: [{ key: string, value: Json }]) -> string ! {}
+ensures { not contains(result, "\n") }
+= print(jo([kv("model", js(a.model)), kv("effort", js(a.effort)), kv("cwd", js(a.cwd))] ++ more))
+
+-- A line of your own. load passes over it, and `own` finds it.
+export pure func line(key: string, value: Json) -> string ! {}
+ensures { not contains(result, "\n") }
+= print(jo([kv(key, value)]))
+
+export pure func modelLine(model: string, effort: string) -> string ! {}
+ensures { not contains(result, "\n") }
+= print(jo([kv("model", js(model)), kv("effort", js(effort))]))
+
+export pure func stepLine(k: Kept) -> string ! {}
+ensures { not contains(result, "\n") }
+= print(jo([kv("native_for", js(k.step.call)), kv("by", js(k.by)), kv("native", ja(k.step.items))]))
+
+-- `by` is "" where the line doesn't say.
+pure func kept(j: Json) -> Option[Kept] = match (getString(j, "native_for"), getArray(j, "native")) {
+  (Some(call), Some(items)) => Some({ by: field(j, "by"), step: { call: call, items: items } }),
+  _ => None
+}
+
+pure func names(key: string, j: Json) -> bool = match getString(j, key) { Some(_) => true, None => false }
+
+-- A line that was cut short, or isn't ours, is passed over: a stopped run may leave one at the end.
+export pure func parse(path: string, text: string) -> Session ! {}
+ensures { result.path == path }
+{
+  let lines = split(text, "\n")
+  let rows = filterMap(json, lines)
+  let used = last(filter(\j. names("model", j), rows))
+  let of = \key. match used { Some(j) => field(j, key), None => "" }
+  let cwd = match head(rows) { Some(j) => field(j, "cwd"), None => "" }
+  { path: path, about: { model: of("model"), effort: of("effort"), cwd: cwd }, log: filterMap(entry, lines), kept: filterMap(kept, rows), rows: rows }
+}
+
+-- What to send the model now. A call left open by a stopped run gets an answer that says so.
+export pure func messages(s: Session) -> [Message] ! {}
+ensures { listLength(s.log) > 0 || listLength(result) == 0 }
+= sent(s.log)
+
+-- The steps one provider can take back.
+export pure func stepsBy(by: string, s: Session) -> [Step] ! {}
+ensures { listLength(result) <= listLength(s.kept) }
+= map(\k. k.step, filter(\k. k.by == by, s.kept))
+
+-- Every value kept under a key of yours, oldest first.
+export pure func own(key: string, s: Session) -> [Json] ! {}
+ensures { listLength(result) <= listLength(s.rows) }
+= filterMap(\j. get(j, key), s.rows)

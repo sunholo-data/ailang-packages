@@ -1,0 +1,283 @@
+module sunholo/worlds/age
+-- 0.6.0: a star's age gates the stages of life on its worlds. Pure; no RNG.
+--
+-- The baseline's fractions (fLife, fComplex, fMinds) are read as the chance a
+-- habitable-zone world has reached each stage by the time Earth had: 4.4 Gyr
+-- of a habitable surface. A world whose surface has been habitable for less
+-- time (`habitable years`, h) has had less time, and its chances are smaller:
+--
+--   life      fLife(h)    = 1 - (1 - fLife)^min(1, h/hE)
+--             Sandberg, Drexler & Ord 2018 s3.1.1: fLife = 1 - exp(-lambda V t),
+--             t the time the environment has existed. The rate model's own
+--             time, so 10^x scales by h/hE: exact for this prior.
+--   complex   fComplex(h) = fComplex * G(h, hO, 2)
+--   minds     fMinds(h)   = fMinds   * G(h, hO, 3)
+--             G(h, d, n) = clamp((h - d)/(hE - d), 0, 1)^n.
+--             The hard-steps law (Carter 1983; Watson 2008; Snyder-Beattie et
+--             al. 2021): n improbable steps, each expected to take longer than
+--             the habitable span, are all done by time t with probability
+--             proportional to t^n. After a fixed delay d the law is in (t - d).
+--             d = hO, the oxygenation of the atmosphere (Earth: 1.97 Gyr after
+--             the surface was habitable, the Great Oxidation 2.43 Ga), which
+--             complex life needs (Catling et al. 2005; animals need 0.1 to 1 %
+--             of today's oxygen, Mills et al. 2025). The Great Oxidation is the
+--             earliest such date; Catling's 'oxygenation time' to animal levels
+--             was 3.9 Gyr on Earth (a stricter delay, not taken). n counts the steps after
+--             it: two to complex life (eukaryotes, complex multicellularity),
+--             three to minds (and intelligence). With abiogenesis that is four,
+--             Watson's estimate.
+--
+-- At h >= hE every fraction is the baseline's, bit for bit: an Earth-age world
+-- (and the Sun's) keeps every 0.5.0 number. An older world is not credited
+-- with more (Design: the hard-steps law would raise it as (h/hE)^n; Mills et al.
+-- 2025 argue there are no hard steps and that timing follows the environment;
+-- capping at Earth's time sits between them and never raises a count).
+-- Below hO there is no complex life and no minds at all: a young star (0.3 Gyr)
+-- or a star whose main sequence ends before hO (above about 1.7 suns) cannot
+-- host either: Catling et al. 2005, oxygenation 'could preclude complex life on
+-- Earth-like planets orbiting short-lived stars'. Nesting holds: fMinds(h) <= fComplex(h) whenever fMinds <=
+-- fComplex, since G(h, hO, 3) <= G(h, hO, 2).
+--
+-- HABITABLE YEARS. h = min(age, tMS) - settle, at least 0: the surface becomes
+-- habitable `settle` after the star forms (the Sun's 4.567 Gyr less Earth's
+-- oldest evidence of liquid water, 4.404 Ga, Wilde et al. 2001), and a star is
+-- on the main sequence for tMS (msLifetimeYr: stellar models, Rushby et al. 2013). A habitable-zone world
+-- is in the star's present zone; the zone moves out as the star brightens
+-- (the young Sun gave about 70 % of today's light, Gough 1981), but over a main-sequence
+-- life it spans a factor of about three in flux (Kopparapu et al. 2013), so
+-- most worlds in it now have been in it since the surface cooled. That is the
+-- approximation: h does not subtract a late entry into the zone.
+--
+-- MIXTURES. The epoch-0 shares (epoch_statistics.stateShares) are linear in
+-- fLife, fLife*fComplex and fLife*fMinds for fixed fTech and times, so a world
+-- whose age is uncertain has exactly the shares of one parameter set,
+-- paramsOver: fLife the mean of fLife(h), fComplex and fMinds the means of the
+-- products over it. Every caller of stateShares, propagate and history can use
+-- it unchanged.
+import ./dial (Params)
+import ./baseline (standardNormalQuantile)
+import ./ensemble (gaussLegendre)
+import std/math (pow, exp, log, sqrt)
+import std/list (map, foldl, filter, sortBy, length)
+
+-- What is known of a star's age, in years:
+--   AgeNormal(mean, sigmaBelow, sigmaAbove)  a published value; a split normal
+--                                            when the error bars differ; both
+--                                            0 means the value is taken as exact
+--   AgeRange(lo, hi)                         a published bracket or a bound:
+--                                            uniform between them
+--   AgeUnknown                               nothing published: the thin
+--                                            disc's ages, uniform over discAgeYr
+-- Every one is cut at the star's main-sequence lifetime: a star on the main
+-- sequence cannot be older (ages beyond it are clamped to it).
+export type AgeEstimate = AgeNormal(float, float, float) | AgeRange(float, float) | AgeUnknown
+
+-- ---- the constants (each verified in CHANGELOG 0.6.0) ---------------------------
+-- The Sun's age: the oldest solids, 4,567.30 +/- 0.16 Myr (Connelly et al. 2012).
+export pure func sunAgeYr() -> float = 4.5673e9
+-- Earth's oldest evidence of liquid water at the surface: a zircon of 4,404 +/- 8 Myr
+-- (Wilde, Valley, Peck & Graham 2001, Nature 409, 175).
+export pure func earthWaterAgoYr() -> float = 4.404e9
+-- Years from a star's birth to a habitable surface: 0.163 Gyr for the Sun.
+export pure func settleYr() -> float = sunAgeYr() - earthWaterAgoYr()
+-- Earth's habitable years so far: the time the baseline fractions are read at.
+export pure func earthHabitableYr() -> float = earthWaterAgoYr()
+-- The Great Oxidation Event's onset, 2,460 to 2,426 Ma (Gumsley et al. 2017, PNAS 114,
+-- 1811); oxygen was very low before 2.45 Ga and had risen by 2.32 Ga (Bekker et al. 2004).
+export pure func greatOxidationAgoYr() -> float = 2.43e9
+-- Habitable years before an atmosphere holds oxygen: Earth's 1.97 Gyr, the delay
+-- before complex life or minds can begin.
+export pure func oxygenationYr() -> float = earthWaterAgoYr() - greatOxidationAgoYr()
+-- Hard steps after the delay: to complex life, and to minds. With abiogenesis, four:
+-- Watson 2008's best guess (n = 4), and Snyder-Beattie et al. 2021's four transitions
+-- (life, eukaryotes, sex, intelligence).
+export pure func complexSteps() -> float = 2.0
+export pure func mindsSteps() -> float = 3.0
+-- The thin disc's stars formed over about 10 Gyr (stapledons-design seti-factors
+-- s3.6; Mor et al. 2019 find the rate was not flat: Design, uniform).
+export pure func discAgeYr() -> float = 1e10
+-- The age of the universe, 13.787 +/- 0.020 Gyr (Planck 2018 VI): the upper end
+-- of a bracket that has only a lower bound.
+export pure func universeAgeYr() -> float = 1.3787e10
+
+-- ---- the star -------------------------------------------------------------------
+-- Main-sequence lifetime from stellar models: Rushby, Claire, Osborn & Watson 2013
+-- (Astrobiology 13, 833), Table 3 (Baraffe et al. 1998 tracks with Guo et al. 2009), in
+-- Gyr: 0.2 suns 436.3, 0.5 141.3, 0.7 39.6, 0.8 23.9, 0.9 14.9, 1.0 10.9, 1.1 8.2,
+-- 1.2 6.3. Log-log between knots; beyond the ends the end segment's power law (above
+-- 1.2 suns M^-3.03, Design: the table stops there). The textbook rule 10 Gyr M^-2.5
+-- (Waltham 2017 eq. 14: "order-of-magnitude") is 27 % short at 0.8 suns.
+pure func msKnots() -> [(float, float)] =
+ [(0.2, 436.3), (0.5, 141.3), (0.7, 39.6), (0.8, 23.9), (0.9, 14.9), (1.0, 10.9), (1.1, 8.2), (1.2, 6.3)]
+pure func logLerp(m: float, a: (float, float), b: (float, float)) -> float = match (a, b) {
+ ((m0, t0), (m1, t1)) => t0 * pow(t1 / t0, log(m / m0) / log(m1 / m0))
+}
+pure func msGyr(m: float, ks: [(float, float)]) -> float = match ks {
+ [] => 10.9,
+ a :: rest => match rest {
+  [] => 10.9,
+  b :: more => match b {(m1, t1) => if m <= m1 || length(more) == 0 then logLerp(m, a, b) else msGyr(m, rest)}
+ }
+}
+export pure func msLifetimeYr(mSun: float) -> float
+requires {mSun > 0.0}
+ensures {result > 0.0}
+{
+ 1e9 * msGyr(mSun, msKnots())
+}
+pure func minF(a: float, b: float) -> float = if a < b then a else b
+pure func maxF(a: float, b: float) -> float = if a > b then a else b
+pure func clampF(x: float, lo: float, hi: float) -> float = if x < lo then lo else if x > hi then hi else x
+-- The years a world's surface has been habitable at a star of this age and mass.
+export pure func habitableYr(ageYr: float, mSun: float) -> float =
+ if not (mSun > 0.0) || not (ageYr > 0.0) then 0.0
+ else maxF(0.0, minF(ageYr, msLifetimeYr(mSun)) - settleYr())
+
+-- ---- the gates --------------------------------------------------------------------
+-- The share of Earth's time a world has had for life (0..1).
+export pure func lifeTime(hab: float) -> float = clampF(hab / earthHabitableYr(), 0.0, 1.0)
+-- The hard-steps gate after a delay d: clamp((h - d)/(hE - d), 0, 1)^n.
+export pure func stepsGate(hab: float, delayYr: float, steps: float) -> float =
+ if hab <= delayYr then 0.0 else if hab >= earthHabitableYr() then 1.0
+ else pow((hab - delayYr) / (earthHabitableYr() - delayYr), steps)
+export pure func complexGate(hab: float) -> float = stepsGate(hab, oxygenationYr(), complexSteps())
+export pure func mindsGate(hab: float) -> float = stepsGate(hab, oxygenationYr(), mindsSteps())
+-- The rate model with the time scaled: 1 - (1 - f)^s. Below 1e-8 the first-order
+-- term f*s (relative error under 1e-8); at s = 1 f itself; f = 1 stays 1.
+export pure func lifeAt(fLife: float, hab: float) -> float {
+ let s = lifeTime(hab);
+ if s <= 0.0 || fLife <= 0.0 then 0.0
+ else if s >= 1.0 then fLife
+ else if fLife >= 1.0 then 1.0
+ else if fLife < 1e-8 then fLife * s
+ else 1.0 - exp(s * log(1.0 - fLife))
+}
+
+-- A world's own parameters after h habitable years. Times and fTech unchanged.
+export pure func paramsAt(p: Params, hab: float) -> Params
+requires {p.fLife >= 0.0, p.fLife <= 1.0, p.fMinds >= 0.0, p.fMinds <= p.fComplex, p.fComplex <= 1.0}
+ensures {result.fLife <= p.fLife, result.fComplex <= p.fComplex, result.fMinds <= p.fMinds, result.fComplex >= result.fMinds}
+{
+ if hab >= earthHabitableYr() then p
+ else {
+  let c = p.fComplex * complexGate(hab);
+  let m = p.fMinds * mindsGate(hab);
+  {p | fLife: lifeAt(p.fLife, hab), fComplex: if c < m then m else c, fMinds: m}
+ }
+}
+
+-- What an uncertain age does to any universe with this fLife, from (weight,
+-- habitable years) nodes with weights summing to 1: life, E[fLife(h)]; complex
+-- and minds, the gates weighted by fLife(h), E[fLife(h) G(h)] / E[fLife(h)]
+-- (0 when no node has life). They depend on fLife alone, so a caller holding
+-- many universes computes them once per fLife (paramsWith applies them).
+export type AgeFactors = {life: float, complex: float, minds: float}
+export pure func ageFactors(fLife: float, nodes: [(float, float)]) -> AgeFactors {
+ let wSum = foldl(\a wh. match wh {(w, h) => a + w}, 0.0, nodes);
+ let l = foldl(\a wh. match wh {(w, h) => a + w * lifeAt(fLife, h)}, 0.0, nodes);
+ let lc = foldl(\a wh. match wh {(w, h) => a + w * lifeAt(fLife, h) * complexGate(h)}, 0.0, nodes);
+ let lm = foldl(\a wh. match wh {(w, h) => a + w * lifeAt(fLife, h) * mindsGate(h)}, 0.0, nodes);
+ if not (wSum > 0.0) then {life: fLife, complex: 1.0, minds: 1.0}
+ else if not (l > 0.0) then {life: 0.0, complex: 0.0, minds: 0.0}
+ else {life: clampF(l / wSum, 0.0, 1.0), complex: clampF(lc / l, 0.0, 1.0), minds: clampF(lm / l, 0.0, 1.0)}
+}
+-- A universe's parameters with the factors applied (times and fTech unchanged).
+export pure func paramsWith(p: Params, f: AgeFactors) -> Params {
+ let c = p.fComplex * f.complex;
+ let m = p.fMinds * f.minds;
+ {p | fLife: f.life, fComplex: if c < m then m else c, fMinds: m}
+}
+-- One parameter set for a world whose habitable years are uncertain: its
+-- epoch-0 shares are the weighted mean of each node's shares (header). With no
+-- life anywhere it is fLife 0 and the complex and minds fractions 0. A single
+-- node at h >= hE returns p unchanged.
+export pure func paramsOver(p: Params, nodes: [(float, float)]) -> Params =
+ match nodes {
+  [(w, h)] => if w == 1.0 then paramsAt(p, h) else paramsWith(p, ageFactors(p.fLife, nodes)),
+  _ => paramsWith(p, ageFactors(p.fLife, nodes))
+ }
+
+-- ---- what is known of the age, as nodes -------------------------------------------
+pure func cmp(a: float, b: float) -> int = if a < b then 0 - 1 else if a > b then 1 else 0
+pure func uniq(xs: [float]) -> [float] = foldl(\acc x. match acc {[] => [x], y :: _ => if x == y then acc else x :: acc}, [], sortBy(cmp, xs))
+-- Ages at which a gate bends, for a star of this lifetime: the quadrature's panel edges.
+pure func kinks(tMS: float) -> [float] =
+ [settleYr(), settleYr() + oxygenationYr(), settleYr() + earthHabitableYr(), tMS]
+pure func edgesIn(a: float, b: float, extra: [float]) -> [float] =
+ sortBy(cmp, uniq([a, b] ++ filter(\x. x > a && x < b, extra)))
+-- 4-point Gauss-Legendre on each panel of `edges`, weight density(x) dx.
+pure func panelNodes(edges: [float], density: float -> float) -> [(float, float)] = match edges {
+ [] => [],
+ a :: rest => match rest {
+  [] => [],
+  b :: _ => {
+   let h = (b - a) / 2.0;
+   let mid = (a + b) / 2.0;
+   map(\tw. match tw {(t, w) => {let x = mid + h * t; (h * w * density(x), x)}}, gaussLegendre(4)) ++ panelNodes(rest, density)
+  }
+ }
+}
+pure func normalised(ns: [(float, float)]) -> [(float, float)] {
+ let s = foldl(\a wx. match wx {(w, x) => a + w}, 0.0, ns);
+ if s > 0.0 then map(\wx. match wx {(w, x) => (w / s, x)}, ns) else ns
+}
+pure func clampAges(ns: [(float, float)], tMS: float) -> [(float, float)] =
+ map(\wx. match wx {(w, x) => (w, clampF(x, 0.0, tMS))}, ns)
+pure func splitDensity(mean: float, lo: float, hi: float, x: float) -> float {
+ let s = if x < mean then lo else hi;
+ 2.0 / (2.5066282746310002 * (lo + hi)) * exp(0.0 - (x - mean) * (x - mean) / (2.0 * s * s))
+}
+-- (weight, age in years) nodes for an estimate at a star of this mass: the
+-- estimate's distribution with every age clamped to [0, tMS] (the same law
+-- ageQuantileYr draws from). A split normal is integrated over +/-5 sigma
+-- (renormalised), a range uniformly; panels break where a gate bends, so each
+-- piece is smooth. Weights sum to 1.
+export pure func ageNodes(e: AgeEstimate, mSun: float) -> [(float, float)] {
+ let tMS = if mSun > 0.0 then msLifetimeYr(mSun) else 1e10;
+ match e {
+  AgeNormal(mean, lo, hi) =>
+   if not (lo > 0.0 && hi > 0.0) then [(1.0, clampF(mean, 0.0, tMS))]
+   else clampAges(normalised(panelNodes(edgesIn(mean - 5.0 * lo, mean + 5.0 * hi, [0.0, mean] ++ kinks(tMS)), \x. splitDensity(mean, lo, hi, x))), tMS),
+  AgeRange(a, b) =>
+   if not (b > a) then [(1.0, clampF(a, 0.0, tMS))]
+   else clampAges(normalised(panelNodes(edgesIn(a, b, [0.0] ++ kinks(tMS)), \x. 1.0)), tMS),
+  AgeUnknown => ageNodes(AgeRange(0.0, minF(discAgeYr(), tMS)), mSun)
+ }
+}
+-- The same nodes in habitable years.
+export pure func habitableNodes(e: AgeEstimate, mSun: float) -> [(float, float)] =
+ map(\wx. match wx {(w, x) => (w, habitableYr(x, mSun))}, ageNodes(e, mSun))
+-- A world's parameters given what is known of its star's age (paramsOver).
+export pure func paramsKnowing(p: Params, e: AgeEstimate, mSun: float) -> Params =
+ paramsOver(p, habitableNodes(e, mSun))
+
+-- A star's age drawn from an estimate with one uniform in [0,1): the split
+-- normal's quantile or a uniform position in the range, clamped to [0, tMS]
+-- (the law ageNodes integrates). For a hidden true age around a published one.
+export pure func ageQuantileYr(e: AgeEstimate, mSun: float, u: float) -> float {
+ let tMS = if mSun > 0.0 then msLifetimeYr(mSun) else 1e10;
+ let v = clampF(u, 0.0, 1.0);
+ match e {
+  AgeNormal(mean, lo, hi) =>
+   if not (lo > 0.0 && hi > 0.0) then clampF(mean, 0.0, tMS)
+   else {
+    let below = lo / (lo + hi);
+    let x = if v < below then mean + lo * standardNormalQuantile(v / below * 0.5)
+     else mean + hi * standardNormalQuantile(0.5 + (v - below) / (1.0 - below) * 0.5);
+    clampF(x, 0.0, tMS)
+   },
+  AgeRange(a, b) => clampF(a + v * (b - a), 0.0, tMS),
+  AgeUnknown => clampF(v * minF(discAgeYr(), tMS), 0.0, tMS)
+ }
+}
+
+-- ---- counting ---------------------------------------------------------------------
+-- The share of a world's technological lineage chance its age leaves, averaged
+-- over age nodes: E[fLife(h) fMinds(h)] / (fLife fMinds). For a count of
+-- civilisations among many habitable-zone worlds (a selection setting's
+-- hzWorlds); it depends on fLife only through the life gate (fLife 0 gives the
+-- small-fLife limit, E[(h/hE) G]).
+export pure func lineageShare(fLife: float, nodes: [(float, float)]) -> float =
+ foldl(\a wh. match wh {(w, h) => a + w * mindsGate(h) * (if fLife > 0.0 then lifeAt(fLife, h) / fLife else lifeTime(h))}, 0.0, nodes)
+-- The same over the thin disc's ages, for a long-lived host (tMS >= discAgeYr).
+export pure func discLineageShare(fLife: float) -> float = lineageShare(fLife, habitableNodes(AgeUnknown, 1.0))

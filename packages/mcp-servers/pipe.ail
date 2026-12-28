@@ -1,0 +1,162 @@
+module sunholo/mcp_servers/pipe
+
+-- Talks to a local server: JSON lines on its stdin and stdout.
+-- AILANG starts a program with either end open, not both. So the server reads from a named pipe, and a second small
+-- process writes what we send into it. When this program ends, however it ends, the pipe closes and the server sees it.
+import std/bytes (byteAt, concatList, fromString, length as size, toString)
+import std/clock (now)
+import std/fs (readFileResult, removeFileResult)
+import std/json as Json (Json, decode, encode, getInt, getString, jint, jo, js, kv)
+import std/list (any, drop, filterMap, forEachE, length as listLength, map)
+import std/option (Option, Some, None, getOrElse)
+import std/process (ProcessHandle, cancelProcess, closeProcessStdin, execWith, spawnProcessResult, writeProcessStdin)
+import std/result (Result, Ok, Err)
+import std/sharedmem as Memory (get, put, delete)
+import std/stream (StreamSource, StreamEvent, SourceBytes, ProcessExited, asyncExecProcessStream, cancelProcessSource, selectEventsWith)
+import std/string (contains, join, split, stringToInt, trim)
+import pkg/sunholo/mcp_client/jsonrpc (McpError, TransportError, encodeInitialized, encodeInitialize, decodeInitResult, describeError, responseResult)
+import ./config (Pair)
+
+export type Line = { source: StreamSource, writer: ProcessHandle, log: string }
+
+export type Start = { command: string, args: [string], env: [Pair], cwd: string, hidden: [string], pipe: string, log: string }
+
+-- Variables come in through the pipe before anything else: arguments can be seen by every user of the machine.
+pure func script() -> string = "exec 2>\"$1\" <\"$2\"; cd \"$3\" || exit 1; unset $4; shift 4\nwhile IFS= read -r line && [ -n \"$line\" ]; do export \"$line\"; done\nexec \"$@\""
+
+func sh(script: string, args: [string]) -> Result[(), string] ! {Process} = match execWith({ cmd: "sh", args: ["-c", script, "mcp"] ++ args, env: [], clearEnv: false, cwd: "", timeoutMs: 5000 }) {
+  Ok(o) => if o.exitCode == 0 then Ok(()) else Err(trim(toString(o.stderr))),
+  Err(_) => Err("could not run sh")
+}
+
+func write(w: ProcessHandle, s: string) -> Result[(), string] ! {Process} = writeProcessStdin(w, fromString(s))
+
+-- Starts a server and greets it.
+export func start(s: Start, client: string, waitMs: int) -> Result[Line, string] ! {FS, Process, Stream, SharedMem, Clock}
+requires { waitMs > 0 }
+= if any(\p. contains(p.value, "\n") || contains(p.name, "="), s.env) then Err("a variable in `env` has a line break") else match sh("umask 077; rm -f \"$1\"; mkfifo \"$1\" && : >\"$2\"", [s.pipe, s.log]) {
+  Err(e) => Err("could not make a pipe: ${e}"),
+  Ok(_) => {
+    let source = asyncExecProcessStream("sh", ["-c", script(), "mcp", s.log, s.pipe, if s.cwd == "" then "." else s.cwd, join(" ", s.hidden), s.command] ++ s.args, "mcp", 1, 65536)
+    match spawnProcessResult("sh", ["-c", "exec cat >\"$1\"", "mcp", s.pipe]) {
+      Err(_) => {
+        let _ = cancelProcessSource(source)
+        Err("could not run sh")
+      },
+      Ok(writer) => {
+        let l = { source: source, writer: writer, log: s.log }
+        let _ = write(writer, "${join("", map(\p. "${p.name}=${p.value}\n", s.env))}\n")
+        let hello = ask(l, 0, encodeInitialize(0, client, "1"), waitMs)
+        let _ = removeFileResult(s.pipe)
+        match hello {
+          Err(e) => failed(l, describeError(e)),
+          Ok(j) => match decodeInitResult(j) {
+            Err(e) => failed(l, describeError(e)),
+            Ok(_) => match write(writer, "${encodeInitialized()}\n") { Ok(_) => Ok(l), Err(e) => failed(l, e) }
+          }
+        }
+      }
+    }
+  }
+}
+
+func failed(l: Line, why: string) -> Result[Line, string] ! {FS, Process, Stream} {
+  stop(l)
+  Err("${why}${lastWords(l.log)}")
+}
+
+-- What a server wrote to stderr last is often the reason it failed.
+func lastWords(log: string) -> string ! {FS} = match readFileResult(log) {
+  Err(_) => "",
+  Ok(t) => {
+    let ls = split(trim(t), "\n")
+    if trim(t) == "" then "" else "; it said: ${join("\n", drop(listLength(ls) - 5, ls))}"
+  }
+}
+
+type Heard = Lines([string]) | Gone(int) | Silent
+
+-- A stream handler can't keep state itself, so what it hears waits in shared memory: `n` pieces, and an exit code.
+func number(key: string) -> int ! {SharedMem} = match Memory.get(key) { Some(b) => getOrElse(stringToInt(toString(b)), 0), None => 0 }
+
+func note(e: StreamEvent) -> bool ! {SharedMem} = match e {
+  SourceBytes(_, b) => {
+    let n = number("mcp-heard")
+    Memory.put("mcp-heard-${show(n)}", b)
+    Memory.put("mcp-heard", fromString(show(n + 1)))
+    byteAt(b, size(b) - 1) != Some(10)
+  },
+  ProcessExited(_, code) => {
+    Memory.put("mcp-gone", fromString(show(code)))
+    false
+  },
+  _ => true
+}
+
+func pieces(n: int, all: int) -> [bytes] ! {SharedMem} = if n >= all then [] else {
+  let key = "mcp-heard-${show(n)}"
+  let b = Memory.get(key)
+  Memory.delete(key)
+  match b { Some(x) => x :: pieces(n + 1, all), None => pieces(n + 1, all) }
+}
+
+-- Everything up to the end of a line. A line can come in many pieces.
+func hear(l: Line, waitMs: int) -> Heard ! {Stream, SharedMem} {
+  let _ = selectEventsWith([l.source], { idleTimeoutMs: waitMs, maxDurationMs: waitMs }, note)
+  let got = pieces(0, number("mcp-heard"))
+  let gone = Memory.get("mcp-gone")
+  Memory.delete("mcp-heard")
+  Memory.delete("mcp-gone")
+  match (got, gone) {
+    ([], Some(code)) => Gone(getOrElse(stringToInt(toString(code)), 0)),
+    ([], None) => Silent,
+    _ => Lines(split(toString(concatList(got)), "\n"))
+  }
+}
+
+-- A server may ask things too. It is told that there is nobody to ask, but must not be left waiting.
+pure func reply(j: Json) -> Option[string] = match (getString(j, "method"), Json.get(j, "id")) {
+  (Some("ping"), Some(id)) => Some(encode(jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("result", jo([]))]))),
+  (Some(m), Some(id)) => Some(encode(jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("error", jo([kv("code", jint(0 - 32601)), kv("message", js("${m} is not supported"))]))]))),
+  _ => None
+}
+
+pure func isAnswer(j: Json, id: int) -> bool = getString(j, "method") == None && getInt(j, "id") == Some(id)
+
+-- Sends one request and waits for its answer. Late answers to requests that were given up are passed over.
+export func ask(l: Line, id: int, request: string, waitMs: int) -> Result[Json, McpError] ! {Process, Stream, SharedMem, Clock}
+requires { id >= 0, waitMs > 0 }
+= match write(l.writer, "${request}\n") {
+  Err(e) => Err(TransportError("the server is not running: ${e}")),
+  Ok(_) => await(l, id, now() + waitMs)
+}
+
+func await(l: Line, id: int, until: int) -> Result[Json, McpError] ! {Process, Stream, SharedMem, Clock} {
+  let left = until - now()
+  match (if left <= 0 then Silent else hear(l, left)) {
+    Silent => {
+      let _ = write(l.writer, "${encode(jo([kv("jsonrpc", js("2.0")), kv("method", js("notifications/cancelled")), kv("params", jo([kv("requestId", jint(id))]))]))}\n")
+      Err(TransportError("no answer in time"))
+    },
+    Gone(code) => Err(TransportError("the server ended with exit code ${show(code)}")),
+    Lines(ls) => {
+      let js = filterMap(\t. match decode(t) { Ok(j) => Some(j), Err(_) => None }, ls)
+      forEachE(\r. { let _ = write(l.writer, "${r}\n"); () }, filterMap(reply, js))
+      match filterMap(\j. if isAnswer(j, id) then Some(j) else None, js) {
+        j :: _ => responseResult(j, id),
+        [] => await(l, id, until)
+      }
+    }
+  }
+}
+
+-- Closes the pipe, gives the server a second to leave, then ends it.
+export func stop(l: Line) -> () ! {Process, Stream}
+requires { l.log != "" }
+{
+  closeProcessStdin(l.writer)
+  let _ = selectEventsWith([l.source], { idleTimeoutMs: 1000, maxDurationMs: 1000 }, \e. match e { ProcessExited(_, _) => false, _ => true })
+  let _ = cancelProcessSource(l.source)
+  let _ = cancelProcess(l.writer)
+  ()
+}

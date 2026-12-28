@@ -1,0 +1,389 @@
+-- Pure string distance, similarity metrics, and fuzzy matching.
+--
+-- All functions operate on Unicode code points (via std/string.chars) and
+-- require zero effects (! {}).
+-- Note: `damerauLevenshtein` implements Optimal String Alignment (restricted
+-- Damerau-Levenshtein distance), where no substring is edited more than once.
+
+module sunholo/text_metrics/metrics
+
+import std/list (length as listLen, nthOr, reverse as listRev, take)
+import std/math (intToFloat, maxInt, minInt)
+import std/option (Option, Some, None)
+import std/set as S
+import std/string (chars, join)
+
+pure func min3(a: int, b: int, c: int) -> int ! {}
+ensures { result <= a, result <= b, result <= c }
+{
+  minInt(minInt(a, b), c)
+}
+
+pure func clampFloat(x: float, lo: float, hi: float) -> float ! {}
+requires { lo <= hi }
+ensures { result >= lo, result <= hi }
+{
+  if x < lo then lo
+  else if x > hi then hi
+  else x
+}
+
+pure func rangeIntsRev(cur: int, n: int, acc: [int]) -> [int] ! {} =
+  if cur > n then acc
+  else rangeIntsRev(cur + 1, n, cur :: acc)
+
+-- Build next DP row for Levenshtein distance
+pure func levStepRow(
+  ca: string,
+  bChars: [string],
+  prevRow: [int],
+  j: int,
+  n: int,
+  left: int,
+  accRev: [int]
+) -> [int] ! {} =
+  if j > n then listRev(accRev)
+  else {
+    let cb = nthOr(bChars, j - 1, "");
+    let cost = if ca == cb then 0 else 1;
+    let diag = nthOr(prevRow, j - 1, 0) + cost;
+    let up = nthOr(prevRow, j, 0) + 1;
+    let del = left + 1;
+    let cur = min3(up, del, diag);
+    levStepRow(ca, bChars, prevRow, j + 1, n, cur, cur :: accRev)
+  }
+
+pure func levOuter(
+  aChars: [string],
+  bChars: [string],
+  i: int,
+  m: int,
+  n: int,
+  prevRow: [int]
+) -> int ! {} =
+  if i > m then nthOr(prevRow, n, 0)
+  else {
+    let ca = nthOr(aChars, i - 1, "");
+    let row = levStepRow(ca, bChars, prevRow, 1, n, i, [i]);
+    levOuter(aChars, bChars, i + 1, m, n, row)
+  }
+
+-- Compute Levenshtein edit distance (insert, delete, substitute = cost 1)
+export pure func levenshtein(a: string, b: string) -> int ! {}
+ensures { result >= 0 }
+{
+  if a == b then 0
+  else {
+    let aChars = chars(a);
+    let bChars = chars(b);
+    let m = listLen(aChars);
+    let n = listLen(bChars);
+    if m == 0 then n
+    else if n == 0 then m
+    else levOuter(aChars, bChars, 1, m, n, listRev(rangeIntsRev(0, n, [])))
+  }
+}
+
+-- Normalized Levenshtein similarity in [0.0, 1.0] (1.0 when strings match or both empty)
+export pure func normalizedLevenshtein(a: string, b: string) -> float ! {}
+ensures { result >= 0.0, result <= 1.0 }
+{
+  if a == b then 1.0
+  else {
+    let m = listLen(chars(a));
+    let n = listLen(chars(b));
+    let denom = maxInt(m, n);
+    if denom == 0 then 1.0
+    else clampFloat(1.0 - intToFloat(levenshtein(a, b)) / intToFloat(denom), 0.0, 1.0)
+  }
+}
+
+-- Build next DP row for Optimal String Alignment (restricted Damerau-Levenshtein)
+pure func osaStepRow(
+  ca: string,
+  prevCa: string,
+  bChars: [string],
+  prevPrevRow: [int],
+  prevRow: [int],
+  i: int,
+  j: int,
+  n: int,
+  left: int,
+  accRev: [int]
+) -> [int] ! {} =
+  if j > n then listRev(accRev)
+  else {
+    let cb = nthOr(bChars, j - 1, "");
+    let cost = if ca == cb then 0 else 1;
+    let base = min3(
+      nthOr(prevRow, j, 0) + 1,
+      left + 1,
+      nthOr(prevRow, j - 1, 0) + cost
+    );
+    let cur =
+      if i > 1 && j > 1 && ca == nthOr(bChars, j - 2, "") && prevCa == cb then
+        minInt(base, nthOr(prevPrevRow, j - 2, 0) + 1)
+      else base;
+    osaStepRow(ca, prevCa, bChars, prevPrevRow, prevRow, i, j + 1, n, cur, cur :: accRev)
+  }
+
+pure func osaOuter(
+  aChars: [string],
+  bChars: [string],
+  i: int,
+  m: int,
+  n: int,
+  prevPrevRow: [int],
+  prevRow: [int]
+) -> int ! {} =
+  if i > m then nthOr(prevRow, n, 0)
+  else {
+    let ca = nthOr(aChars, i - 1, "");
+    let prevCa = if i > 1 then nthOr(aChars, i - 2, "") else "";
+    let row = osaStepRow(ca, prevCa, bChars, prevPrevRow, prevRow, i, 1, n, i, [i]);
+    osaOuter(aChars, bChars, i + 1, m, n, prevRow, row)
+  }
+
+-- Compute Optimal String Alignment (restricted Damerau-Levenshtein) distance.
+-- Treats adjacent transpositions as a single edit (cost 1).
+export pure func damerauLevenshtein(a: string, b: string) -> int ! {}
+ensures { result >= 0 }
+{
+  if a == b then 0
+  else {
+    let aChars = chars(a);
+    let bChars = chars(b);
+    let m = listLen(aChars);
+    let n = listLen(bChars);
+    if m == 0 then n
+    else if n == 0 then m
+    else {
+      let row0 = listRev(rangeIntsRev(0, n, []));
+      osaOuter(aChars, bChars, 1, m, n, row0, row0)
+    }
+  }
+}
+
+pure func hammingRec(aChars: [string], bChars: [string], acc: int) -> int ! {} =
+  match aChars {
+    [] => acc,
+    ca :: ar =>
+      match bChars {
+        [] => acc,
+        cb :: br => hammingRec(ar, br, if ca == cb then acc else acc + 1)
+      }
+  }
+
+-- Hamming distance between equal-length strings (None if lengths differ)
+export pure func hamming(a: string, b: string) -> Option[int] ! {}
+ensures { match result { Some(d) => d >= 0, None => true } }
+{
+  let aChars = chars(a);
+  let bChars = chars(b);
+  if listLen(aChars) != listLen(bChars) then None
+  else Some(hammingRec(aChars, bChars, 0))
+}
+
+-- Find first unmatched character in bChars[j..end) equal to ch
+pure func findJaroMatch(ch: string, bChars: [string], matchedB: S.Set[int], j: int, endIdx: int) -> Option[int] ! {} =
+  if j > endIdx then None
+  else if not S.member(matchedB, j) && nthOr(bChars, j, "") == ch then Some(j)
+  else findJaroMatch(ch, bChars, matchedB, j + 1, endIdx)
+
+pure func collectJaroMatches(
+  aChars: [string],
+  bChars: [string],
+  i: int,
+  len1: int,
+  len2: int,
+  matchDist: int,
+  matchedA: S.Set[int],
+  matchedB: S.Set[int],
+  count: int
+) -> (S.Set[int], S.Set[int], int) ! {} =
+  if i >= len1 then (matchedA, matchedB, count)
+  else {
+    let startIdx = maxInt(0, i - matchDist);
+    let endIdx = minInt(len2 - 1, i + matchDist);
+    let ch = nthOr(aChars, i, "");
+    match findJaroMatch(ch, bChars, matchedB, startIdx, endIdx) {
+      Some(j) =>
+        collectJaroMatches(
+          aChars, bChars, i + 1, len1, len2, matchDist,
+          S.insert(matchedA, i), S.insert(matchedB, j), count + 1
+        ),
+      None =>
+        collectJaroMatches(aChars, bChars, i + 1, len1, len2, matchDist, matchedA, matchedB, count)
+    }
+  }
+
+pure func nextMatchedIndex(s: S.Set[int], k: int, limit: int) -> int ! {} =
+  if k >= limit then limit
+  else if S.member(s, k) then k
+  else nextMatchedIndex(s, k + 1, limit)
+
+pure func countTranspositions(
+  aChars: [string],
+  bChars: [string],
+  i: int,
+  k: int,
+  len1: int,
+  len2: int,
+  matchedA: S.Set[int],
+  matchedB: S.Set[int],
+  acc: int
+) -> int ! {} =
+  if i >= len1 then acc
+  else if not S.member(matchedA, i) then
+    countTranspositions(aChars, bChars, i + 1, k, len1, len2, matchedA, matchedB, acc)
+  else {
+    let kNext = nextMatchedIndex(matchedB, k, len2);
+    let bump = if nthOr(aChars, i, "") != nthOr(bChars, kNext, "") then 1 else 0;
+    countTranspositions(aChars, bChars, i + 1, kNext + 1, len1, len2, matchedA, matchedB, acc + bump)
+  }
+
+-- Jaro similarity in [0.0, 1.0]
+export pure func jaro(a: string, b: string) -> float ! {}
+ensures { result >= 0.0, result <= 1.0 }
+{
+  if a == b then 1.0
+  else {
+    let aChars = chars(a);
+    let bChars = chars(b);
+    let len1 = listLen(aChars);
+    let len2 = listLen(bChars);
+    if len1 == 0 || len2 == 0 then 0.0
+    else {
+      let matchDist = maxInt(0, maxInt(len1, len2) / 2 - 1);
+      let (matchedA, matchedB, m) = collectJaroMatches(aChars, bChars, 0, len1, len2, matchDist, S.empty(), S.empty(), 0);
+      if m == 0 then 0.0
+      else {
+        let halfTrans = intToFloat(countTranspositions(aChars, bChars, 0, 0, len1, len2, matchedA, matchedB, 0)) / 2.0;
+        let mf = intToFloat(m);
+        clampFloat((mf / intToFloat(len1) + mf / intToFloat(len2) + (mf - halfTrans) / mf) / 3.0, 0.0, 1.0)
+      }
+    }
+  }
+}
+
+pure func commonPrefixLen(aChars: [string], bChars: [string], i: int, maxLen: int) -> int ! {} =
+  if i >= maxLen then maxLen
+  else if nthOr(aChars, i, "") == nthOr(bChars, i, "") then
+    commonPrefixLen(aChars, bChars, i + 1, maxLen)
+  else i
+
+-- Jaro-Winkler similarity with configurable prefix scaling weight p (typically 0.1, in [0.0, 0.25])
+export pure func jaroWinklerWith(a: string, b: string, prefixScale: float) -> float ! {}
+requires { prefixScale >= 0.0, prefixScale <= 0.25 }
+ensures { result >= 0.0, result <= 1.0 }
+{
+  let j = jaro(a, b);
+  let aChars = chars(a);
+  let bChars = chars(b);
+  let maxP = minInt(4, minInt(listLen(aChars), listLen(bChars)));
+  let p = commonPrefixLen(aChars, bChars, 0, maxP);
+  clampFloat(j + intToFloat(p) * prefixScale * (1.0 - j), 0.0, 1.0)
+}
+
+-- Standard Jaro-Winkler similarity (prefixScale = 0.1, max prefix length = 4)
+export pure func jaroWinkler(a: string, b: string) -> float ! {}
+ensures { result >= 0.0, result <= 1.0 }
+{
+  jaroWinklerWith(a, b, 0.1)
+}
+
+pure func sliceChars(xs: [string], start: int, count: int, accRev: [string]) -> string ! {} =
+  if count <= 0 then join("", listRev(accRev))
+  else sliceChars(xs, start + 1, count - 1, nthOr(xs, start, "") :: accRev)
+
+pure func buildNgramSet(xs: [string], n: int, i: int, total: int, acc: S.Set[string]) -> S.Set[string] ! {} =
+  if i + n > total then acc
+  else buildNgramSet(xs, n, i + 1, total, S.insert(acc, sliceChars(xs, i, n, [])))
+
+pure func ngramSets(a: string, b: string, n: int) -> (S.Set[string], S.Set[string]) ! {} =
+  if n <= 0 then (S.empty(), S.empty())
+  else {
+    let aChars = chars(a);
+    let bChars = chars(b);
+    (
+      buildNgramSet(aChars, n, 0, listLen(aChars), S.empty()),
+      buildNgramSet(bChars, n, 0, listLen(bChars), S.empty())
+    )
+  }
+
+pure func setIntersectionSize(sa: S.Set[string], sb: S.Set[string], keys: [string], acc: int) -> int ! {} =
+  match keys {
+    [] => acc,
+    k :: rest =>
+      setIntersectionSize(sa, sb, rest, if S.member(sb, k) then acc + 1 else acc)
+  }
+
+-- Character n-gram Jaccard similarity in [0.0, 1.0]
+export pure func ngramJaccard(a: string, b: string, n: int) -> float ! {}
+ensures { result >= 0.0, result <= 1.0 }
+{
+  if a == b then 1.0
+  else {
+    let (sa, sb) = ngramSets(a, b, n);
+    let sizeA = S.size(sa);
+    let sizeB = S.size(sb);
+    if sizeA == 0 && sizeB == 0 then 0.0
+    else {
+      let inter = setIntersectionSize(sa, sb, S.toList(sa), 0);
+      let unionSize = sizeA + sizeB - inter;
+      clampFloat(intToFloat(inter) / intToFloat(unionSize), 0.0, 1.0)
+    }
+  }
+}
+
+-- Sorensen-Dice coefficient over character n-grams in [0.0, 1.0]
+export pure func diceCoefficient(a: string, b: string, n: int) -> float ! {}
+ensures { result >= 0.0, result <= 1.0 }
+{
+  if a == b then 1.0
+  else {
+    let (sa, sb) = ngramSets(a, b, n);
+    let sizeA = S.size(sa);
+    let sizeB = S.size(sb);
+    if sizeA + sizeB == 0 then 0.0
+    else {
+      let inter = setIntersectionSize(sa, sb, S.toList(sa), 0);
+      clampFloat(2.0 * intToFloat(inter) / intToFloat(sizeA + sizeB), 0.0, 1.0)
+    }
+  }
+}
+
+pure func comesBefore(a: (string, float), b: (string, float)) -> bool ! {} = {
+  let (sa, xa) = a;
+  let (sb, xb) = b;
+  xa > xb || (xa == xb && sa <= sb)
+}
+
+pure func insertRanked(item: (string, float), sorted: [(string, float)]) -> [(string, float)] ! {} =
+  match sorted {
+    [] => [item],
+    head :: tail =>
+      if comesBefore(item, head) then item :: sorted
+      else head :: insertRanked(item, tail)
+  }
+
+pure func scoreAndSort(query: string, candidates: [string], acc: [(string, float)]) -> [(string, float)] ! {} =
+  match candidates {
+    [] => acc,
+    c :: rest => scoreAndSort(query, rest, insertRanked((c, jaroWinkler(query, c)), acc))
+  }
+
+-- Rank candidates descending by Jaro-Winkler similarity (ties broken ascending by text)
+export pure func fuzzyRank(query: string, candidates: [string]) -> [(string, float)] ! {}
+ensures { listLen(result) == listLen(candidates) }
+{
+  scoreAndSort(query, candidates, [])
+}
+
+-- Return top k candidates ranked by Jaro-Winkler similarity
+export pure func fuzzyTopK(query: string, candidates: [string], k: int) -> [(string, float)] ! {}
+ensures { listLen(result) <= listLen(candidates) }
+{
+  if k <= 0 then []
+  else take(k, fuzzyRank(query, candidates))
+}

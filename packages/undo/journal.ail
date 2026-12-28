@@ -1,0 +1,139 @@
+module sunholo/undo/journal
+
+-- What was changed for which message, as a list of lines that only grows. Pure.
+import std/json (Json, decode, encode, getArray, getBool, getString, jb, ja, jo, js, kv)
+import std/list (any, filter, filterMap, foldl, length as listLength, map, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains, join, length, split, startsWith, substring)
+
+-- One file as it was. `copy` names the kept content, if the file was there. `after` marks the content the
+-- harness left, or is empty if that is not known.
+export type Saved = { path: string, copy: string, there: bool, after: string } deriving (Eq)
+
+-- The files changed for one message, oldest first. `label` is the start of the message.
+export type Turn = { label: string, files: [Saved] } deriving (Eq)
+
+-- Both are newest first.
+export type Journal = { turns: [Turn], undone: [Turn] } deriving (Eq)
+
+export type Line = Begin(string) | Keep(Saved) | After(string, string) | Same(string) | Undo([Saved]) | Redo([Saved])
+
+-- What happened to one file. `since` is true if something else had changed it after the harness did.
+export type Did = { path: string, removed: bool, since: bool, failed: string }
+export type Report = { label: string, files: [Did], redo: bool }
+
+pure func empty() -> Journal = { turns: [], undone: [] }
+
+pure func onTop(j: Journal, f: [Saved] -> [Saved]) -> Journal = match j.turns {
+  [] => { j | turns: [{ label: "", files: f([]) }] },
+  t :: rest => { j | turns: { t | files: f(t.files) } :: rest }
+}
+
+pure func changed(turns: [Turn]) -> [Turn] = match turns {
+  t :: rest => if listLength(t.files) == 0 then changed(rest) else turns,
+  [] => []
+}
+
+-- The next one to undo or redo.
+export pure func top(turns: [Turn]) -> Option[Turn] ! {}
+ensures { match result { Some(t) => listLength(t.files) > 0, None => true } }
+= match changed(turns) { t :: _ => Some(t), [] => None }
+
+pure func move(from: [Turn], to: [Turn], files: [Saved]) -> ([Turn], [Turn]) = match changed(from) {
+  t :: rest => (rest, { label: t.label, files: files } :: to),
+  [] => ([], to)
+}
+
+export pure func holds(files: [Saved], path: string) -> bool ! {}
+ensures { not result || listLength(files) > 0 }
+= any(\f. f.path == path, files)
+
+export pure func step(j: Journal, l: Line) -> Journal ! {}
+ensures { listLength(result.turns) <= listLength(j.turns) + 1, listLength(result.undone) <= listLength(j.undone) + 1 }
+= match l {
+  Begin(label) => { j | turns: { label: label, files: [] } :: j.turns },
+  -- The first copy in a turn is the one to go back to. A new change ends what could be redone.
+  Keep(s) => { onTop(j, \fs. if holds(fs, s.path) then fs else fs ++ [s]) | undone: [] },
+  After(path, mark) => onTop(j, \fs. map(\f. if f.path == path then { f | after: mark } else f, fs)),
+  Same(path) => onTop(j, \fs. filter(\f. f.path != path, fs)),
+  Undo(files) => { let (turns, undone) = move(j.turns, j.undone, files); { turns: turns, undone: undone } },
+  Redo(files) => { let (undone, turns) = move(j.undone, j.turns, files); { turns: turns, undone: undone } }
+}
+
+-- ---- One line of JSON for each ----
+
+pure func saved(s: Saved) -> Json = jo([kv("path", js(s.path)), kv("copy", js(s.copy)), kv("there", jb(s.there)), kv("after", js(s.after))])
+
+export pure func write(l: Line) -> string ! {}
+ensures { not contains(result, "\n") }
+= encode(jo(match l {
+  Begin(label) => [kv("begin", js(label))],
+  Keep(s) => [kv("keep", ja([saved(s)]))],
+  After(path, mark) => [kv("after", js(path)), kv("mark", js(mark))],
+  Same(path) => [kv("same", js(path))],
+  Undo(files) => [kv("undo", ja(map(saved, files)))],
+  Redo(files) => [kv("redo", ja(map(saved, files)))]
+}))
+
+pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+pure func savedOf(j: Json) -> Option[Saved] = match (getString(j, "path"), getBool(j, "there")) {
+  (Some(p), Some(there)) => Some({ path: p, copy: text(j, "copy"), there: there, after: text(j, "after") }),
+  _ => None
+}
+
+pure func listed(j: Json, key: string) -> Option[[Saved]] = match getArray(j, key) { Some(xs) => Some(filterMap(savedOf, xs)), None => None }
+
+-- None for a line that can't be read: a stopped run may leave a broken one.
+export pure func read(line: string) -> Option[Line] ! {}
+ensures { match result { Some(_) => line != "", None => true } }
+= match decode(line) {
+  Err(_) => None,
+  Ok(j) => match (getString(j, "begin"), listed(j, "keep"), getString(j, "after"), getString(j, "same")) {
+    (Some(label), _, _, _) => Some(Begin(label)),
+    (_, Some(s :: _), _, _) => Some(Keep(s)),
+    (_, _, Some(path), _) => Some(After(path, text(j, "mark"))),
+    (_, _, _, Some(path)) => Some(Same(path)),
+    _ => match (listed(j, "undo"), listed(j, "redo")) { (Some(fs), _) => Some(Undo(fs)), (_, Some(fs)) => Some(Redo(fs)), _ => None }
+  }
+}
+
+export pure func parse(whole: string) -> Journal ! {}
+ensures { whole != "" || listLength(result.turns) + listLength(result.undone) == 0 }
+= foldl(step, empty(), filterMap(read, split(whole, "\n")))
+
+-- ---- Paths and words ----
+
+-- One name for each file, so that a, ./a and b/../a are the same one. Links are not followed.
+export pure func absolute(cwd: string, path: string) -> string ! {}
+ensures { startsWith(result, "/") }
+tests [(("/w", "a"), "/w/a"), (("/w", "./b/../a"), "/w/a"), (("/w", "/x//y"), "/x/y"), (("/w", "../../../a"), "/a")] {
+  let parts = split(if startsWith(path, "/") then path else "${cwd}/${path}", "/")
+  "/${join("/", reverse(foldl(\out p. if p == "" || p == "." then out else if p == ".." then (match out { _ :: up => up, [] => [] }) else p :: out, [], parts)))}"
+}
+
+-- The start of a message, on one line.
+export pure func labelOf(message: string) -> string ! {}
+ensures { length(result) <= 63 }
+tests [("fix it\nplease", "fix it"), ("", "")] {
+  let l = match split(message, "\n") { l :: _ => l, [] => "" }
+  if length(l) > 60 then "${substring(l, 0, 60)}..." else l
+}
+
+pure func name(cwd: string, path: string) -> string = if startsWith(path, "${cwd}/") then substring(path, length(cwd) + 1, length(path)) else path
+
+pure func rowFor(cwd: string, r: Report, d: Did) -> string {
+  let what = if d.failed != "" then "could not change ${name(cwd, d.path)}: ${d.failed}" else if d.removed then "removed ${name(cwd, d.path)}" else "put back ${name(cwd, d.path)}"
+  if d.since && d.failed == "" then "${what}; it had changed since, and ${if r.redo then "/undo" else "/redo"} brings that back" else what
+}
+
+-- For the person, one row for each file.
+export pure func rows(cwd: string, r: Report) -> [string] ! {}
+ensures { listLength(result) == listLength(r.files) + 1 }
+= "${if r.redo then "did again" else "took back"} the changes for \"${r.label}\"" :: map(\d. rowFor(cwd, r, d), r.files)
+
+-- For the model, which would otherwise believe its changes still stand. Send it with the person's next message.
+export pure func news(cwd: string, r: Report) -> string ! {}
+ensures { result != "" }
+= "The person ${if r.redo then "brought back" else "took back"} the file changes made for their message \"${r.label}\". These files are different now, so read them again before you rely on them: ${join(", ", map(\d. name(cwd, d.path), filter(\d. d.failed == "", r.files)))}. Don't make the changes again unless asked. Anything done by commands was left as it is."

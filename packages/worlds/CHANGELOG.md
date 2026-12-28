@@ -1,5 +1,205 @@
 # Changelog
 
+## 0.7.0
+
+Keyed upheaval stream and unrest thinning in module `history` (Stapledon's Voyage
+ledger D-208, LL-5, OQ-S4, SD-14). Additive: every 0.6.0 export keeps its
+signature and returns the same bits (`unchanged_probe_test` and `_smoke`
+unchanged; `sunholo/celestial` remains 0.7.1).
+
+Additions to module `history` (7 types, 23 pure functions, no RNG or I/O):
+
+- **Record and types:** `UpheavalKind` (`Disaster | Revolution | Schism | Coup |
+  Strike`), `Origin` (`BaseStream | UnrestStream | Injected`), `Upheaval = { t,
+  kind, hPpm, origin }`, `Candidate = { t, kind, hPpm, keepPpm }`, `Draw`
+  (`CountDraw | PositionDraw | KindDraw | KeepDraw`), `Endpoint` (`Start | End`),
+  and `StreamError`. The package draws `Disaster` (`disasterHitPpm` = 300,000,
+  D-198) and `Revolution` (`revolutionHitPpm` = 500,000, D-198) with a 50/50
+  split (`revolutionShare` = 0.5, Design, OQ-U1); the caller injects `Schism`,
+  `Coup` and `Strike` via `injected(t, kind, hPpm)`.
+- **Constants:** `upheavalCellYr` = 128.0 yr, `upheavalCap` = 64, `upheavalGrid`
+  = 1,048,576 (2^20 grid points per cell, 2^-13 yr ≈ 1.07 h step),
+  `upheavalDomainYr` = 2^40 = 1,099,511,627,776.0 yr, `maxUpheavalSpanYr` =
+  2^19 = 524,288.0 yr (at most 4,097 cells per call), `maxUpheavalRatePerYr` =
+  0.03125 (1/32 yr^-1), `referenceUpheavalRatePerYr` = 0.005 (1/200 yr^-1, Earth
+  Design rate, OQ-S4), `unrestFactor` = 3 (SD-14), `unrestScale` = 1,000,000 ppm,
+  `revolutionShare` = 0.5 (Design), `disasterHitPpm` = 300,000,
+  `revolutionHitPpm` = 500,000.
+- **Cap and tail probabilities:** Each 128-year cell draws a Poisson count capped
+  at K = 64 (`λ = (f × rate) × 128.0`). Tail probabilities `P(N >= 65)` across
+  the four regimes:
+  - Earth base (1/200 yr, λ = 0.64): `1.6 × 10^-104`
+  - Earth candidates (3/200 yr, λ = 1.92): `4.8 × 10^-74`
+  - Base at cap rate (1/32 yr, λ = 4): `3.2 × 10^-54`
+  - Candidates at cap rate (3/32 yr, λ = 12): `1.3 × 10^-26`
+- **Source contract:** Callers pass a pure uniform source `u: (int) -> float`
+  returning values in `[0, 1)` for every integer index, negative cells included.
+  Fixed per-cell indices: `256c` count, `256c + k` position (`k = 1..64`),
+  `256c + 64 + k` kind, `256c + 128 + k` keep (candidates only), and
+  `256c + 193 .. 256c + 255` reserved and never read. Event times
+  `t = (c × 2^20 + q) / 2^13` are exact float64 grid points in `[128c, 128(c+1))`
+  for every cell `-2^33 <= c <= 2^33 - 1`.
+- **Streams, clipping and thinning:** `upheavalStream(u, ratePerYr, t0, t1)`
+  produces the base stream; `mindSpan(h)` and `upheavalsIn(h, u, ratePerYr, t0,
+  t1)` clip to a history's technological span `[techT, endT)` (Design, OQ-U3)
+  after validating the caller's window. `unrestCandidates(u, ratePerYr, t0, t1)`
+  draws candidates at `3 × rate` with `keepPpm = min(floor(u_keep × 10^6),
+  999,999)`; `keeps(c, unrestPpm)` retains iff `keepPpm < U` for `U` in
+  `[0, 10^6]` (`U = 0` preserves the base stream bit-for-bit; `U = 10^6` keeps
+  all candidates for 4× total rate); `keptUpheaval(c)` converts to `UnrestStream`;
+  `upheavalsWithUnrest(u, uUnrest, ratePerYr, unrestAt, t0, t1)` merges base and
+  kept candidates (`BaseStream` before `UnrestStream` on equal `t`).
+  `mergeUpheavals`, `mergeStreams` and `appendStreams` combine lists and results
+  (stable left-first on ties; first `Err` left-before-right).
+- **Errors (`StreamError`):** Every stream producer returns
+  `Result[_, StreamError]` with six causes: `InvalidUniform(cell, index, draw)`,
+  `NonFiniteEndpoint(Start | End)`, `ReversedWindow(t0, t1)`, `BadRate`,
+  `OversizedWindow(span)` and `BadUnrest(t, unrestPpm)`. `Ok([])` means no event
+  in a valid window (or a barren history / empty clipped intersection) and never
+  masks a fault; consumers must propagate `Err`.
+- **Long-span split:** Any clamped span above `maxUpheavalSpanYr()` (524,288 yr)
+  returns `Err(OversizedWindow(span))` rather than truncating. Longer spans are
+  evaluated as consecutive half-open windows `[t0, t0 + 2^19)`,
+  `[t0 + 2^19, t0 + 2^20)`, ... joined with `appendStreams`, exact under the
+  half-open window concatenation law.
+
+## 0.6.0
+
+A star's age gates the stages of life on its worlds (Stapledon's Voyage ledger
+D-193: "star age is a big factor"). Additive: every 0.5.0 export returns the
+same bits (`baseline` gains `standardNormalQuantile`, the same Acklam
+approximation `quantileOf` already used). A world at Earth's age or older keeps
+every 0.5.0 number exactly.
+
+New module `age`:
+
+- `msLifetimeYr(mSun)`: main-sequence lifetime from stellar models, Rushby,
+  Claire, Osborn & Watson 2013 (Astrobiology 13, 833) Table 3, log-log between
+  its knots (0.2 to 1.2 suns; 10.9 Gyr for the Sun), the end segment's power law
+  beyond them (Design above 1.2 suns). The textbook 10 Gyr M^-2.5 (Waltham 2017
+  eq. 14, "order-of-magnitude") is 27 % short at 0.8 suns.
+- `habitableYr(age, mSun)`: years of a habitable surface, min(age, tMS) less
+  `settleYr()` 0.163 Gyr (the Sun's 4,567.3 Myr, Connelly et al. 2012, less
+  Earth's oldest liquid water, 4,404 Myr, Wilde et al. 2001).
+- The gates, read against Earth's 4.404 Gyr (`earthHabitableYr`):
+  - life: Sandberg, Drexler & Ord 2018's rate model with its own time scaled,
+    1 - (1 - fLife)^(h/hE) (`lifeAt`); fast abiogenesis is plausible (Kipping
+    2020: a rapid rate is at least 2.8 times more likely);
+  - complex life and minds: the hard-steps law (Carter 1983; Watson 2008,
+    best guess n = 4; Snyder-Beattie et al. 2021, four transitions), cumulative
+    ((h - d)/(hE - d))^n after the oxygenation delay d = 1.974 Gyr (Earth's water
+    to the Great Oxidation's onset, 2.43 Ga: Gumsley et al. 2017; Bekker et al.
+    2004), n = 2 to complex life and 3 to minds (`complexGate`, `mindsGate`).
+    Complex life needs oxygen (Catling et al. 2005: oxygenation "could preclude
+    complex life on Earth-like planets orbiting short-lived stars").
+  - Capped at Earth's time: an older world is not credited with more (Design,
+    between the hard-steps law and Mills et al. 2025's "no hard steps").
+- `paramsAt(p, h)`: a world's own parameters; times and fTech unchanged, so
+  `history`, `epoch_statistics` and `propagate` take it as they are.
+- `AgeEstimate` (`AgeNormal(mean, below, above)`, `AgeRange(lo, hi)`,
+  `AgeUnknown`: the thin disc's ages, uniform over 10 Gyr), `ageNodes`,
+  `habitableNodes`, `paramsOver(p, nodes)` and `paramsKnowing(p, estimate, mSun)`:
+  a world whose age is uncertain as one parameter set whose epoch-0 shares are
+  exactly the mixture's (`stateShares` is linear in fLife, fLife fComplex and
+  fLife fMinds). `ageFactors(fLife, nodes)` and `paramsWith(p, factors)` are the
+  same split in two: the factors depend on fLife alone, so a caller holding
+  1,080 universes computes them once per life node. `ageQuantileYr(estimate,
+  mSun, u)` draws a hidden true age.
+- `propagate.complexEmergenceRate(p)`: the Complex -> PreTech hazard
+  `mixtureGroups` already used, exported for callers that prepare groups.
+- `lineageShare(fLife, nodes)`, `discLineageShare(fLife)`: the share of a
+  technological lineage's chance a population's ages leave, for a selection
+  setting's count. Over the thin disc: 0.597 (fLife to 0) to 0.604 (fLife 1).
+
+Check values (`age_test`, 14 tests): the Sun keeps every baseline fraction bit
+for bit; a 0.3 Gyr star has no complex life and no minds, and life at 3.1 %
+(fLife 0.632 at baseline); an F star of 1.6 suns near the end of its 2.6 Gyr
+main sequence has complex life at 3.6 % and minds at 0.7 % of the baseline's,
+and none before 2.1 Gyr; a 2-sun star never; nesting holds; life is the rate
+model with the time scaled; the mixture's shares equal `stateShares` of
+`paramsOver` to 1e-12; a young star turns the sampler's complex world microbial
+with the same uniforms; the factors reproduce `paramsOver`; the exported rate
+is `mixtureGroups`' for one universe.
+
+## 0.5.0
+
+A mixture's prediction, prepared once and cheap for every world. Additive;
+0.4.0 outputs unchanged (`priorNodes` returns the same 1,080 nodes byte for
+byte, now three times faster: the minds-tech-lifetime draws are made once and
+shared by every life node, and the node list is no longer built by repeated
+appends).
+
+`propagate` gains `MixtureGroup`, `mixtureGroups(parts)` and
+`propagateGroups(groups, evidence, years)`. The parts of a mixture that share
+their times (lifetime, window, trace persistence) share every kernel row but
+the one from Complex, which is affine in the emergence rate; so they collapse
+to their summed belief mass and the Complex-weighted mean rate. Reweighting
+every part by a per-state likelihood (Bayes inside each universe) multiplies
+each group's mass by it, state by state, so one prepared set of groups (six for
+the default grid) predicts any world from its evidence. Tested equal to
+`propagateMixture` over all 1,080 default universes to 1e-12 per state, with
+and without evidence, at 0, 37, 512.5 and 2e5 years. A world's prediction
+costs six row sets instead of 1,080 propagations.
+
+## 0.4.0
+
+The literature's uncertainty as a set of universes, learning from what is seen,
+and prediction across many universes at once. Additive: every 0.3.1 export
+returns the same bits (baseline's life quantile now calls the newly exported
+`lifeOfDex` with the same operations; `unchanged_probe_test` and every 0.3.1
+test pass unchanged). For a ship (or any reasoner) that must not know which
+universe it is in: its chances start from the priors, not from one draw.
+
+New module `ensemble`:
+
+- `priorNodes(baseline, grid)`: the four dialled priors (the abiogenesis rate
+  model for life; log-uniform minds, tech, lifetime) as a fixed, weighted set
+  of universes, the same for every caller and seed. Minds, tech and lifetime are
+  Gauss-Legendre in the prior quantile (minds split at the kink where complex
+  life saturates); life is Gauss-Legendre in log10(lambda V t) on panels
+  weighted by the Normal density, with one node per tail at the tail's median
+  quantile. Every node is a `selection.drawParams` draw with the node's fLife.
+  `defaultGrid()` is 1,080 universes; `finerGrid` halves every life panel and
+  doubles every count. `gaussLegendre(n)` (Newton on P_n, checked against the
+  published 16-point table to 1e-15) and `normalMass` are exported.
+- `reweigh(nodes, logLik)`: Bayes over the universes, scaled so thousands of
+  observations cannot underflow; `-inf` (impossible) removes a node.
+  `BadLikelihood`, `NoWeightLeft`.
+- `meanOver`, `mixVectors`: expectations and the predictive law over nodes.
+
+`epoch_statistics.stateShares(params)`: the eight states' shares at epoch 0
+(the prior a ship holds about a world it knows nothing about, in one universe).
+It is the formula the Stapledon game carried as `evidence.priorOf`, moved here
+so the package is its one copy.
+
+`propagate.propagateEach(parts, years)` is `propagateExact` on every
+(belief, params) part, bit for bit (tested on all 1,080 default universes at
+0, 37, 512.5 and 2e5 years), computing the rows that depend only on the times
+once per distinct lifetime; `propagateMixture(parts, years)` is their weighted
+mean: the prediction of a belief held across many universes.
+
+Measured (default grid, 1,080 universes; finer grid, 29,376):
+
+| Quantity | default | finer | closed form |
+|---|---|---|---|
+| E[fLife] | 0.50196 | 0.50200 | 0.5020 |
+| E[fMinds] | 0.14458 | 0.14462 | 0.1446 |
+| E[fTech] | 0.21442 | 0.21498 | 0.2150 |
+| E[lifetime] yr | 7.2362e6 | 7.2382e6 | 7.238e6 |
+| predictive sterile | 0.49790 | 0.49800 | |
+| predictive microbial | 0.26296 | 0.26272 | |
+| predictive complex | 0.23717 | 0.23731 | |
+| predictive technological | 2.2526e-5 (1 in 44,393) | 2.2594e-5 (1 in 44,260) | |
+| P(no technological world now among 4e10 habitable-zone worlds) | 0.4900 | 0.4888 | |
+
+The last row is this baseline's version of Sandberg, Drexler & Ord's headline
+(arXiv:1806.02404, s3.2: P(N < 1) = 52 % in the Milky Way with lifetimes to
+1e10 yr and uncertain astrophysics; this baseline caps lifetime at 1e8 and fixes
+the astrophysics). Learning, as tested: one world found living lifts the
+chance of life at the next from 0.50 to 0.993; twenty found sterile drop it to
+3e-4; one found technological lifts the chance of minds at another from
+2.25e-5 to 2.3e-3, with the mean lifetime from 7.2e6 to 4.9e7 years.
+
 ## 0.3.1
 
 Fix: builds on AILANG 1.0. Published 0.3.0 imported `nth_or` and `abs_Float`, pre-1.0

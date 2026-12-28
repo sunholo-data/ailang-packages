@@ -22,13 +22,26 @@ independent `[bin]` command; it does not alter the Go CLI or message store.
   submission and cancellation. Reject control-containing/overlength insertions
   atomically. Accept submits nonblank exact text; cancelled/completed fields stay
   stable. No application hotkeys are interpreted: Character("q") is text.
+- `markdown` (pure): `start(theme)` gives the state `Held`; `line(text, held, columns)` draws a finished line and
+  returns the next state; `unfinished` draws one still being written; `end` gives what is held back. `whole` does a finished text at once.
+  Tables wait until they end. `standard()` is a theme of the terminal's own colours.
+- `rows` (pure): `wrap` (keeps leading spaces), `hardWrap`, `plain` (makes text safe), `paint`, `dim`, `bare`, `firstRows`.
+  Use `plain` before `paint`.
+- `spans` (pure): `Span`, `Colour`, `render`. For coloured bodies use `widgets.frameSpans`; it does not wrap rows.
+- `input_box` (pure): `Input`, `insert`, `erase`, `delete`, `move`, and `box`, which gives the rows and the cursor.
+- `width` (pure): `width`, `cells`. Joined emoji (such as families) count each part, so they may measure too wide.
+- `fmt` (pure): `Align` (`Left`/`Center`/`Right`), `BorderStyle` (`Ascii`/`Rounded`/`Square`/`Plain`),
+  `TableOptions`/`defaultTableOptions`, `BoxOptions`/`defaultBoxOptions`,
+  `ProgressOptions`/`defaultProgressOptions`, `alignCell`, `truncateCells`,
+  `formatTable`/`formatTableWith`, `formatBox`/`formatBoxWith`, `formatProgress`/`formatProgressWith`.
+  Use `{ defaultTableOptions() | ... }` record updates. All text is sanitized and Unicode-width aligned.
 - `adapter` (IO only): choose/resolve explicit Native/Line/Plain/Auto; run scopes
   a host session; readInput and writeFrame adapt normalized inputs/frames.
 
 The manifest ceiling is IO,Env because demo arguments use std/env.getArgs. Library
 adapters require only IO. Pure modules need no capabilities. No FS, Process, AI,
 Clock or shell host is introduced. Native support requires a supporting core release
-(AILANG >=0.54.0); development validation uses the sprint binary and its stdlib.
+(AILANG >=1.0.0); development validation uses the sprint binary and its stdlib.
 Native sessions are macOS/Linux only. Windows/WASM hosts return typed Unsupported;
 plain/line and pure replay remain available. Real mode/signal cleanup belongs to
 std/terminal, including callbacks that fail or exit, not to an AILANG success path.
@@ -91,9 +104,8 @@ IO traces are observational and do not substitute for this lossless event format
 
 `ui` keeps its existing minimum layout clamp 40×16; use widgets.viewport/frame for
 actual measured sizes. For ordinary frames, keep wrapped header/action rows <=
-rows-5 as required by ui.screen. Cells conservatively count known Latin/punctuation/
-box drawing as one, other glyphs including CJK as two; no grapheme/emoji precision
-is promised. C0/C1/bidi are stripped from display text. ANSI sequences are trusted
+rows-5 as required by ui.screen. Cells follow Unicode's East Asian
+Width (see `width`); joined emoji are not measured as one. C0/C1/bidi are stripped from display text. ANSI sequences are trusted
 renderer output only. Never print raw untrusted source text directly.
 
 IO budgets: choose/readInput each permit one observation, writeFrame at most three
@@ -119,3 +131,9 @@ The effectful adapter/demo therefore uses the evaluator; this is an explicit bac
 diagnostic, not a fallback. Pure named widget/codec/adapter-decision tests run under
 strict VM with zero evaluator fallback; core unbudgeted native API parity is tested
 separately. Do not remove budgets merely to suppress the backend limitation.
+
+## Credits & Inspiration
+
+Safe terminal rendering, tables, boxes, progress bars, styled spans, and interactive widgets are inspired by **Python rich**, **R cli**, and **R progress**, with display column widths based on **Unicode Standard Annex #11 (East Asian Width)**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

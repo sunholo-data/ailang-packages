@@ -1,0 +1,244 @@
+module sunholo/timeseries/timeseries_test
+
+import std/array (fromList, get, length)
+import std/math (absFloat)
+import std/option (None, Option, Some)
+import ./series (autocorr, clampNonNeg, cumsum, diff, ewma, expandingMean, lag, lead, pctChange, rollMax, rollMean, rollMin, rollStd, rollSum)
+import ./timed (AlignedPair, TimedPoint, alignAsOf, alignInner, bucketStart, isSortedByTs, resampleLast, resampleMean)
+
+pure func near(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+pure func optNear(o: Option[float], target: float, tol: float) -> bool =
+  match o { Some(v) => near(v, target, tol), None => false }
+
+pure func isNoneOpt(o: Option[float]) -> bool =
+  match o { None => true, Some(_) => false }
+
+-- Frozen Python 3.14.5 oracle tests on xs = [10, 12, 15, 13, 18, 20, 17, 22].
+test "frozen oracle lag lead diff pctChange" {
+  let xs = fromList([10.0, 12.0, 15.0, 13.0, 18.0, 20.0, 17.0, 22.0])
+  let lg = lag(xs, 2)
+  assert length(lg) == 8
+  assert isNoneOpt(get(lg, 0))
+  assert isNoneOpt(get(lg, 1))
+  assert optNear(get(lg, 2), 10.0, 1.0e-15)
+  assert optNear(get(lg, 7), 20.0, 1.0e-15)
+  assert length(lag(xs, -1)) == 0
+
+  let ld = lead(xs, 2)
+  assert length(ld) == 8
+  assert optNear(get(ld, 0), 15.0, 1.0e-15)
+  assert optNear(get(ld, 5), 22.0, 1.0e-15)
+  assert isNoneOpt(get(ld, 6))
+  assert isNoneOpt(get(ld, 7))
+  assert length(lead(xs, -2)) == 0
+
+  let d1 = diff(xs, 1)
+  assert isNoneOpt(get(d1, 0))
+  assert optNear(get(d1, 1), 2.0, 1.0e-15)
+  assert optNear(get(d1, 3), -2.0, 1.0e-15)
+  assert optNear(get(d1, 7), 5.0, 1.0e-15)
+
+  let pc = pctChange(xs, 1)
+  assert isNoneOpt(get(pc, 0))
+  assert optNear(get(pc, 1), 0.2, 1.0e-15)
+  assert optNear(get(pc, 2), 0.25, 1.0e-15)
+  assert optNear(get(pc, 3), -0.13333333333333333, 1.0e-13)
+  assert optNear(get(pc, 4), 0.38461538461538464, 1.0e-13)
+  assert optNear(get(pc, 7), 0.29411764705882354, 1.0e-13)
+  -- Division by zero yields None
+  let withZero = fromList([0.0, 5.0, 10.0])
+  assert isNoneOpt(get(pctChange(withZero, 1), 1))
+  assert optNear(get(pctChange(withZero, 1), 2), 1.0, 1.0e-15)
+}
+
+test "frozen oracle cumsum expandingMean ewma" {
+  let xs = fromList([10.0, 12.0, 15.0, 13.0, 18.0, 20.0, 17.0, 22.0])
+  let cs = cumsum(xs)
+  assert near(get(cs, 0), 10.0, 1.0e-15)
+  assert near(get(cs, 3), 50.0, 1.0e-15)
+  assert near(get(cs, 7), 127.0, 1.0e-15)
+
+  let em = expandingMean(xs)
+  assert near(get(em, 0), 10.0, 1.0e-15)
+  assert near(get(em, 2), 12.333333333333334, 1.0e-12)
+  assert near(get(em, 7), 15.875, 1.0e-15)
+
+  assert match ewma(xs, 0.3) {
+    Some(e) =>
+      near(get(e, 0), 10.0, 1.0e-15) &&
+      near(get(e, 1), 10.6, 1.0e-13) &&
+      near(get(e, 2), 11.919999999999998, 1.0e-13) &&
+      near(get(e, 4), 13.970799999999997, 1.0e-13) &&
+      near(get(e, 7), 17.901984399999996, 1.0e-13),
+    None => false
+  }
+  assert match ewma(xs, 0.0) { None => true, Some(_) => false }
+  assert match ewma(xs, 1.1) { None => true, Some(_) => false }
+  assert match ewma(xs, -0.2) { None => true, Some(_) => false }
+  assert match ewma(xs, 0.0 / 0.0) { None => true, Some(_) => false }
+}
+
+test "frozen oracle rolling windows and compensated rollStd" {
+  let xs = fromList([10.0, 12.0, 15.0, 13.0, 18.0, 20.0, 17.0, 22.0])
+  let rs = rollSum(xs, 3)
+  assert isNoneOpt(get(rs, 0))
+  assert isNoneOpt(get(rs, 1))
+  assert optNear(get(rs, 2), 37.0, 1.0e-15)
+  assert optNear(get(rs, 5), 51.0, 1.0e-15)
+  assert optNear(get(rs, 7), 59.0, 1.0e-15)
+  assert length(rollSum(xs, 0)) == 0
+
+  let rm = rollMean(xs, 3)
+  assert optNear(get(rm, 2), 12.333333333333334, 1.0e-12)
+  assert optNear(get(rm, 5), 17.0, 1.0e-15)
+  assert optNear(get(rm, 7), 19.666666666666668, 1.0e-12)
+
+  let rmn = rollMin(xs, 3)
+  assert optNear(get(rmn, 2), 10.0, 1.0e-15)
+  assert optNear(get(rmn, 4), 13.0, 1.0e-15)
+  assert optNear(get(rmn, 6), 17.0, 1.0e-15)
+
+  let rmx = rollMax(xs, 3)
+  assert optNear(get(rmx, 2), 15.0, 1.0e-15)
+  assert optNear(get(rmx, 5), 20.0, 1.0e-15)
+  assert optNear(get(rmx, 7), 22.0, 1.0e-15)
+
+  let rsd = rollStd(xs, 3)
+  assert optNear(get(rsd, 2), 2.516611478423583, 1.0e-12)
+  assert optNear(get(rsd, 3), 1.5275252316519468, 1.0e-12)
+  assert optNear(get(rsd, 5), 3.605551275463989, 1.0e-12)
+  assert optNear(get(rsd, 7), 2.516611478423583, 1.0e-12)
+  -- Window == 1 yields None for Bessel ddof=1
+  assert isNoneOpt(get(rollStd(xs, 1), 0))
+  -- Large offset stability check
+  let big = fromList([1.0e9 + 1.0, 1.0e9 + 2.0, 1.0e9 + 3.0, 1.0e9 + 4.0, 1.0e9 + 5.0])
+  let bigSd = rollStd(big, 3)
+  assert optNear(get(bigSd, 2), 1.0, 1.0e-12)
+  assert optNear(get(bigSd, 4), 1.0, 1.0e-12)
+}
+
+test "frozen oracle autocorr" {
+  let xs = fromList([10.0, 12.0, 15.0, 13.0, 18.0, 20.0, 17.0, 22.0])
+  assert optNear(autocorr(xs, 0), 1.0, 1.0e-15)
+  assert optNear(autocorr(xs, 1), 0.3605415352260778, 1.0e-12)
+  assert optNear(autocorr(xs, 2), 0.2542060988433228, 1.0e-12)
+  assert optNear(autocorr(xs, 3), 0.12473711882229233, 1.0e-12)
+  assert optNear(autocorr(xs, 7), -0.30270767613038907, 1.0e-12)
+  assert isNoneOpt(autocorr(xs, -1))
+  assert isNoneOpt(autocorr(xs, 8))
+  assert isNoneOpt(autocorr(fromList([5.0, 5.0, 5.0]), 0))
+  assert isNoneOpt(autocorr(fromList([]), 0))
+}
+
+test "resampleMean resampleLast and negative timestamps" {
+  assert bucketStart(-1, 1000) == -1000
+  assert bucketStart(-1000, 1000) == -1000
+  assert bucketStart(0, 1000) == 0
+  assert bucketStart(1999, 1000) == 1000
+  let pts = fromList([
+    { tsMs: 2500, value: 30.0 },
+    { tsMs: -500, value: 10.0 },
+    { tsMs: 100, value: 20.0 },
+    { tsMs: 800, value: 40.0 },
+    { tsMs: 2100, value: 10.0 }
+  ])
+  assert !isSortedByTs(pts)
+  assert match resampleMean(pts, 1000) {
+    Some(rs) =>
+      length(rs) == 3 &&
+      get(rs, 0).tsMs == -1000 && near(get(rs, 0).value, 10.0, 1.0e-15) &&
+      get(rs, 1).tsMs == 0 && near(get(rs, 1).value, 30.0, 1.0e-15) &&
+      get(rs, 2).tsMs == 2000 && near(get(rs, 2).value, 20.0, 1.0e-15),
+    None => false
+  }
+  assert match resampleLast(pts, 1000) {
+    Some(rs) =>
+      length(rs) == 3 &&
+      get(rs, 0).tsMs == -1000 && near(get(rs, 0).value, 10.0, 1.0e-15) &&
+      get(rs, 1).tsMs == 0 && near(get(rs, 1).value, 40.0, 1.0e-15) &&
+      get(rs, 2).tsMs == 2000 && near(get(rs, 2).value, 30.0, 1.0e-15),
+    None => false
+  }
+  assert match resampleMean(pts, 0) { None => true, Some(_) => false }
+  assert match resampleLast(pts, -100) { None => true, Some(_) => false }
+}
+
+test "alignInner and alignAsOf" {
+  let left = fromList([
+    { tsMs: 500, value: 0.5 },
+    { tsMs: 1000, value: 1.0 },
+    { tsMs: 2500, value: 2.5 },
+    { tsMs: 4000, value: 4.0 }
+  ])
+  let right = fromList([
+    { tsMs: 1000, value: 10.0 },
+    { tsMs: 2000, value: 20.0 },
+    { tsMs: 3000, value: 30.0 }
+  ])
+  assert isSortedByTs(left)
+  assert isSortedByTs(right)
+  let inner = alignInner(left, right)
+  assert length(inner) == 1
+  assert get(inner, 0) == { tsMs: 1000, left: 1.0, right: 10.0 }
+
+  let asof = alignAsOf(left, right)
+  assert length(asof) == 3
+  assert get(asof, 0) == { tsMs: 1000, left: 1.0, right: 10.0 }
+  assert get(asof, 1) == { tsMs: 2500, left: 2.5, right: 20.0 }
+  assert get(asof, 2) == { tsMs: 4000, left: 4.0, right: 30.0 }
+}
+
+-- Algebraic properties: telescoping, identity, and invariance.
+test "series algebraic properties" {
+  let xs = fromList([3.0, -1.0, 4.0, 1.0, 5.0, 9.0])
+  let cs = cumsum(xs)
+  let rs3 = rollSum(xs, 3)
+  let rm3 = rollMean(xs, 3)
+  -- rollSum[i] == cumsum[i] - cumsum[i-3] for i >= 3
+  assert optNear(get(rs3, 4), get(cs, 4) - get(cs, 1), 1.0e-15)
+  -- rollMean[i] == rollSum[i] / 3
+  assert optNear(get(rm3, 5), match get(rs3, 5) { Some(v) => v / 3.0, None => -1.0 }, 1.0e-15)
+  -- ewma(xs, 1.0) == xs
+  assert match ewma(xs, 1.0) {
+    Some(e) =>
+      near(get(e, 0), 3.0, 1.0e-15) &&
+      near(get(e, 5), 9.0, 1.0e-15),
+    None => false
+  }
+  -- Constant series invariance
+  let c = fromList([7.0, 7.0, 7.0, 7.0])
+  assert optNear(get(rollStd(c, 3), 2), 0.0, 1.0e-15)
+  assert optNear(get(diff(c, 1), 2), 0.0, 1.0e-15)
+  assert clampNonNeg(-1.0e-16) == 0.0
+}
+
+-- Property tests: Euclidean bucket bounds and EWMA constant invariance.
+pure func propBucketBounds(ts: int) -> bool
+  properties [forall(ts: int) => bucketBoundsCheck(ts)]
+{
+  bucketBoundsCheck(ts)
+}
+
+pure func bucketBoundsCheck(ts: int) -> bool {
+  let safeTs = if ts > 1000000000 || ts < -1000000000 then 0 else ts
+  let iv = 1000
+  let b = bucketStart(safeTs, iv)
+  b <= safeTs && safeTs - b < iv && b % iv == 0
+}
+
+pure func propEwmaConstant(v: float) -> bool
+  properties [forall(v: float) => ewmaConstantCheck(v)]
+{
+  ewmaConstantCheck(v)
+}
+
+pure func ewmaConstantCheck(v: float) -> bool {
+  let safeV = if v != v || absFloat(v) > 1.0e6 then 3.5 else v
+  let xs = fromList([safeV, safeV, safeV, safeV, safeV])
+  match ewma(xs, 0.25) {
+    Some(e) => near(get(e, 4), safeV, 1.0e-10),
+    None => false
+  }
+}
+

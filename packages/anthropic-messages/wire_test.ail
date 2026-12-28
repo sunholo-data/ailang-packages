@@ -1,0 +1,97 @@
+module sunholo/anthropic_messages/wire_test
+import std/ai (Message)
+import std/json (Json, decode, encode, getArray, getObject, getString, jo, kv, js)
+import std/list (map, flatMap, range, length)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (contains, startsWith)
+import ./wire (Native, Finished, Trouble, Text, ToolNamed, ToolArguments, request, finished, pieceOf)
+
+pure func said(role: string, content: string) -> Message = { role: role, content: content, tool_calls: [], tool_call_id: "", media: [] }
+
+pure func result(id: string) -> Message = { said("tool", "text") | tool_call_id: id }
+
+pure func step(arguments: string) -> [Message] = [said("system", "Be brief."), said("user", "hi"), { said("assistant", "") | tool_calls: [{ id: "c1", name: "read", arguments: arguments }, { id: "c2", name: "read", arguments: "{}" }] }, result("c1"), result("c2"), said("user", "and?")]
+
+pure func texts(j: Json, list: string, key: string) -> [string] = map(\i. getOrElse(getString(i, key), "?"), getOrElse(getArray(j, list), []))
+
+pure func parsed(s: string) -> Json = match decode(s) { Ok(j) => j, Err(_) => jo([]) }
+
+pure func blocks(body: string) -> [string] = flatMap(\m. texts(m, "content", "type"), getOrElse(getArray(parsed(body), "messages"), []))
+
+test "answers to one step share a message, and the system prompt is not a message" {
+  let body = request("m", "low", step("{}"), [], [])
+  texts(parsed(body), "messages", "role") == ["user", "assistant", "user"]
+    && blocks(body) == ["text", "tool_use", "tool_use", "tool_result", "tool_result", "text"]
+    && texts(parsed(body), "system", "text") == ["Be brief."] && contains(body, "\"effort\":\"low\"")
+}
+
+test "a step goes back as Claude wrote it when it was kept" {
+  let kept = [{ call: "c1", items: [jo([kv("type", js("thinking")), kv("signature", js("s"))]), jo([kv("type", js("tool_use"))])] }]
+  blocks(request("m", "", step("{}"), kept, [])) == ["text", "thinking", "tool_use", "tool_result", "tool_result", "text"]
+}
+
+test "what Claude would refuse is not sent: blank text, no tools, no effort, broken arguments" {
+  let body = request("m", "", step("{\"path\": \"a") ++ [said("assistant", " \n")], [], [])
+  blocks(body) == ["text", "tool_use", "tool_use", "tool_result", "tool_result", "text"] && contains(body, "INVALID_JSON")
+    && not contains(body, "\"tools\"") && not contains(body, "output_config") && not contains(request("m", "", [said("user", "x")], [], []), "\"system\"")
+}
+
+test "reasoning signed for a history that was shortened since is left out, not refused" {
+  contains(request("m", "", [], [], []), "\"prefix_mismatch_behavior\":\"drop_block\"")
+}
+
+pure func opened(kind: string) -> string = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"${kind}\",\"id\":\"t1\",\"name\":\"read\"}}"
+
+pure func delta(kind: string, key: string, value: string) -> string = encode(jo([kv("type", js("content_block_delta")), kv("delta", jo([kv("type", js(kind)), kv(key, js(value))]))]))
+
+pure func ended(why: string) -> string = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${why}\",\"stop_details\":{\"category\":\"cyber\",\"explanation\":\"Too risky.\"}},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":4,\"output_tokens\":7,\"output_tokens_details\":{\"thinking_tokens\":5}}}"
+
+pure func reply(why: string) -> Result[Finished, Trouble] = finished(["{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}",
+  opened("thinking"), delta("thinking_delta", "thinking", ""), delta("signature_delta", "signature", "sig"),
+  opened("text"), delta("text_delta", "text", "Hel"), delta("text_delta", "text", "lo"), "{\"type\":\"ping\"}",
+  opened("tool_use"), delta("input_json_delta", "partial_json", "{\"path\":"), delta("input_json_delta", "partial_json", "\"a\"}"), ended(why)])
+
+test "a reply is put back together, with reasoning and cached input counted apart" {
+  match reply("tool_use") {
+    Ok(f) => f.content == "Hello" && f.finish == "tool_calls" && map(\c. "${c.id} ${c.name} ${c.arguments}", f.calls) == ["t1 read {\"path\":\"a\"}"]
+      && f.tokensIn == 9 && f.cached == 4 && f.thinking == 5 && f.tokensOut == 2,
+    Err(_) => false
+  }
+}
+
+test "reasoning goes back signed, even without text, and arguments go back as an object" {
+  match reply("tool_use") {
+    Ok(f) => map(\i. getOrElse(getString(i, "type"), ""), f.native) == ["thinking", "text", "tool_use"]
+      && map(\i. getOrElse(getString(i, "signature"), ""), f.native) == ["sig", "", ""]
+      && map(\i. match getObject(i, "input") { Some(o) => getOrElse(getString(o, "path"), ""), None => "" }, f.native) == ["", "", "a"],
+    Err(_) => false
+  }
+}
+
+test "calls in a reply that was cut off are not handed over" {
+  match reply("max_tokens") { Ok(f) => f.finish == "length" && length(f.calls) == 0 && f.content == "Hello", Err(_) => false }
+}
+
+pure func failure(r: Result[Finished, Trouble]) -> Trouble = match r { Ok(_) => { why: "none", retryable: false }, Err(t) => t }
+
+test "a refusal, an unknown ending, a break and a server error each say why" {
+  failure(reply("refusal")) == { why: "anthropic: Claude declined this request (cyber). Too risky.", retryable: false }
+    && not failure(reply("new_reason")).retryable && contains(failure(reply("new_reason")).why, "new_reason")
+    && failure(finished([opened("text")])).retryable
+    && failure(finished([opened("text"), "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"])) == { why: "anthropic: Overloaded", retryable: true }
+    && startsWith(failure(finished(["{"])).why, "anthropic: unreadable event")
+}
+
+test "a reply of 30,000 pieces is no trouble" {
+  match finished([opened("text")] ++ map(\_. delta("text_delta", "text", "ab"), range(0, 30000)) ++ [ended("end_turn")]) { Ok(f) => startsWith(f.content, "abab") && f.finish == "stop", Err(_) => false }
+}
+
+pure func piece(s: string) -> string = match decode(s) { Ok(j) => show(pieceOf(j)), Err(e) => e }
+
+test "pieces say which tool call they belong to" {
+  piece(delta("text_delta", "text", "a")) == show(Some(Text("a")))
+    && piece("{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"b\"}}") == show(Some(ToolArguments(2, "b")))
+    && piece("{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"name\":\"read\"}}") == show(Some(ToolNamed(2, "read")))
+    && piece(opened("text")) == "None" && piece("{\"type\":\"ping\"}") == "None"
+}

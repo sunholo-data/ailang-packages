@@ -1,0 +1,221 @@
+-- sunholo/scales/scale — Pure linear, logarithmic, band, and threshold scales.
+module sunholo/scales/scale
+
+import std/list (length, nth)
+import std/math (intToFloat, isNaN, log, pow)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+
+export type LinearScale = { dMin: float, dMax: float, rMin: float, rMax: float }
+export type LogScale = { dMin: float, dMax: float, rMin: float, rMax: float, base: float }
+export type BandScale = { domain: [string], rMin: float, rMax: float, paddingInner: float, paddingOuter: float }
+export type ThresholdScale[a] = { thresholds: [float], values: [a] }
+
+-- Internal helpers
+
+pure func minF(a: float, b: float) -> float =
+  if a <= b then a else b
+
+pure func maxF(a: float, b: float) -> float =
+  if a >= b then a else b
+
+pure func indexOfString(xs: [string], target: string, idx: int) -> Option[int] {
+  match xs {
+    [] => None,
+    h :: t => if h == target then Some(idx) else indexOfString(t, target, idx + 1)
+  }
+}
+
+pure func isStrictlyAscending(xs: [float]) -> bool {
+  match xs {
+    [] => true,
+    [_] => true,
+    a :: rest =>
+      match rest {
+        [] => true,
+        b :: _ => if a < b then isStrictlyAscending(rest) else false
+      }
+  }
+}
+
+pure func countLessOrEqual(xs: [float], x: float, acc: int) -> int {
+  match xs {
+    [] => acc,
+    h :: t =>
+      if h <= x then countLessOrEqual(t, x, acc + 1)
+      else acc
+  }
+}
+
+-- Linear scale
+
+-- Construct a LinearScale; returns Err if any bound is NaN or dMin == dMax.
+export pure func linearScale(dMin: float, dMax: float, rMin: float, rMax: float) -> Result[LinearScale, string]
+ensures { match result { Ok(s) => s.dMin != s.dMax, Err(_) => true } }
+{
+  if isNaN(dMin) || isNaN(dMax) || isNaN(rMin) || isNaN(rMax) then
+    Err("linearScale bounds must not be NaN")
+  else if dMin == dMax then
+    Err("linearScale domain must be non-degenerate (dMin != dMax)")
+  else
+    Ok({ dMin: dMin, dMax: dMax, rMin: rMin, rMax: rMax })
+}
+
+-- Apply a linear scale without clamping.
+export pure func applyLinear(s: LinearScale, x: float) -> float
+requires { s.dMin != s.dMax }
+ensures { if x == s.dMin then result == s.rMin else if x == s.dMax then result == s.rMax else true }
+{
+  let t = (x - s.dMin) / (s.dMax - s.dMin);
+  s.rMin + t * (s.rMax - s.rMin)
+}
+
+-- Invert a linear scale from range back to domain; returns Err if rMin == rMax.
+export pure func invertLinear(s: LinearScale, y: float) -> Result[float, string]
+ensures { match result { Ok(_) => s.rMin != s.rMax, Err(_) => s.rMin == s.rMax || isNaN(y) } }
+{
+  if isNaN(y) then Err("invertLinear input must not be NaN")
+  else if s.rMin == s.rMax then Err("invertLinear range must be non-degenerate (rMin != rMax)")
+  else
+    let t = (y - s.rMin) / (s.rMax - s.rMin) in
+    Ok(s.dMin + t * (s.dMax - s.dMin))
+}
+
+-- Apply a linear scale after clamping x to [min(dMin, dMax), max(dMin, dMax)].
+export pure func clampLinear(s: LinearScale, x: float) -> float
+requires { s.dMin != s.dMax }
+ensures { result >= minF(s.rMin, s.rMax) && result <= maxF(s.rMin, s.rMax) }
+{
+  let lo = minF(s.dMin, s.dMax);
+  let hi = maxF(s.dMin, s.dMax);
+  let xc = if x < lo then lo else if x > hi then hi else x;
+  let rLo = minF(s.rMin, s.rMax);
+  let rHi = maxF(s.rMin, s.rMax);
+  let y = applyLinear(s, xc);
+  if y < rLo then rLo else if y > rHi then rHi else y
+}
+
+-- Logarithmic scale
+
+-- Construct a LogScale; requires positive distinct domain bounds and base > 1.
+export pure func logScale(dMin: float, dMax: float, rMin: float, rMax: float, base: float) -> Result[LogScale, string]
+ensures { match result { Ok(s) => s.dMin > 0.0 && s.dMax > 0.0 && s.dMin != s.dMax && s.base > 1.0, Err(_) => true } }
+{
+  if isNaN(dMin) || isNaN(dMax) || isNaN(rMin) || isNaN(rMax) || isNaN(base) then
+    Err("logScale parameters must not be NaN")
+  else if dMin <= 0.0 || dMax <= 0.0 then
+    Err("logScale domain bounds must be strictly positive")
+  else if dMin == dMax then
+    Err("logScale domain must be non-degenerate (dMin != dMax)")
+  else if base <= 1.0 then
+    Err("logScale base must be greater than 1.0")
+  else
+    Ok({ dMin: dMin, dMax: dMax, rMin: rMin, rMax: rMax, base: base })
+}
+
+-- Apply a logarithmic scale; returns Err if x <= 0 or NaN.
+export pure func applyLog(s: LogScale, x: float) -> Result[float, string]
+ensures { match result { Ok(_) => x > 0.0, Err(_) => x <= 0.0 || isNaN(x) || s.dMin <= 0.0 || s.dMax <= 0.0 || s.dMin == s.dMax || s.base <= 1.0 } }
+{
+  if isNaN(x) || x <= 0.0 then Err("applyLog input must be strictly positive")
+  else if s.dMin <= 0.0 || s.dMax <= 0.0 || s.dMin == s.dMax || s.base <= 1.0 then
+    Err("applyLog called with invalid LogScale")
+  else
+    let lb = log(s.base) in
+    let lMin = log(s.dMin) / lb in
+    let lMax = log(s.dMax) / lb in
+    let lx = log(x) / lb in
+    let t = (lx - lMin) / (lMax - lMin) in
+    Ok(s.rMin + t * (s.rMax - s.rMin))
+}
+
+-- Invert a logarithmic scale from range back to positive domain; returns Err if rMin == rMax.
+export pure func invertLog(s: LogScale, y: float) -> Result[float, string]
+ensures { match result { Ok(x) => x > 0.0, Err(_) => true } }
+{
+  if isNaN(y) then Err("invertLog input must not be NaN")
+  else if s.rMin == s.rMax then Err("invertLog range must be non-degenerate (rMin != rMax)")
+  else if s.dMin <= 0.0 || s.dMax <= 0.0 || s.base <= 1.0 then Err("invertLog called with invalid LogScale")
+  else
+    let lb = log(s.base) in
+    let lMin = log(s.dMin) / lb in
+    let lMax = log(s.dMax) / lb in
+    let t = (y - s.rMin) / (s.rMax - s.rMin) in
+    let exp = lMin + t * (lMax - lMin) in
+    Ok(pow(s.base, exp))
+}
+
+-- Band scale (categorical axis positioning, D3 formula)
+
+-- Construct a BandScale with paddingInner in [0, 1) and paddingOuter >= 0.
+export pure func bandScale(domain: [string], rMin: float, rMax: float, paddingInner: float, paddingOuter: float) -> Result[BandScale, string]
+ensures { match result { Ok(s) => s.paddingInner >= 0.0 && s.paddingInner < 1.0 && s.paddingOuter >= 0.0, Err(_) => true } }
+{
+  if isNaN(rMin) || isNaN(rMax) || isNaN(paddingInner) || isNaN(paddingOuter) then
+    Err("bandScale numeric parameters must not be NaN")
+  else if paddingInner < 0.0 || paddingInner >= 1.0 then
+    Err("bandScale paddingInner must be in [0.0, 1.0)")
+  else if paddingOuter < 0.0 then
+    Err("bandScale paddingOuter must be >= 0.0")
+  else
+    Ok({ domain: domain, rMin: rMin, rMax: rMax, paddingInner: paddingInner, paddingOuter: paddingOuter })
+}
+
+-- Distance between starts of adjacent bands (signed to match rMax - rMin).
+export pure func bandStep(s: BandScale) -> float
+requires { s.paddingInner >= 0.0 && s.paddingInner < 1.0 && s.paddingOuter >= 0.0 }
+ensures { if s.rMax >= s.rMin then result >= 0.0 else result <= 0.0 }
+{
+  let n = intToFloat(length(s.domain));
+  let denom = maxF(1.0, n - s.paddingInner + 2.0 * s.paddingOuter);
+  (s.rMax - s.rMin) / denom
+}
+
+-- Width of each categorical band.
+export pure func bandwidth(s: BandScale) -> float
+requires { s.paddingInner >= 0.0 && s.paddingInner < 1.0 && s.paddingOuter >= 0.0 }
+ensures { if s.rMax >= s.rMin then result >= 0.0 else result <= 0.0 }
+{
+  bandStep(s) * (1.0 - s.paddingInner)
+}
+
+-- Starting position of category in the band scale, or None if not in domain.
+export pure func applyBand(s: BandScale, category: string) -> Option[float]
+requires { s.paddingInner >= 0.0 && s.paddingInner < 1.0 && s.paddingOuter >= 0.0 }
+ensures { if length(s.domain) == 0 then result == None else true }
+{
+  match indexOfString(s.domain, category, 0) {
+    None => None,
+    Some(idx) => Some(s.rMin + bandStep(s) * (s.paddingOuter + intToFloat(idx)))
+  }
+}
+
+-- Threshold scale
+
+-- Construct a ThresholdScale; requires length(values) == length(thresholds) + 1
+-- and strictly ascending thresholds.
+export pure func thresholdScale[a](thresholds: [float], values: [a]) -> Result[ThresholdScale[a], string]
+ensures { match result { Ok(s) => length(s.values) == length(s.thresholds) + 1, Err(_) => true } }
+{
+  if length(values) != length(thresholds) + 1 then
+    Err("thresholdScale requires length(values) == length(thresholds) + 1")
+  else if isStrictlyAscending(thresholds) == false then
+    Err("thresholdScale thresholds must be strictly ascending")
+  else
+    Ok({ thresholds: thresholds, values: values })
+}
+
+-- Bin index for x against sorted thresholds: number of thresholds <= x.
+export pure func thresholdIndex(thresholds: [float], x: float) -> int
+ensures { result >= 0 && result <= length(thresholds) }
+{
+  countLessOrEqual(thresholds, x, 0)
+}
+
+-- Map x to its threshold bucket value (None only if scale invariants were bypassed).
+export pure func applyThreshold[a](s: ThresholdScale[a], x: float) -> Option[a]
+requires { length(s.values) == length(s.thresholds) + 1 }
+ensures { match result { Some(_) => true, None => false } }
+{
+  nth(s.values, thresholdIndex(s.thresholds, x))
+}

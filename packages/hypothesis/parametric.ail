@@ -1,0 +1,199 @@
+-- Parametric hypothesis tests: Student/Welch/paired t-tests and one-way ANOVA.
+--
+-- Zero effects (! {}). Uses tail-recursive array loops and Core-1 std/math.isFinite.
+
+module sunholo/hypothesis/parametric
+
+import std/array as A
+import std/list (length as listLen)
+import std/math (intToFloat, isFinite, sqrt)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/stats_desc/summary (mean, sampleVariance)
+import ./types (Alternative, HypTestResult, fSf, tPValue)
+
+pure func allFiniteLoop(xs: Array[float], i: int, n: int) -> bool ! {} =
+  if i >= n then true
+  else if isFinite(A.get(xs, i)) then allFiniteLoop(xs, i + 1, n)
+  else false
+
+pure func allFinite(xs: Array[float]) -> bool ! {} =
+  allFiniteLoop(xs, 0, A.length(xs))
+
+pure func diffArrayLoop(xs: Array[float], ys: Array[float], i: int, n: int, acc: [float]) -> [float] ! {} =
+  if i < 0 then acc
+  else diffArrayLoop(xs, ys, i - 1, n, (A.get(xs, i) - A.get(ys, i)) :: acc)
+
+pure func sumLoop(xs: Array[float], i: int, n: int, acc: float) -> float ! {} =
+  if i >= n then acc
+  else sumLoop(xs, i + 1, n, acc + A.get(xs, i))
+
+pure func sseLoop(xs: Array[float], m: float, i: int, n: int, acc: float) -> float ! {} =
+  if i >= n then acc
+  else {
+    let d = A.get(xs, i) - m;
+    sseLoop(xs, m, i + 1, n, acc + d * d)
+  }
+
+-- One-sample Student's t-test against hypothesized mean mu0.
+export pure func oneSampleTTest(xs: Array[float], mu0: float, alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let n = A.length(xs);
+  if n < 2 then Err("oneSampleTTest requires at least 2 observations")
+  else if not isFinite(mu0) || not allFinite(xs) then Err("oneSampleTTest requires finite values")
+  else
+    match (mean(xs), sampleVariance(xs)) {
+      (Some(m), Some(s2)) =>
+        if s2 <= 0.0 then Err("oneSampleTTest: sample has zero variance")
+        else {
+          let df = intToFloat(n - 1);
+          let se = sqrt(s2 / intToFloat(n));
+          let t = (m - mu0) / se;
+          Ok({
+            statistic: t,
+            pValue: tPValue(t, df, alt),
+            df: Some(df),
+            method: "one-sample t-test"
+          })
+        },
+      _ => Err("oneSampleTTest: failed to compute summary statistics")
+    }
+}
+
+-- Two-sample Student's t-test assuming equal variances (pooled variance).
+export pure func twoSampleTTest(xs: Array[float], ys: Array[float], alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let n1 = A.length(xs);
+  let n2 = A.length(ys);
+  if n1 < 2 || n2 < 2 then Err("twoSampleTTest requires at least 2 observations per group")
+  else if not allFinite(xs) || not allFinite(ys) then Err("twoSampleTTest requires finite values")
+  else
+    match (mean(xs), mean(ys), sampleVariance(xs), sampleVariance(ys)) {
+      (Some(m1), Some(m2), Some(s1), Some(s2)) => {
+        let df = intToFloat(n1 + n2 - 2);
+        let sp2 = (intToFloat(n1 - 1) * s1 + intToFloat(n2 - 1) * s2) / df;
+        if sp2 <= 0.0 then Err("twoSampleTTest: pooled variance is zero")
+        else {
+          let se = sqrt(sp2 * (1.0 / intToFloat(n1) + 1.0 / intToFloat(n2)));
+          let t = (m1 - m2) / se;
+          Ok({
+            statistic: t,
+            pValue: tPValue(t, df, alt),
+            df: Some(df),
+            method: "two-sample Student t-test"
+          })
+        }
+      },
+      _ => Err("twoSampleTTest: failed to compute summary statistics")
+    }
+}
+
+-- Two-sample Welch's t-test (unequal variances, Welch-Satterthwaite degrees of freedom).
+export pure func welchTTest(xs: Array[float], ys: Array[float], alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let n1 = A.length(xs);
+  let n2 = A.length(ys);
+  if n1 < 2 || n2 < 2 then Err("welchTTest requires at least 2 observations per group")
+  else if not allFinite(xs) || not allFinite(ys) then Err("welchTTest requires finite values")
+  else
+    match (mean(xs), mean(ys), sampleVariance(xs), sampleVariance(ys)) {
+      (Some(m1), Some(m2), Some(s1), Some(s2)) => {
+        let v1 = s1 / intToFloat(n1);
+        let v2 = s2 / intToFloat(n2);
+        let vSum = v1 + v2;
+        if vSum <= 0.0 then Err("welchTTest: combined variance is zero")
+        else {
+          let denom = (v1 * v1) / intToFloat(n1 - 1) + (v2 * v2) / intToFloat(n2 - 1);
+          let df = (vSum * vSum) / denom;
+          let t = (m1 - m2) / sqrt(vSum);
+          Ok({
+            statistic: t,
+            pValue: tPValue(t, df, alt),
+            df: Some(df),
+            method: "Welch two-sample t-test"
+          })
+        }
+      },
+      _ => Err("welchTTest: failed to compute summary statistics")
+    }
+}
+
+-- Paired Student's t-test on matched observations (xs - ys vs 0).
+export pure func pairedTTest(xs: Array[float], ys: Array[float], alt: Alternative) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let n = A.length(xs);
+  if n != A.length(ys) then Err("pairedTTest requires equal-length arrays")
+  else if n < 2 then Err("pairedTTest requires at least 2 pairs")
+  else {
+    let diffs = A.fromList(diffArrayLoop(xs, ys, n - 1, n, []));
+    match oneSampleTTest(diffs, 0.0, alt) {
+      Err(e) => Err(e),
+      Ok(r) => Ok({
+        statistic: r.statistic,
+        pValue: r.pValue,
+        df: r.df,
+        method: "paired t-test"
+      })
+    }
+  }
+}
+
+pure func anovaTotalsLoop(groups: [Array[float]], totalN: int, totalSum: float) -> Result[(int, float), string] ! {} =
+  match groups {
+    [] => Ok((totalN, totalSum)),
+    g :: rest => {
+      let n = A.length(g);
+      if n == 0 then Err("oneWayAnova requires non-empty groups")
+      else if not allFinite(g) then Err("oneWayAnova requires finite values")
+      else anovaTotalsLoop(rest, totalN + n, totalSum + sumLoop(g, 0, n, 0.0))
+    }
+  }
+
+pure func anovaSsqLoop(groups: [Array[float]], grandMean: float, ssBetween: float, ssWithin: float) -> (float, float) ! {} =
+  match groups {
+    [] => (ssBetween, ssWithin),
+    g :: rest => {
+      let n = A.length(g);
+      let m = sumLoop(g, 0, n, 0.0) / intToFloat(n);
+      let dm = m - grandMean;
+      let sb = ssBetween + intToFloat(n) * dm * dm;
+      let sw = ssWithin + sseLoop(g, m, 0, n, 0.0);
+      anovaSsqLoop(rest, grandMean, sb, sw)
+    }
+  }
+
+-- One-way analysis of variance (F-test). Returns df = Some(df1 = k - 1); df2 = N - k is in method.
+export pure func oneWayAnova(groups: [Array[float]]) -> Result[HypTestResult, string] ! {}
+ensures { match result { Ok(r) => r.pValue >= 0.0 && r.pValue <= 1.0, Err(msg) => msg != "" } }
+{
+  let k = listLen(groups);
+  if k < 2 then Err("oneWayAnova requires at least 2 groups")
+  else
+    match anovaTotalsLoop(groups, 0, 0.0) {
+      Err(e) => Err(e),
+      Ok((totalN, totalSum)) =>
+        if totalN <= k then Err("oneWayAnova requires total observations > number of groups")
+        else {
+          let grandMean = totalSum / intToFloat(totalN);
+          let (ssBetween, ssWithin) = anovaSsqLoop(groups, grandMean, 0.0, 0.0);
+          let df1 = intToFloat(k - 1);
+          let df2 = intToFloat(totalN - k);
+          if ssWithin <= 0.0 then
+            if ssBetween <= 0.0 then Err("oneWayAnova: all observations are identical")
+            else Err("oneWayAnova: within-group variance is zero")
+          else {
+            let fStat = (ssBetween / df1) / (ssWithin / df2);
+            Ok({
+              statistic: fStat,
+              pValue: fSf(fStat, df1, df2),
+              df: Some(df1),
+              method: "one-way ANOVA (df1=${show(k - 1)}, df2=${show(totalN - k)})"
+            })
+          }
+        }
+    }
+}

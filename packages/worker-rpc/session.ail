@@ -1,0 +1,103 @@
+-- sunholo/worker_rpc/session — Thin std/process + std/stream worker session adapters.
+module sunholo/worker_rpc/session
+
+import std/bytes (fromString)
+import std/process (
+  ProcessHandle, ProcessError,
+  spawnProcessResult, writeProcessStdin, closeProcessStdin, cancelProcess
+)
+import std/result (Result, Ok, Err)
+import std/stream (
+  SelectOptions, SelectStopReason, StreamEvent, SourceText, ProcessExited, StreamError,
+  asyncExecProcessLines, selectEventsWith, cancelProcessSource
+)
+import std/string (length, trim)
+import ./protocol (
+  FrameError, RpcRequest, RpcResponse, TransportError, WorkerExited, WorkerTimeout,
+  decodeResponse, encodeBatch, encodeRequest, formatFrameError
+)
+
+-- Live managed worker subprocess with a writable stdin pipe.
+export type ManagedWorker = {
+  cmd: string,
+  args: [string],
+  handle: ProcessHandle
+}
+
+pure func mapProcessErr(err: ProcessError) -> FrameError =
+  TransportError(show(err))
+
+-- Spawn a persistent worker subprocess with writable stdin pipe.
+export func startWorker(cmd: string, args: [string]) -> Result[ManagedWorker, FrameError] ! {Process}
+requires { cmd != "" }
+ensures { match result { Ok(w) => w.cmd == cmd, Err(_) => true } } =
+  match spawnProcessResult(cmd, args) {
+    Ok(h) => Ok({ cmd: cmd, args: args, handle: h }),
+    Err(e) => Err(mapProcessErr(e))
+  }
+
+-- Write a raw UTF-8 NDJSON frame to the worker's stdin pipe.
+export func writeFrame(worker: ManagedWorker, frame: string) -> Result[(), FrameError] ! {Process}
+requires { worker.cmd != "" && frame != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(formatFrameError(e)) > 0 } } =
+  match writeProcessStdin(worker.handle, fromString(frame)) {
+    Ok(_) => Ok(()),
+    Err(msg) => Err(TransportError(msg))
+  }
+
+-- Encode and send a single JSON-RPC request frame to the worker's stdin.
+export func sendRequest(worker: ManagedWorker, req: RpcRequest) -> Result[(), FrameError] ! {Process}
+requires { worker.cmd != "" && req.method != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(formatFrameError(e)) > 0 } } =
+  writeFrame(worker, encodeRequest(req))
+
+-- Encode and send a batch of JSON-RPC requests as NDJSON lines to the worker's stdin.
+export func sendBatch(worker: ManagedWorker, reqs: [RpcRequest]) -> Result[(), FrameError] ! {Process}
+requires { worker.cmd != "" && reqs != [] }
+ensures { match result { Ok(_) => true, Err(e) => length(formatFrameError(e)) > 0 } } =
+  writeFrame(worker, encodeBatch(reqs))
+
+-- Close the worker's stdin pipe to signal EOF without killing the subprocess.
+export func finishInput(worker: ManagedWorker) -> () ! {Process}
+requires { worker.cmd != "" } =
+  closeProcessStdin(worker.handle)
+
+-- Close stdin and force-stop/reap an owned POSIX worker subprocess.
+export func stopWorker(worker: ManagedWorker) -> Result[(), FrameError] ! {Process}
+requires { worker.cmd != "" }
+ensures { match result { Ok(_) => true, Err(e) => length(formatFrameError(e)) > 0 } } =
+  let _ = closeProcessStdin(worker.handle) in
+  match cancelProcess(worker.handle) {
+    Ok(_) => Ok(()),
+    Err(e) => Err(TransportError(show(e)))
+  }
+
+-- Spawn a subprocess whose stdout emits NDJSON lines and dispatch decoded RpcResponses
+-- to onResponse until it returns false, the process exits, or timeouts expire.
+export func streamResponses(
+  cmd: string,
+  args: [string],
+  sourceName: string,
+  maxLineBytes: int,
+  idleTimeoutMs: int,
+  maxDurationMs: int,
+  onResponse: (Result[RpcResponse, FrameError] -> bool ! {e})
+) -> SelectStopReason ! {Stream, Process, e}
+requires { cmd != "" && sourceName != "" && maxLineBytes > 0 && idleTimeoutMs >= 0 && maxDurationMs >= 0 } =
+  let src = asyncExecProcessLines(cmd, args, sourceName, maxLineBytes) in
+  let opts = { idleTimeoutMs: idleTimeoutMs, maxDurationMs: maxDurationMs } in
+  let reason = selectEventsWith([src], opts, \ev.
+    match ev {
+      SourceText(_, line) =>
+        if trim(line) == "" then true
+        else onResponse(decodeResponse(line)),
+      ProcessExited(_, code) =>
+        if code == 0 then false
+        else onResponse(Err(WorkerExited(code, "process exited non-zero"))),
+      StreamError(se) =>
+        onResponse(Err(WorkerTimeout(show(se)))),
+      _ => true
+    }
+  ) in
+  let _ = cancelProcessSource(src) in
+  reason

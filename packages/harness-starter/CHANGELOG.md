@@ -1,0 +1,71 @@
+# Changelog
+
+## 0.13.0
+
+- Web pages, with `sunholo/web_pages`: `web_fetch` reads one, or a PDF or Office file, as Markdown. `web_search` is there if you have a key for Ollama, Brave, Exa or Tavily;
+  `WEB_SEARCH` chooses one, or `off`. Commands and MCP servers don't get to see those keys.
+
+## 0.12.0
+
+- MCP servers, with `sunholo/mcp_servers`: list them in `~/.harness/mcp.json`, in the format other agents use. It needs the `Net` capability now.
+
+## 0.11.0
+
+- A to-do list, with `sunholo/todo`: the model keeps it on longer jobs, and `/todo` shows it.
+- Questions, with `sunholo/questions`: the model can ask you to choose, and you type a number or your own words. Only where you type line
+  by line; a single command and helpers never stop to ask.
+
+## 0.10.0
+
+- Skills, with `sunholo/skills`: the model opens a `SKILL.md` when a job matches it, and `/name what to do` uses one directly. They are
+  read from `~/.harness/skills`, and from `.agents/skills` and `.claude/skills` in your home folder and in the current one.
+
+## 0.9.0
+
+- `/undo` puts back the files changed for your last message, what helpers did included. `/redo` brings the changes back. With `sunholo/undo`.
+
+## 0.8.1
+
+- New tool results that are too big to fit are shortened, with `sunholo/compaction` 0.2.0. Before, a step that read many files could pass the limit.
+
+## 0.8.0
+
+- The model can write tools of its own and use them at once, with `sunholo/extensions`. They stay in `~/.harness/extensions`.
+- Extensions can also refuse a tool call (`on_call`) or change a result (`on_result`).
+
+## 0.7.0
+
+- Also edits part of a file and searches, with `sunholo/coding_tools`: `edit`, `grep` and `glob` join `read`, `write` and `bash`.
+- `read` gives line numbers. Long output keeps its end as well as its start.
+- Commands don't see the usual variables for model keys.
+
+## 0.6.0
+
+- `-m haiku` picks a model by a short name, and `--models` lists them, with `sunholo/model_choice`. Without either, the first one with a key is used.
+- `~/.harness/models` can hold names of your own, and a command that fetches a key.
+- `--resume` goes on with the session's own model.
+- `HARNESS_MODEL` still works. It must be a name on the list, or have a `-` or `:` in it.
+
+## 0.5.0
+
+- Breaking only in that the program now also needs the `Clock` effect.
+- Conversations are saved as they happen, with `sunholo/sessions`. `--resume` goes on with the last one in the folder, also after a run that was stopped.
+
+## 0.4.0
+
+- The model can hand parts of a job to helpers that work at once, with `sunholo/subagents`. Each is another run of this
+  program: `HARNESS_COMMAND` says how to start it, `harness-starter` if left out.
+
+## 0.3.0
+
+- Runs on Claude too, with `sunholo/anthropic_messages`, when `HARNESS_MODEL` starts with `claude-`.
+- A tool call whose arguments are not valid JSON gets an error; it used to run with empty arguments.
+
+## 0.2.0
+
+- Long conversations stay inside the limit, with `sunholo/compaction`. `HARNESS_CONTEXT` sets the limit in tokens, 200,000 if left out.
+- Fixed: a tool result of more than about 10,000 characters stopped the program.
+
+## 0.1.0
+
+First release: a coding agent in one file, built on `openai_responses` and `terminal_ui`.

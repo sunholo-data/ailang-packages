@@ -1,0 +1,389 @@
+-- Pure ISO-8601 and HMS duration parser, arithmetic, and formatter.
+--
+-- Zero effects (! {}). All durations are represented as signed integer milliseconds.
+-- Calendar-dependent ISO-8601 units (Y, M before T) are rejected because they have
+-- no fixed millisecond value.
+
+module sunholo/duration/duration
+
+import std/list (length as listLen, reverse as listRev)
+import std/math (absInt, floatToInt, intToFloat, round)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (charAtOr, charCode, join, length as strLen, padLeft, split, stringToInt, substring, trim)
+
+export type Duration = {
+  ms: int
+} deriving (Eq)
+
+-- Construct a zero-length duration.
+export pure func zero() -> Duration ! {}
+ensures { result.ms == 0 }
+{
+  { ms: 0 }
+}
+
+-- Construct a duration from signed milliseconds.
+export pure func fromMs(ms: int) -> Duration ! {}
+ensures { result.ms == ms }
+{
+  { ms: ms }
+}
+
+-- Construct a duration from floating-point seconds (rounded half-away-from-zero to ms).
+export pure func fromSeconds(s: float) -> Duration ! {}
+ensures { result.ms == floatToInt(round(s * 1000.0)) }
+{
+  { ms: floatToInt(round(s * 1000.0)) }
+}
+
+-- Return total signed milliseconds.
+export pure func totalMs(d: Duration) -> int ! {}
+ensures { result == d.ms }
+{
+  d.ms
+}
+
+-- Return total signed seconds as float.
+export pure func totalSeconds(d: Duration) -> float ! {}
+ensures { result == intToFloat(d.ms) / 1000.0 }
+{
+  intToFloat(d.ms) / 1000.0
+}
+
+-- Add two durations.
+export pure func add(a: Duration, b: Duration) -> Duration ! {}
+ensures { result.ms == a.ms + b.ms }
+{
+  { ms: a.ms + b.ms }
+}
+
+-- Subtract b from a.
+export pure func sub(a: Duration, b: Duration) -> Duration ! {}
+ensures { result.ms == a.ms - b.ms }
+{
+  { ms: a.ms - b.ms }
+}
+
+-- Scale a duration by a floating-point factor (rounded to nearest ms).
+export pure func scale(d: Duration, factor: float) -> Duration ! {}
+ensures { result.ms == floatToInt(round(intToFloat(d.ms) * factor)) }
+{
+  { ms: floatToInt(round(intToFloat(d.ms) * factor)) }
+}
+
+-- Scale a duration by an integer factor.
+export pure func scaleInt(d: Duration, factor: int) -> Duration ! {}
+ensures { result.ms == d.ms * factor }
+{
+  { ms: d.ms * factor }
+}
+
+-- Negate a duration.
+export pure func negate(d: Duration) -> Duration ! {}
+ensures { result.ms == 0 - d.ms }
+{
+  { ms: 0 - d.ms }
+}
+
+-- Absolute value of a duration.
+export pure func abs(d: Duration) -> Duration ! {}
+ensures { result.ms >= 0 }
+{
+  { ms: absInt(d.ms) }
+}
+
+-- Compare two durations: -1 if a < b, 0 if equal, 1 if a > b.
+export pure func compare(a: Duration, b: Duration) -> int ! {}
+ensures { result >= -1 && result <= 1 }
+{
+  if a.ms < b.ms then -1
+  else if a.ms > b.ms then 1
+  else 0
+}
+
+pure func isDigitChar(ch: string) -> bool ! {} = {
+  if strLen(ch) != 1 then false
+  else {
+    let code = charCode(ch);
+    code >= 48 && code <= 57
+  }
+}
+
+pure func allDigits(s: string, i: int, n: int) -> bool ! {} = {
+  if i >= n then true
+  else if isDigitChar(charAtOr(s, i, "")) then allDigits(s, i + 1, n)
+  else false
+}
+
+pure func scanDigits(s: string, i: int, n: int) -> int ! {} = {
+  if i >= n then i
+  else if isDigitChar(charAtOr(s, i, "")) then scanDigits(s, i + 1, n)
+  else i
+}
+
+-- Convert fractional second digits (after '.') into rounded milliseconds (0..1000).
+pure func parseFracMs(frac: string) -> Result[int, string] ! {} = {
+  let n = strLen(frac);
+  if n == 0 then Err("empty fractional seconds")
+  else if not allDigits(frac, 0, n) then Err("non-digit in fractional seconds")
+  else {
+    let d1 = if n >= 1 then charCode(charAtOr(frac, 0, "0")) - 48 else 0;
+    let d2 = if n >= 2 then charCode(charAtOr(frac, 1, "0")) - 48 else 0;
+    let d3 = if n >= 3 then charCode(charAtOr(frac, 2, "0")) - 48 else 0;
+    let d4 = if n >= 4 then charCode(charAtOr(frac, 3, "0")) - 48 else 0;
+    let base = d1 * 100 + d2 * 10 + d3;
+    let rounded = if d4 >= 5 then base + 1 else base;
+    Ok(rounded)
+  }
+}
+
+pure func parseSign(s: string) -> (int, string) ! {} = {
+  let n = strLen(s);
+  if n > 0 then {
+    let c0 = charAtOr(s, 0, "");
+    if c0 == "-" then (-1, substring(s, 1, n))
+    else if c0 == "+" then (1, substring(s, 1, n))
+    else (1, s)
+  } else (1, s)
+}
+
+-- Parse ISO-8601 duration body after leading [+-]P.
+pure func parseIsoLoop(
+  s: string,
+  i: int,
+  n: int,
+  inTime: bool,
+  stage: int,
+  count: int,
+  accMs: int
+) -> Result[int, string] ! {} = {
+  if i >= n then
+    if count == 0 then Err("ISO-8601 duration contains no components")
+    else Ok(accMs)
+  else {
+    let ch = charAtOr(s, i, "");
+    if ch == "T" then
+      if inTime then Err("duplicate 'T' separator in ISO-8601 duration")
+      else if i + 1 >= n then Err("trailing 'T' with no time components in ISO-8601 duration")
+      else parseIsoLoop(s, i + 1, n, true, 10, count, accMs)
+    else {
+      let j = scanDigits(s, i, n);
+      if j == i then Err("expected number in ISO-8601 duration at position ${show(i)}")
+      else if j >= n then Err("missing unit designator in ISO-8601 duration")
+      else {
+        let intPartStr = substring(s, i, j);
+        match stringToInt(intPartStr) {
+          None => Err("integer overflow in ISO-8601 duration component"),
+          Some(intVal) => {
+            let nextCh = charAtOr(s, j, "");
+            if nextCh == "." || nextCh == "," then {
+              let k = scanDigits(s, j + 1, n);
+              if k == j + 1 then Err("missing digits after decimal point in ISO-8601 duration")
+              else if k >= n then Err("missing 'S' unit after fractional seconds in ISO-8601 duration")
+              else {
+                let unitCh = charAtOr(s, k, "");
+                if not inTime || unitCh != "S" then
+                  Err("fractional values are only supported for seconds (S)")
+                else if stage >= 13 then
+                  Err("duplicate or out-of-order 'S' unit in ISO-8601 duration")
+                else
+                  match parseFracMs(substring(s, j + 1, k)) {
+                    Err(e) => Err(e),
+                    Ok(fracMs) =>
+                      parseIsoLoop(s, k + 1, n, inTime, 13, count + 1, accMs + intVal * 1000 + fracMs)
+                  }
+              }
+            } else {
+              if not inTime then
+                match nextCh {
+                  "W" =>
+                    if stage >= 1 then Err("duplicate or out-of-order 'W' unit in ISO-8601 duration")
+                    else parseIsoLoop(s, j + 1, n, false, 1, count + 1, accMs + intVal * 604800000),
+                  "D" =>
+                    if stage >= 2 then Err("duplicate or out-of-order 'D' unit in ISO-8601 duration")
+                    else parseIsoLoop(s, j + 1, n, false, 2, count + 1, accMs + intVal * 86400000),
+                  "Y" => Err("calendar unit 'Y' is not supported for fixed-millisecond Duration"),
+                  "M" => Err("calendar unit 'M' is not supported before 'T'; use 'PT...M' for minutes"),
+                  _ => Err("invalid date unit '${nextCh}' in ISO-8601 duration")
+                }
+              else
+                match nextCh {
+                  "H" =>
+                    if stage >= 11 then Err("duplicate or out-of-order 'H' unit in ISO-8601 duration")
+                    else parseIsoLoop(s, j + 1, n, true, 11, count + 1, accMs + intVal * 3600000),
+                  "M" =>
+                    if stage >= 12 then Err("duplicate or out-of-order 'M' unit in ISO-8601 duration")
+                    else parseIsoLoop(s, j + 1, n, true, 12, count + 1, accMs + intVal * 60000),
+                  "S" =>
+                    if stage >= 13 then Err("duplicate or out-of-order 'S' unit in ISO-8601 duration")
+                    else parseIsoLoop(s, j + 1, n, true, 13, count + 1, accMs + intVal * 1000),
+                  _ => Err("invalid time unit '${nextCh}' in ISO-8601 duration")
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Parse an ISO-8601 duration string such as "P1DT2H30M15.5S", "P2W", "-PT45S".
+export pure func parseIso8601(input: string) -> Result[Duration, string] ! {}
+ensures { match result { Ok(_) => strLen(trim(input)) >= 3, Err(msg) => msg != "" } }
+{
+  let s = trim(input);
+  let (sign, rest) = parseSign(s);
+  let n = strLen(rest);
+  if n == 0 then Err("empty ISO-8601 duration")
+  else if charAtOr(rest, 0, "") != "P" then Err("ISO-8601 duration must start with 'P'")
+  else
+    match parseIsoLoop(rest, 1, n, false, 0, 0, 0) {
+      Err(e) => Err(e),
+      Ok(absMs) => Ok({ ms: sign * absMs })
+    }
+}
+
+pure func parseNonNegIntField(s: string, label: string) -> Result[int, string] ! {} = {
+  let n = strLen(s);
+  if n == 0 then Err("empty ${label} field in HMS duration")
+  else if not allDigits(s, 0, n) then Err("invalid ${label} field '${s}' in HMS duration")
+  else
+    match stringToInt(s) {
+      None => Err("integer overflow in ${label} field"),
+      Some(v) => Ok(v)
+    }
+}
+
+-- Parse an HMS duration string such as "02:15:30", "100:05:00.250", or "-00:01:30.5".
+export pure func parseHms(input: string) -> Result[Duration, string] ! {}
+ensures { match result { Ok(_) => strLen(trim(input)) >= 5, Err(msg) => msg != "" } }
+{
+  let s = trim(input);
+  let (sign, rest) = parseSign(s);
+  let parts = split(rest, ":");
+  match parts {
+    [hStr, mStr, secFull] =>
+      match parseNonNegIntField(hStr, "hours") {
+        Err(e) => Err(e),
+        Ok(hh) =>
+          match parseNonNegIntField(mStr, "minutes") {
+            Err(e) => Err(e),
+            Ok(mm) =>
+              if mm >= 60 then Err("minutes out of range (0..59): ${mStr}")
+              else {
+                let secParts = split(secFull, ".");
+                match secParts {
+                  [sStr] =>
+                    match parseNonNegIntField(sStr, "seconds") {
+                      Err(e) => Err(e),
+                      Ok(ss) =>
+                        if ss >= 60 then Err("seconds out of range (0..59): ${sStr}")
+                        else Ok({ ms: sign * (hh * 3600000 + mm * 60000 + ss * 1000) })
+                    },
+                  [sStr, fStr] =>
+                    match parseNonNegIntField(sStr, "seconds") {
+                      Err(e) => Err(e),
+                      Ok(ss) =>
+                        if ss >= 60 then Err("seconds out of range (0..59): ${sStr}")
+                        else
+                          match parseFracMs(fStr) {
+                            Err(e) => Err(e),
+                            Ok(fracMs) => Ok({ ms: sign * (hh * 3600000 + mm * 60000 + ss * 1000 + fracMs) })
+                          }
+                    },
+                  _ => Err("invalid seconds field '${secFull}' in HMS duration")
+                }
+              }
+          }
+      },
+    _ => Err("HMS duration must have format HH:MM:SS[.fff]")
+  }
+}
+
+pure func formatMsTrimmed(remMs: int) -> string ! {} = {
+  let raw = padLeft(show(remMs), 3, "0");
+  if remMs % 100 == 0 then substring(raw, 0, 1)
+  else if remMs % 10 == 0 then substring(raw, 0, 2)
+  else raw
+}
+
+-- Format a duration as canonical ISO-8601 (e.g. "P1DT2H30M15.5S", "PT0S", "-PT5M").
+export pure func toIso8601(d: Duration) -> string ! {}
+ensures { result != "" }
+{
+  if d.ms == 0 then "PT0S"
+  else {
+    let prefix = if d.ms < 0 then "-P" else "P";
+    let mag = absInt(d.ms);
+    let days = mag / 86400000;
+    let r1 = mag % 86400000;
+    let hours = r1 / 3600000;
+    let r2 = r1 % 3600000;
+    let mins = r2 / 60000;
+    let r3 = r2 % 60000;
+    let secs = r3 / 1000;
+    let remMs = r3 % 1000;
+
+    let datePart = if days > 0 then "${show(days)}D" else "";
+    let hasTime = hours > 0 || mins > 0 || secs > 0 || remMs > 0;
+    let hPart = if hours > 0 then "${show(hours)}H" else "";
+    let mPart = if mins > 0 then "${show(mins)}M" else "";
+    let sPart =
+      if remMs > 0 then "${show(secs)}.${formatMsTrimmed(remMs)}S"
+      else if secs > 0 then "${show(secs)}S"
+      else "";
+    let timePart = if hasTime then "T${hPart}${mPart}${sPart}" else "";
+    "${prefix}${datePart}${timePart}"
+  }
+}
+
+-- Format a duration as HH:MM:SS or HH:MM:SS.fff (with optional leading '-').
+export pure func toHms(d: Duration) -> string ! {}
+ensures { result != "" }
+{
+  let sign = if d.ms < 0 then "-" else "";
+  let mag = absInt(d.ms);
+  let hours = mag / 3600000;
+  let r1 = mag % 3600000;
+  let mins = r1 / 60000;
+  let r2 = r1 % 60000;
+  let secs = r2 / 1000;
+  let remMs = r2 % 1000;
+  let hh = padLeft(show(hours), 2, "0");
+  let mm = padLeft(show(mins), 2, "0");
+  let ss = padLeft(show(secs), 2, "0");
+  if remMs == 0 then "${sign}${hh}:${mm}:${ss}"
+  else "${sign}${hh}:${mm}:${ss}.${padLeft(show(remMs), 3, "0")}"
+}
+
+-- Format a duration as human-readable text (e.g. "1d 2h 30m 15.5s", "500ms", "0s").
+export pure func toHuman(d: Duration) -> string ! {}
+ensures { result != "" }
+{
+  if d.ms == 0 then "0s"
+  else {
+    let sign = if d.ms < 0 then "-" else "";
+    let mag = absInt(d.ms);
+    let days = mag / 86400000;
+    let r1 = mag % 86400000;
+    let hours = r1 / 3600000;
+    let r2 = r1 % 3600000;
+    let mins = r2 / 60000;
+    let r3 = r2 % 60000;
+    let secs = r3 / 1000;
+    let remMs = r3 % 1000;
+
+    let p0 = [];
+    let p1 = if days > 0 then "${show(days)}d" :: p0 else p0;
+    let p2 = if hours > 0 then "${show(hours)}h" :: p1 else p1;
+    let p3 = if mins > 0 then "${show(mins)}m" :: p2 else p2;
+    let p4 =
+      if secs > 0 && remMs > 0 then "${show(secs)}.${formatMsTrimmed(remMs)}s" :: p3
+      else if secs > 0 then "${show(secs)}s" :: p3
+      else if remMs > 0 then "${show(remMs)}ms" :: p3
+      else p3;
+    let text = join(" ", listRev(p4));
+    "${sign}${text}"
+  }
+}

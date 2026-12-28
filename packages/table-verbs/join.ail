@@ -1,0 +1,255 @@
+module sunholo/table_verbs/join
+
+import std/array as Array
+import std/list as List
+import std/map as Map
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/table_core/types (
+  ColType, TInt, TFloat, TStr, TBool,
+  CellValue, VNull,
+  Column, ColInt, ColFloat, ColStr, ColBool,
+  NamedColumn, Table,
+  TableError, ColumnNotFound, SchemaMismatch,
+  colCellAt, emptyColumn
+)
+import pkg/sunholo/table_core/table (
+  fromColumns, rowCount, colCount, colNames, hasColumn,
+  getColumn, takeRows, isValidTable
+)
+import ./verbs (rowKey)
+
+pure func checkJoinKeys(
+  left: Table,
+  right: Table,
+  by: [string]
+) -> Option[TableError] ! {} {
+  if List.length(by) == 0 then
+    Some(SchemaMismatch("join key list 'by' cannot be empty"))
+  else
+    checkJoinKeysRec(left, right, by)
+}
+
+pure func checkJoinKeysRec(
+  left: Table,
+  right: Table,
+  by: [string]
+) -> Option[TableError] ! {} {
+  match by {
+    [] => None,
+    k :: rest =>
+      if !hasColumn(left, k) then Some(ColumnNotFound(k))
+      else if !hasColumn(right, k) then Some(ColumnNotFound(k))
+      else checkJoinKeysRec(left, right, rest)
+  }
+}
+
+-- Return Some(compositeKey) iff NO key column at rowIdx is VNull (SQL NULL semantics).
+pure func nonNullKeyAt(keyCols: [Column], rowIdx: int) -> Option[string] ! {} {
+  let cells = List.map(
+    \c. match colCellAt(c, rowIdx) { Some(v) => v, None => VNull },
+    keyCols
+  );
+  let hasNull = List.any(\v. match v { VNull => true, _ => false }, cells);
+  if hasNull then None else Some(rowKey(cells))
+}
+
+pure func lookupCols(t: Table, names: [string]) -> [Column] ! {} {
+  List.filterMap(\n. match getColumn(t, n) { Ok(c) => Some(c), Err(_) => None }, names)
+}
+
+-- Build hash index from composite key -> list of right row indices (preserving order).
+pure func buildRightIndex(rightKeyCols: [Column], nrows: int) -> Map[string, [int]] ! {} {
+  let raw = List.foldl(
+    \acc ri. match nonNullKeyAt(rightKeyCols, ri) {
+      None => acc,
+      Some(k) => Map.insert(acc, k, ri :: Map.getOrElse(acc, k, []))
+    },
+    Map.empty(),
+    List.range(0, nrows)
+  );
+  Map.mapValues(\idxs. List.reverse(idxs), raw)
+}
+
+pure func projectOptArray[a](arr: Array[Option[a]], optIdxs: [Option[int]]) -> Array[Option[a]] ! {} {
+  Array.fromList(List.map(
+    \oi. match oi {
+      None => None,
+      Some(ri) => match Array.getOpt(arr, ri) { Some(v) => v, None => None }
+    },
+    optIdxs
+  ))
+}
+
+-- Project a Column along optional right-side row indices (None becomes missing).
+pure func projectNullable(col: Column, optIdxs: [Option[int]]) -> Column ! {} {
+  match col {
+    ColInt(a) => ColInt(projectOptArray(a, optIdxs)),
+    ColFloat(a) => ColFloat(projectOptArray(a, optIdxs)),
+    ColStr(a) => ColStr(projectOptArray(a, optIdxs)),
+    ColBool(a) => ColBool(projectOptArray(a, optIdxs))
+  }
+}
+
+pure func uniqueRightName(candidate: string, taken: Map[string, bool]) -> string ! {} {
+  if !Map.member(taken, candidate) then candidate
+  else uniqueRightName("${candidate}_y", taken)
+}
+
+pure func resolveRightNames(
+  names: [string],
+  taken: Map[string, bool],
+  acc: [(string, string)]
+) -> [(string, string)] ! {} {
+  match names {
+    [] => List.reverse(acc),
+    orig :: rest =>
+      let finalName = if !Map.member(taken, orig) then orig
+                      else uniqueRightName("${orig}_y", taken);
+      resolveRightNames(rest, Map.insert(taken, finalName, true), (orig, finalName) :: acc)
+  }
+}
+
+pure func joinRows(
+  left: Table,
+  right: Table,
+  by: [string],
+  isLeft: bool
+) -> Result[Table, TableError] ! {} {
+  match checkJoinKeys(left, right, by) {
+    Some(e) => Err(e),
+    None =>
+      let bySet = Map.fromList(List.map(\k. (k, true), by));
+      let leftKeyCols = lookupCols(left, by);
+      let rightKeyCols = lookupCols(right, by);
+      let rightIdx = buildRightIndex(rightKeyCols, rowCount(right));
+      let pairsRev = List.foldl(
+        \acc li. match nonNullKeyAt(leftKeyCols, li) {
+          None => if isLeft then (li, None) :: acc else acc,
+          Some(k) => match Map.lookup(rightIdx, k) {
+            None => if isLeft then (li, None) :: acc else acc,
+            Some(ris) => List.foldl(\a ri. (li, Some(ri)) :: a, acc, ris)
+          }
+        },
+        [],
+        List.range(0, rowCount(left))
+      );
+      let pairs = List.reverse(pairsRev);
+      let leftIdxs = List.map(\p. match p { (l, _) => l }, pairs);
+      let rightOptIdxs = List.map(\p. match p { (_, r) => r }, pairs);
+      match takeRows(left, leftIdxs) {
+        Err(e) => Err(e),
+        Ok(leftPart) =>
+          let rightNonKeys = List.filter(\n. !Map.member(bySet, n), colNames(right));
+          let taken0 = Map.fromList(List.map(\n. (n, true), colNames(left)));
+          let nameMap = resolveRightNames(rightNonKeys, taken0, []);
+          let leftNamed = List.filterMap(
+            \n. match getColumn(leftPart, n) { Ok(c) => Some({ name: n, col: c }), Err(_) => None },
+            colNames(leftPart)
+          );
+          let rightNamed = List.map(
+            \nm. match nm {
+              (orig, outName) =>
+                let col = match getColumn(right, orig) { Ok(c) => c, Err(_) => emptyColumn(TStr) } in
+                { name: outName, col: projectNullable(col, rightOptIdxs) }
+            },
+            nameMap
+          );
+          fromColumns(List.concat(leftNamed, rightNamed))
+      }
+  }
+}
+
+-- Inner join matching rows where all 'by' key columns are equal and non-null.
+export pure func innerJoin(
+  left: Table,
+  right: Table,
+  by: [string]
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) >= colCount(left) && isValidTable(out)
+  }
+}
+{
+  joinRows(left, right, by, false)
+}
+
+-- Left outer join keeping all left rows; unmatched or null-key rows get VNull right columns.
+export pure func leftJoin(
+  left: Table,
+  right: Table,
+  by: [string]
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) >= rowCount(left) && colCount(out) >= colCount(left) && isValidTable(out)
+  }
+}
+{
+  joinRows(left, right, by, true)
+}
+
+-- Filter left rows to those with at least one matching non-null key in right.
+export pure func semiJoin(
+  left: Table,
+  right: Table,
+  by: [string]
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(left) && rowCount(out) <= rowCount(left) && isValidTable(out)
+  }
+}
+{
+  match checkJoinKeys(left, right, by) {
+    Some(e) => Err(e),
+    None =>
+      let leftKeyCols = lookupCols(left, by);
+      let rightKeyCols = lookupCols(right, by);
+      let rightSet = buildRightIndex(rightKeyCols, rowCount(right));
+      let keep = List.foldl(
+        \acc li. match nonNullKeyAt(leftKeyCols, li) {
+          None => acc,
+          Some(k) => if Map.member(rightSet, k) then li :: acc else acc
+        },
+        [],
+        List.range(0, rowCount(left))
+      );
+      takeRows(left, List.reverse(keep))
+  }
+}
+
+-- Filter left rows to those with NO matching non-null key in right (null-key rows are retained).
+export pure func antiJoin(
+  left: Table,
+  right: Table,
+  by: [string]
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(left) && rowCount(out) <= rowCount(left) && isValidTable(out)
+  }
+}
+{
+  match checkJoinKeys(left, right, by) {
+    Some(e) => Err(e),
+    None =>
+      let leftKeyCols = lookupCols(left, by);
+      let rightKeyCols = lookupCols(right, by);
+      let rightSet = buildRightIndex(rightKeyCols, rowCount(right));
+      let keep = List.foldl(
+        \acc li. match nonNullKeyAt(leftKeyCols, li) {
+          None => li :: acc,
+          Some(k) => if !Map.member(rightSet, k) then li :: acc else acc
+        },
+        [],
+        List.range(0, rowCount(left))
+      );
+      takeRows(left, List.reverse(keep))
+  }
+}

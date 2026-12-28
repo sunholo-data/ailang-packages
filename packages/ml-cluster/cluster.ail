@@ -1,0 +1,430 @@
+-- Pure deterministic clustering algorithms built on sunholo/prng.
+--
+-- Implements k-means++ / Lloyd, DBSCAN, silhouette score, and single-linkage
+-- agglomerative clustering with zero effects (! {}) and total error handling.
+module sunholo/ml_cluster/cluster
+
+import std/array (fromList, get, length as arrLen, make, set, toList)
+import std/list (length as listLen, reverse)
+import std/math (intToFloat, sqrt)
+import std/option (None, Option, Some)
+import pkg/sunholo/prng/rng (Rng, fromSeed, nextFloat, nextRange)
+
+export type KMeansResult = {
+  centroids: [Array[float]],
+  labels: Array[int],
+  inertia: float,
+  iterations: int,
+  converged: bool
+}
+
+export type DbscanResult = {
+  labels: Array[int],
+  nClusters: int
+}
+
+pure func sqDistLoop(a: Array[float], b: Array[float], i: int, d: int, acc: float) -> float =
+  if i >= d then acc
+  else {
+    let diff = get(a, i) - get(b, i)
+    sqDistLoop(a, b, i + 1, d, acc + diff * diff)
+  }
+
+-- Squared Euclidean distance between two equal-length vectors.
+-- Returns None when lengths differ.
+export pure func sqDist(a: Array[float], b: Array[float]) -> Option[float]
+  ensures { match result { Some(v) => v >= 0.0 && arrLen(a) == arrLen(b), None => arrLen(a) != arrLen(b) } }
+{
+  let d = arrLen(a)
+  if d != arrLen(b) then None
+  else Some(sqDistLoop(a, b, 0, d, 0.0))
+}
+
+pure func allSameDim(points: [Array[float]], d: int) -> bool =
+  match points {
+    [] => true,
+    p :: rest => arrLen(p) == d && allSameDim(rest, d)
+  }
+
+pure func nearestCentroidLoop(centroids: Array[Array[float]], pt: Array[float], d: int, cIdx: int, k: int, bestIdx: int, bestDist: float) -> int =
+  if cIdx >= k then bestIdx
+  else {
+    let dist = sqDistLoop(get(centroids, cIdx), pt, 0, d, 0.0)
+    if dist < bestDist then nearestCentroidLoop(centroids, pt, d, cIdx + 1, k, cIdx, dist)
+    else nearestCentroidLoop(centroids, pt, d, cIdx + 1, k, bestIdx, bestDist)
+  }
+
+-- Predict the index of the nearest centroid for a point (ties break to lowest index).
+-- Returns None when centroids is empty or dimensions mismatch.
+export pure func predictKmeans(centroids: [Array[float]], point: Array[float]) -> Option[int]
+  ensures { match result { Some(idx) => idx >= 0 && idx < listLen(centroids), None => true } }
+{
+  match centroids {
+    [] => None,
+    c0 :: _ => {
+      let d = arrLen(point)
+      if d == 0 || (not allSameDim(centroids, d)) then None
+      else {
+        let cArr = fromList(centroids)
+        let d0 = sqDistLoop(c0, point, 0, d, 0.0)
+        Some(nearestCentroidLoop(cArr, point, d, 1, listLen(centroids), 0, d0))
+      }
+    }
+  }
+}
+
+-- ---- k-means++ initialization ----
+
+pure func minSqDistToSet(pt: Array[float], centers: [Array[float]], d: int, best: float) -> float =
+  match centers {
+    [] => best,
+    c :: rest => {
+      let dist = sqDistLoop(pt, c, 0, d, 0.0)
+      minSqDistToSet(pt, rest, d, if dist < best then dist else best)
+    }
+  }
+
+pure func computeWeights(pts: Array[Array[float]], centers: [Array[float]], d: int, i: int, n: int, total: float, acc: [float]) -> ([float], float) =
+  if i >= n then (reverse(acc), total)
+  else {
+    let w = minSqDistToSet(get(pts, i), centers, d, 1.0e300)
+    computeWeights(pts, centers, d, i + 1, n, total + w, w :: acc)
+  }
+
+pure func pickWeighted(weights: [float], target: float, i: int, running: float, fallback: int) -> int =
+  match weights {
+    [] => fallback,
+    w :: rest => {
+      let nextR = running + w
+      if nextR >= target && w > 0.0 then i
+      else pickWeighted(rest, target, i + 1, nextR, if w > 0.0 then i else fallback)
+    }
+  }
+
+pure func firstPositiveIdx(weights: [float], i: int) -> int =
+  match weights {
+    [] => 0,
+    w :: rest => if w > 0.0 then i else firstPositiveIdx(rest, i + 1)
+  }
+
+pure func kmeansPPInit(pts: Array[Array[float]], n: int, d: int, rem: int, rng: Rng, centers: [Array[float]]) -> ([Array[float]], Rng) =
+  if rem <= 0 then (reverse(centers), rng)
+  else {
+    let (weights, total) = computeWeights(pts, centers, d, 0, n, 0.0, [])
+    if total <= 0.0 then {
+      let nextIdx = listLen(centers) % n
+      kmeansPPInit(pts, n, d, rem - 1, rng, get(pts, nextIdx) :: centers)
+    } else {
+      let (u, nextR) = nextFloat(rng)
+      let target = u * total
+      let chosen = pickWeighted(weights, target, 0, 0.0, firstPositiveIdx(weights, 0))
+      kmeansPPInit(pts, n, d, rem - 1, nextR, get(pts, chosen) :: centers)
+    }
+  }
+
+-- ---- Lloyd iterations ----
+
+pure func assignAllLoop(pts: Array[Array[float]], centers: Array[Array[float]], n: int, d: int, k: int, i: int, inertiaAcc: float, lblAcc: [int]) -> ([int], float) =
+  if i >= n then (reverse(lblAcc), inertiaAcc)
+  else {
+    let pt = get(pts, i)
+    let d0 = sqDistLoop(get(centers, 0), pt, 0, d, 0.0)
+    let lbl = nearestCentroidLoop(centers, pt, d, 1, k, 0, d0)
+    let bestD = sqDistLoop(get(centers, lbl), pt, 0, d, 0.0)
+    assignAllLoop(pts, centers, n, d, k, i + 1, inertiaAcc + bestD, lbl :: lblAcc)
+  }
+
+pure func sameLabelsLoop(a: Array[int], b: Array[int], i: int, n: int) -> bool =
+  if i >= n then true
+  else if get(a, i) == get(b, i) then sameLabelsLoop(a, b, i + 1, n)
+  else false
+
+pure func meanCoordLoop(pts: Array[Array[float]], labels: Array[int], clusterId: int, j: int, n: int, i: int, sumVal: float, cnt: int) -> (float, int) =
+  if i >= n then (sumVal, cnt)
+  else if get(labels, i) == clusterId then
+    meanCoordLoop(pts, labels, clusterId, j, n, i + 1, sumVal + get(get(pts, i), j), cnt + 1)
+  else
+    meanCoordLoop(pts, labels, clusterId, j, n, i + 1, sumVal, cnt)
+
+pure func buildCentroidCoords(pts: Array[Array[float]], labels: Array[int], clusterId: int, n: int, d: int, j: int, acc: [float]) -> Option[[float]] =
+  if j >= d then Some(reverse(acc))
+  else {
+    let (s, cnt) = meanCoordLoop(pts, labels, clusterId, j, n, 0, 0.0, 0)
+    if cnt == 0 then None
+    else buildCentroidCoords(pts, labels, clusterId, n, d, j + 1, (s / intToFloat(cnt)) :: acc)
+  }
+
+pure func updateCentroidsLoop(pts: Array[Array[float]], oldCenters: Array[Array[float]], labels: Array[int], n: int, d: int, k: int, c: int, acc: [Array[float]]) -> [Array[float]] =
+  if c >= k then reverse(acc)
+  else match buildCentroidCoords(pts, labels, c, n, d, 0, []) {
+    Some(coords) => updateCentroidsLoop(pts, oldCenters, labels, n, d, k, c + 1, fromList(coords) :: acc),
+    None => updateCentroidsLoop(pts, oldCenters, labels, n, d, k, c + 1, get(oldCenters, c) :: acc)
+  }
+
+pure func lloydLoop(pts: Array[Array[float]], centers: Array[Array[float]], prevLabels: Array[int], n: int, d: int, k: int, iter: int, maxIter: int) -> KMeansResult {
+  let (lblList, inertia) = assignAllLoop(pts, centers, n, d, k, 0, 0.0, [])
+  let labels = fromList(lblList)
+  let unchanged = iter > 1 && sameLabelsLoop(prevLabels, labels, 0, n)
+  if unchanged then {
+    centroids: toList(centers),
+    labels: labels,
+    inertia: inertia,
+    iterations: iter,
+    converged: true
+  } else {
+    let newCenters = fromList(updateCentroidsLoop(pts, centers, labels, n, d, k, 0, []))
+    if iter >= maxIter then {
+      let (finalLbls, finalInertia) = assignAllLoop(pts, newCenters, n, d, k, 0, 0.0, [])
+      {
+        centroids: toList(newCenters),
+        labels: fromList(finalLbls),
+        inertia: finalInertia,
+        iterations: iter,
+        converged: false
+      }
+    } else lloydLoop(pts, newCenters, labels, n, d, k, iter + 1, maxIter)
+  }
+}
+
+-- Deterministic k-means clustering with k-means++ initialization (sunholo/prng).
+-- Returns None for empty/ragged input, dim == 0, k < 1, k > n, or maxIter < 1.
+export pure func kmeans(points: [Array[float]], k: int, maxIter: int, seed: int) -> Option[KMeansResult]
+  ensures { match result { Some(r) => listLen(r.centroids) == k && arrLen(r.labels) == listLen(points) && r.inertia >= 0.0 && r.iterations >= 1 && r.iterations <= maxIter, None => true } }
+{
+  match points {
+    [] => None,
+    p0 :: _ => {
+      let n = listLen(points)
+      let d = arrLen(p0)
+      if d == 0 || k < 1 || k > n || maxIter < 1 || (not allSameDim(points, d)) then None
+      else {
+        let pts = fromList(points)
+        let (firstIdx, rng1) = nextRange(0, n, fromSeed(seed))
+        let (initCenters, _) = kmeansPPInit(pts, n, d, k - 1, rng1, [get(pts, firstIdx)])
+        Some(lloydLoop(pts, fromList(initCenters), make(n, -1), n, d, k, 1, maxIter))
+      }
+    }
+  }
+}
+
+-- ---- DBSCAN ----
+
+pure func regionQueryLoop(pts: Array[Array[float]], target: Array[float], epsSq: float, d: int, j: int, n: int, acc: [int]) -> [int] =
+  if j >= n then reverse(acc)
+  else {
+    let dist = sqDistLoop(target, get(pts, j), 0, d, 0.0)
+    regionQueryLoop(pts, target, epsSq, d, j + 1, n, if dist <= epsSq then j :: acc else acc)
+  }
+
+pure func enqueueUnseen(neighbors: [int], labels: Array[int], queue: [int]) -> [int] =
+  match neighbors {
+    [] => queue,
+    nb :: rest =>
+      if get(labels, nb) == -2 || get(labels, nb) == -1 then
+        enqueueUnseen(rest, labels, nb :: queue)
+      else enqueueUnseen(rest, labels, queue)
+  }
+
+pure func expandCluster(pts: Array[Array[float]], n: int, d: int, epsSq: float, minPts: int, clusterId: int, queue: [int], labels: Array[int]) -> Array[int] =
+  match queue {
+    [] => labels,
+    cur :: rest => {
+      let curLbl = get(labels, cur)
+      if curLbl >= 0 then expandCluster(pts, n, d, epsSq, minPts, clusterId, rest, labels)
+      else {
+        let labels1 = set(labels, cur, clusterId)
+        if curLbl == -1 then expandCluster(pts, n, d, epsSq, minPts, clusterId, rest, labels1)
+        else {
+          let nbrs = regionQueryLoop(pts, get(pts, cur), epsSq, d, 0, n, [])
+          let nextQ = if listLen(nbrs) >= minPts then enqueueUnseen(nbrs, labels1, rest) else rest
+          expandCluster(pts, n, d, epsSq, minPts, clusterId, nextQ, labels1)
+        }
+      }
+    }
+  }
+
+-- Label encoding during scan: -2 = unvisited, -1 = noise, >= 0 = cluster id.
+pure func dbscanLoop(pts: Array[Array[float]], n: int, d: int, epsSq: float, minPts: int, i: int, clusterId: int, labels: Array[int]) -> DbscanResult =
+  if i >= n then { labels: labels, nClusters: clusterId }
+  else if get(labels, i) != -2 then dbscanLoop(pts, n, d, epsSq, minPts, i + 1, clusterId, labels)
+  else {
+    let nbrs = regionQueryLoop(pts, get(pts, i), epsSq, d, 0, n, [])
+    if listLen(nbrs) < minPts then
+      dbscanLoop(pts, n, d, epsSq, minPts, i + 1, clusterId, set(labels, i, -1))
+    else {
+      let labels1 = set(labels, i, clusterId)
+      let nextLabels = expandCluster(pts, n, d, epsSq, minPts, clusterId, enqueueUnseen(nbrs, labels1, []), labels1)
+      dbscanLoop(pts, n, d, epsSq, minPts, i + 1, clusterId + 1, nextLabels)
+    }
+  }
+
+-- Density-based clustering (DBSCAN) using Euclidean distance <= eps.
+-- Noise points receive label -1; clusters are numbered 0 .. nClusters - 1.
+-- Returns None for empty/ragged input, dim == 0, eps <= 0.0, or minPts < 1.
+export pure func dbscan(points: [Array[float]], eps: float, minPts: int) -> Option[DbscanResult]
+  ensures { match result { Some(r) => arrLen(r.labels) == listLen(points) && r.nClusters >= 0 && eps > 0.0 && minPts >= 1, None => true } }
+{
+  match points {
+    [] => None,
+    p0 :: _ => {
+      let n = listLen(points)
+      let d = arrLen(p0)
+      if d == 0 || eps <= 0.0 || minPts < 1 || (not allSameDim(points, d)) then None
+      else Some(dbscanLoop(fromList(points), n, d, eps * eps, minPts, 0, 0, make(n, -2)))
+    }
+  }
+}
+
+-- ---- Silhouette score ----
+
+pure func uniqueLabelsLoop(labels: Array[int], i: int, n: int, acc: [int]) -> [int] =
+  if i >= n then reverse(acc)
+  else {
+    let l = get(labels, i)
+    if containsInt(acc, l) then uniqueLabelsLoop(labels, i + 1, n, acc)
+    else uniqueLabelsLoop(labels, i + 1, n, l :: acc)
+  }
+
+pure func containsInt(xs: [int], target: int) -> bool =
+  match xs {
+    [] => false,
+    x :: rest => x == target || containsInt(rest, target)
+  }
+
+pure func meanDistToCluster(pts: Array[Array[float]], labels: Array[int], i: int, targetLbl: int, n: int, d: int, j: int, sumD: float, cnt: int) -> Option[float] =
+  if j >= n then (if cnt == 0 then None else Some(sumD / intToFloat(cnt)))
+  else if j != i && get(labels, j) == targetLbl then
+    meanDistToCluster(pts, labels, i, targetLbl, n, d, j + 1, sumD + sqrt(sqDistLoop(get(pts, i), get(pts, j), 0, d, 0.0)), cnt + 1)
+  else meanDistToCluster(pts, labels, i, targetLbl, n, d, j + 1, sumD, cnt)
+
+pure func minOtherClusterDist(pts: Array[Array[float]], labels: Array[int], i: int, ownLbl: int, uniqueLbls: [int], n: int, d: int, best: float) -> float =
+  match uniqueLbls {
+    [] => best,
+    l :: rest =>
+      if l == ownLbl then minOtherClusterDist(pts, labels, i, ownLbl, rest, n, d, best)
+      else match meanDistToCluster(pts, labels, i, l, n, d, 0, 0.0, 0) {
+        Some(md) => minOtherClusterDist(pts, labels, i, ownLbl, rest, n, d, if md < best then md else best),
+        None => minOtherClusterDist(pts, labels, i, ownLbl, rest, n, d, best)
+      }
+  }
+
+pure func silhouetteLoop(pts: Array[Array[float]], labels: Array[int], uniqueLbls: [int], n: int, d: int, i: int, acc: float) -> float =
+  if i >= n then acc / intToFloat(n)
+  else {
+    let own = get(labels, i)
+    let s = match meanDistToCluster(pts, labels, i, own, n, d, 0, 0.0, 0) {
+      None => 0.0,
+      Some(a) => {
+        let b = minOtherClusterDist(pts, labels, i, own, uniqueLbls, n, d, 1.0e300)
+        let denom = if a > b then a else b
+        if denom <= 0.0 then 0.0 else (b - a) / denom
+      }
+    }
+    silhouetteLoop(pts, labels, uniqueLbls, n, d, i + 1, acc + s)
+  }
+
+-- Mean silhouette coefficient in [-1.0, 1.0] across all points.
+-- Matches sklearn.metrics.silhouette_score with Euclidean distance.
+-- Returns None for empty/ragged input, length mismatch, n < 2, or < 2 distinct labels.
+export pure func silhouetteScore(points: [Array[float]], labels: Array[int]) -> Option[float]
+  ensures { match result { Some(v) => v >= -1.0 && v <= 1.0, None => true } }
+{
+  match points {
+    [] => None,
+    p0 :: _ => {
+      let n = listLen(points)
+      let d = arrLen(p0)
+      if n < 2 || d == 0 || arrLen(labels) != n || (not allSameDim(points, d)) then None
+      else {
+        let uniq = uniqueLabelsLoop(labels, 0, n, [])
+        if listLen(uniq) < 2 then None
+        else {
+          let s = silhouetteLoop(fromList(points), labels, uniq, n, d, 0, 0.0)
+          Some(if s < -1.0 then -1.0 else if s > 1.0 then 1.0 else s)
+        }
+      }
+    }
+  }
+}
+
+-- ---- Single-linkage agglomerative clustering ----
+
+pure func findClosestPairInner(pts: Array[Array[float]], labels: Array[int], n: int, d: int, i: int, j: int, bestA: int, bestB: int, bestDist: float) -> (int, int, float) =
+  if j >= n then (bestA, bestB, bestDist)
+  else {
+    let li = get(labels, i)
+    let lj = get(labels, j)
+    if li == lj then findClosestPairInner(pts, labels, n, d, i, j + 1, bestA, bestB, bestDist)
+    else {
+      let dist = sqDistLoop(get(pts, i), get(pts, j), 0, d, 0.0)
+      if dist < bestDist then findClosestPairInner(pts, labels, n, d, i, j + 1, li, lj, dist)
+      else findClosestPairInner(pts, labels, n, d, i, j + 1, bestA, bestB, bestDist)
+    }
+  }
+
+pure func findClosestPairOuter(pts: Array[Array[float]], labels: Array[int], n: int, d: int, i: int, bestA: int, bestB: int, bestDist: float) -> (int, int) =
+  if i >= n - 1 then (bestA, bestB)
+  else {
+    let (a1, b1, d1) = findClosestPairInner(pts, labels, n, d, i, i + 1, bestA, bestB, bestDist)
+    findClosestPairOuter(pts, labels, n, d, i + 1, a1, b1, d1)
+  }
+
+pure func mergeLabelsLoop(labels: Array[int], fromLbl: int, toLbl: int, i: int, n: int, acc: [int]) -> [int] =
+  if i >= n then reverse(acc)
+  else {
+    let l = get(labels, i)
+    mergeLabelsLoop(labels, fromLbl, toLbl, i + 1, n, (if l == fromLbl then toLbl else l) :: acc)
+  }
+
+pure func aggloLoop(pts: Array[Array[float]], labels: Array[int], n: int, d: int, nClusters: int, targetK: int) -> Array[int] =
+  if nClusters <= targetK then labels
+  else {
+    let (a, b) = findClosestPairOuter(pts, labels, n, d, 0, -1, -1, 1.0e300)
+    if a < 0 || b < 0 then labels
+    else {
+      let keep = if a < b then a else b
+      let drop = if a < b then b else a
+      let next = fromList(mergeLabelsLoop(labels, drop, keep, 0, n, []))
+      aggloLoop(pts, next, n, d, nClusters - 1, targetK)
+    }
+  }
+
+pure func indexOfInt(xs: [int], target: int, idx: int) -> int =
+  match xs {
+    [] => -1,
+    x :: rest => if x == target then idx else indexOfInt(rest, target, idx + 1)
+  }
+
+pure func canonicalizeLabels(labels: Array[int], n: int) -> Array[int] {
+  let uniq = uniqueLabelsLoop(labels, 0, n, [])
+  fromList(remapLoop(labels, uniq, 0, n, []))
+}
+
+pure func remapLoop(labels: Array[int], uniq: [int], i: int, n: int, acc: [int]) -> [int] =
+  if i >= n then reverse(acc)
+  else remapLoop(labels, uniq, i + 1, n, indexOfInt(uniq, get(labels, i), 0) :: acc)
+
+pure func initSeqLoop(i: int, n: int, acc: [int]) -> [int] =
+  if i >= n then reverse(acc)
+  else initSeqLoop(i + 1, n, i :: acc)
+
+-- Single-linkage agglomerative clustering returning canonical cluster ids 0 .. k - 1
+-- (ordered by first occurrence). Ties break deterministically by lowest index.
+-- Returns None for empty/ragged input, dim == 0, k < 1, or k > n.
+export pure func agglomerativeSingle(points: [Array[float]], k: int) -> Option[Array[int]]
+  ensures { match result { Some(lbls) => arrLen(lbls) == listLen(points) && k >= 1 && k <= listLen(points), None => true } }
+{
+  match points {
+    [] => None,
+    p0 :: _ => {
+      let n = listLen(points)
+      let d = arrLen(p0)
+      if d == 0 || k < 1 || k > n || (not allSameDim(points, d)) then None
+      else {
+        let labels0 = fromList(initSeqLoop(0, n, []))
+        let merged = aggloLoop(fromList(points), labels0, n, d, n, k)
+        Some(canonicalizeLabels(merged, n))
+      }
+    }
+  }
+}

@@ -59,6 +59,31 @@ export func main() -> () ! {IO, FS, Net} =
 | [sunholo/specstore](packages/specstore/) | Tagging specifications as files: a YAML standard (decided / proposed / open rules) drives the checks, the readable guide and an .xlsx view of versioned specs and QA rounds; IFC-labelled structure audit; Z3-proved version and QA rules | IO, FS, Env, Declassify | [Guide](packages/specstore/AGENT.md) |
 | [sunholo/decisions](packages/decisions/) | Typed decisions from TypeSafe Jev (System One): Noul/Choice/Score + JSON-structured variants, distribution analytics, three-way detection gating, composite scores, ML features, self-consistency | Net, Env (IO in `_smoke.ail` only) | [Guide](packages/decisions/AGENT.md) |
 
+### Harness Packages
+
+Parts for building a coding agent or any other chat program. Start from `harness_starter`.
+
+| Package | Description | Effects | AGENT.md |
+|---------|-------------|---------|----------|
+| [sunholo/harness_starter](packages/harness-starter/) | A small coding agent in one file, to copy and change | IO, FS, Env, Process, Stream, SharedMem, Clock | [Guide](packages/harness-starter/AGENT.md) |
+| [sunholo/anthropic_messages](packages/anthropic-messages/) | Claude's Messages API: streaming, tools, caching, reasoning kept between steps | Stream, SharedMem | [Guide](packages/anthropic-messages/AGENT.md) |
+| [sunholo/openai_responses](packages/openai-responses/) | OpenAI's Responses API: streaming, tools, reasoning kept between steps | Stream, SharedMem | [Guide](packages/openai-responses/AGENT.md) |
+| [sunholo/background_jobs](packages/background-jobs/) | Commands and helpers that run while an agent goes on, and tell it when they end | FS, Process, Clock | [Guide](packages/background-jobs/AGENT.md) |
+| [sunholo/coding_tools](packages/coding-tools/) | Read, write, edit, bash, grep and glob, with two ways to edit | FS, Process | [Guide](packages/coding-tools/AGENT.md) |
+| [sunholo/compaction](packages/compaction/) | Keeps long conversations inside the model's limit; swap in your own method | Pure | [Guide](packages/compaction/AGENT.md) |
+| [sunholo/extensions](packages/extensions/) | The model writes its own tools and hooks as AILANG files, and uses them at once | FS, Process | [Guide](packages/extensions/AGENT.md) |
+| [sunholo/mcp_servers](packages/mcp-servers/) | MCP servers for agents: reads `mcp.json`, starts local servers, calls remote ones | FS, Env, Process, Stream, SharedMem, Clock, Net | [Guide](packages/mcp-servers/AGENT.md) |
+| [sunholo/model_choice](packages/model-choice/) | Short names for models, a list of your own, and keys fetched by a command | FS, Env, Process | [Guide](packages/model-choice/AGENT.md) |
+| [sunholo/questions](packages/questions/) | An agent asks the person to choose; their next message is the answer | none | [Guide](packages/questions/AGENT.md) |
+| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, and goes on with it later | FS | [Guide](packages/sessions/AGENT.md) |
+| [sunholo/skills](packages/skills/) | Folders of instructions (`SKILL.md`) an agent opens only when a job needs them | FS | [Guide](packages/skills/AGENT.md) |
+| [sunholo/subagents](packages/subagents/) | Hands parts of a job to helpers that work at once | FS, IO, Process, Stream | [Guide](packages/subagents/AGENT.md) |
+| [sunholo/todo](packages/todo/) | A to-do list an agent keeps while it works, read back from its conversation | none | [Guide](packages/todo/AGENT.md) |
+| [sunholo/undo](packages/undo/) | Takes back the file changes an agent made for the last message, and redoes them | FS | [Guide](packages/undo/AGENT.md) |
+| [sunholo/web_pages](packages/web-pages/) | Reads a web page, a PDF or an Office file as Markdown, and searches with the service you have a key for | Net, Env, FS, Process | [Guide](packages/web-pages/AGENT.md) |
+| [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
+| [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal | Pure | [Guide](packages/tern-surface/AGENT.md) |
+
 ### Billing Packages (DocParse)
 
 | Package | Description | Effects | AGENT.md |

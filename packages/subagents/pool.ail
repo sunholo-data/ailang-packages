@@ -1,0 +1,92 @@
+module sunholo/subagents/pool
+
+-- Runs several commands at once and collects what they print. A helper is a process of its own, so one
+-- that breaks can't harm the rest, and stopping the program that called runAll stops them all.
+import std/fs (readFileResult, appendFileResult, removeFileResult)
+import std/list (map, filter, any, take, drop, foldlE, reverse, length as listLength)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/stream (StreamSource, StreamEvent, SourceText, ProcessExited, asyncExecProcessLines, selectEventsWith)
+import std/string (split, indexOf, substring, length, startsWith, stringToInt, join)
+
+export type Job = { name: string, command: string, arguments: [string] }
+
+export type Ended = { name: string, code: int, lines: [string] }
+
+-- `lines` is newest first while it runs.
+type Running = { n: int, job: Job, source: StreamSource, lines: [string], code: int, over: bool }
+
+-- A stream handler can't keep state, so what arrives waits in the file `inbox` until the handler returns.
+func keep(inbox: string, e: StreamEvent) -> bool ! {FS} = match e {
+  SourceText(who, line) => {
+    let _ = appendFileResult(inbox, "${who} t${line}\n")
+    true
+  },
+  ProcessExited(who, code) => {
+    let _ = appendFileResult(inbox, "${who} x${show(code)}\n")
+    false
+  },
+  _ => true
+}
+
+func begin(n: int, j: Job) -> Running ! {Process, Stream} = { n: n, job: j, source: asyncExecProcessLines(j.command, j.arguments, show(n), 1), lines: [], code: 0, over: false }
+
+func beginAll(n: int, jobs: [Job]) -> [Running] ! {Process, Stream} = match jobs {
+  [] => [],
+  j :: rest => {
+    let r = begin(n, j)
+    r :: beginAll(n + 1, rest)
+  }
+}
+
+func note[e](rs: [Running], row: string, heard: (string, string) -> () ! {e}) -> [Running] ! {e} = match indexOf(row, " ") {
+  None => rs,
+  Some(at) => {
+    let who = substring(row, 0, at)
+    let ended = startsWith(substring(row, at + 1, length(row)), "x")
+    let text = substring(row, at + 2, length(row))
+    if ended then () else match filter(\r. show(r.n) == who, rs) {
+      r :: _ => heard(r.job.name, text),
+      [] => ()
+    }
+    map(\r. if show(r.n) != who then r else if ended then { r | over: true, code: match stringToInt(text) { Some(c) => c, None => 1 } } else { r | lines: text :: r.lines }, rs)
+  }
+}
+
+func listen[e](rs: [Running], inbox: string, heard: (string, string) -> () ! {e}) -> [Running] ! {FS, Stream, e} {
+  let _ = selectEventsWith(map(\r. r.source, rs), { idleTimeoutMs: 100, maxDurationMs: 200 }, \e. keep(inbox, e))
+  match readFileResult(inbox) {
+    Err(_) => rs,
+    Ok(t) => {
+      let _ = removeFileResult(inbox)
+      foldlE(\acc row. note(acc, row, heard), rs, split(t, "\n"))
+    }
+  }
+}
+
+pure func min(a: int, b: int) -> int = if a < b then a else b
+
+func go[e](running: [Running], waiting: [Job], next: int, atOnce: int, inbox: string, done: [(int, Ended)], heard: (string, string) -> () ! {e}) -> [(int, Ended)] ! {FS, Process, Stream, e} {
+  let room = min(atOnce - listLength(running), listLength(waiting))
+  let all = running ++ beginAll(next, take(room, waiting))
+  if listLength(all) == 0 then done else {
+    let rs = listen(all, inbox, heard)
+    let over = map(\r. (r.n, { name: r.job.name, code: r.code, lines: reverse(r.lines) }), filter(\r. r.over, rs))
+    go(filter(\r. not r.over, rs), drop(room, waiting), next + room, atOnce, inbox, done ++ over, heard)
+  }
+}
+
+pure func inOrder(n: int, last: int, done: [(int, Ended)]) -> [Ended] = if n > last then [] else match filter(\d. match d { (k, _) => k == n }, done) {
+  (_, e) :: _ => e :: inOrder(n + 1, last, done),
+  [] => inOrder(n + 1, last, done)
+}
+
+-- Runs every job, at most `atOnce` together, and returns when all have ended, in the order given.
+-- `heard` gets each line as it comes, with the job's name. `inbox` is a path for a file that may be
+-- created and removed: use one that no other run uses.
+export func runAll[e](jobs: [Job], atOnce: int, inbox: string, heard: (string, string) -> () ! {e}) -> [Ended] ! {FS, Process, Stream, e}
+ensures { listLength(result) == listLength(jobs) }
+{
+  let _ = removeFileResult(inbox)
+  inOrder(1, listLength(jobs), go([], jobs, 1, if atOnce < 1 then 1 else atOnce, inbox, [], heard))
+}

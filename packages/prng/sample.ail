@@ -1,0 +1,127 @@
+-- Categorical selection, shuffling, bootstrap resampling, and bulk float generators.
+--
+-- Pure (! {}) and deterministic with explicit Rng threading.
+module sunholo/prng/sample
+
+import std/array (fromList, get, length, set)
+import std/list (reverse)
+import std/result (Err, Ok, Result)
+import ./dist (nextNormal)
+import ./rng (Rng, nextFloat, nextRange)
+
+-- Validate weights and compute (totalWeight, lastPositiveIndex).
+pure func weightSumLoop(ws: Array[float], i: int, n: int, total: float, lastPos: int) -> Result[(float, int), string] =
+  if i >= n then
+    if total > 0.0 && lastPos >= 0 then Ok((total, lastPos))
+    else Err("chooseCategorical: total weight must be positive")
+  else {
+    let w = get(ws, i)
+    if w != w || w < 0.0 then Err("chooseCategorical: weights must be non-negative and non-NaN")
+    else {
+      let nextLast = if w > 0.0 then i else lastPos
+      weightSumLoop(ws, i + 1, n, total + w, nextLast)
+    }
+  }
+
+pure func findCategorical(ws: Array[float], i: int, n: int, target: float, cum: float, lastPos: int) -> int =
+  if i >= n then lastPos
+  else {
+    let nextCum = cum + get(ws, i)
+    if nextCum > target then i
+    else findCategorical(ws, i + 1, n, target, nextCum, lastPos)
+  }
+
+-- Draw an index in [0, length(weights)) proportional to non-negative weights.
+-- Returns Err on empty array, negative/NaN weights, or non-positive total weight.
+export pure func chooseCategorical(weights: Array[float], rng: Rng) -> Result[(int, Rng), string]
+  ensures { match result { Ok((idx, r1)) => idx >= 0 && idx < length(weights) && r1.gamma == rng.gamma, Err(_) => true } }
+{
+  let n = length(weights)
+  if n == 0 then Err("chooseCategorical: weights array must be non-empty")
+  else match weightSumLoop(weights, 0, n, 0.0, -1) {
+    Err(msg) => Err(msg),
+    Ok((total, lastPos)) => {
+      let (u, r1) = nextFloat(rng)
+      let idx = findCategorical(weights, 0, n, u * total, 0.0, lastPos)
+      Ok((idx, r1))
+    }
+  }
+}
+
+-- Fisher-Yates shuffle loop (descending index i from n - 1 down to 1).
+-- Note: std/array.set is copy-on-write O(n), so shuffle is O(n^2) on immutable Arrays.
+pure func shuffleLoop[a](arr: Array[a], i: int, rng: Rng) -> (Array[a], Rng) =
+  if i <= 0 then (arr, rng)
+  else {
+    let (j, r1) = nextRange(0, i + 1, rng)
+    let nextArr =
+      if j == i then arr
+      else {
+        let vi = get(arr, i)
+        let vj = get(arr, j)
+        set(set(arr, i, vj), j, vi)
+      }
+    shuffleLoop(nextArr, i - 1, r1)
+  }
+
+-- Return a uniformly shuffled copy of xs using Fisher-Yates.
+export pure func shuffle[a](xs: Array[a], rng: Rng) -> (Array[a], Rng)
+  ensures { match result { (ys, r1) => length(ys) == length(xs) && r1.gamma == rng.gamma } }
+{
+  let n = length(xs)
+  if n <= 1 then (xs, rng)
+  else shuffleLoop(xs, n - 1, rng)
+}
+
+pure func bootstrapLoop[a](xs: Array[a], n: int, remaining: int, acc: [a], rng: Rng) -> ([a], Rng) =
+  if remaining <= 0 then (reverse(acc), rng)
+  else {
+    let (idx, r1) = nextRange(0, n, rng)
+    bootstrapLoop(xs, n, remaining - 1, get(xs, idx) :: acc, r1)
+  }
+
+-- Draw sampleSize elements uniformly with replacement from xs in O(sampleSize) time.
+-- Returns Err if xs is empty or sampleSize < 0.
+export pure func bootstrapSample[a](xs: Array[a], sampleSize: int, rng: Rng) -> Result[(Array[a], Rng), string]
+  ensures { match result { Ok((ys, r1)) => length(ys) == sampleSize && r1.gamma == rng.gamma, Err(_) => length(xs) == 0 || sampleSize < 0 } }
+{
+  let n = length(xs)
+  if n == 0 then Err("bootstrapSample: source array must be non-empty")
+  else if sampleSize < 0 then Err("bootstrapSample: sampleSize must be non-negative")
+  else {
+    let (sampled, r1) = bootstrapLoop(xs, n, sampleSize, [], rng)
+    Ok((fromList(sampled), r1))
+  }
+}
+
+pure func uniformFloatsLoop(remaining: int, acc: [float], rng: Rng) -> ([float], Rng) =
+  if remaining <= 0 then (reverse(acc), rng)
+  else {
+    let (u, r1) = nextFloat(rng)
+    uniformFloatsLoop(remaining - 1, u :: acc, r1)
+  }
+
+-- Generate `count` uniform floats in [0.0, 1.0) in O(count) time.
+export pure func uniformFloats(count: int, rng: Rng) -> (Array[float], Rng)
+  requires { count >= 0 }
+  ensures { match result { (ys, r1) => length(ys) == count && r1.gamma == rng.gamma } }
+{
+  let (xs, r1) = uniformFloatsLoop(count, [], rng)
+  (fromList(xs), r1)
+}
+
+pure func normalFloatsLoop(remaining: int, acc: [float], rng: Rng) -> ([float], Rng) =
+  if remaining <= 0 then (reverse(acc), rng)
+  else {
+    let (z, r1) = nextNormal(rng)
+    normalFloatsLoop(remaining - 1, z :: acc, r1)
+  }
+
+-- Generate `count` standard normal floats N(0, 1) in O(count) time.
+export pure func normalFloats(count: int, rng: Rng) -> (Array[float], Rng)
+  requires { count >= 0 }
+  ensures { match result { (ys, r1) => length(ys) == count && r1.gamma == rng.gamma } }
+{
+  let (xs, r1) = normalFloatsLoop(count, [], rng)
+  (fromList(xs), r1)
+}

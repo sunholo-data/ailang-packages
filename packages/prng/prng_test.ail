@@ -1,0 +1,297 @@
+module sunholo/prng/prng_test
+
+import std/array (fromList, get, length, sum)
+import std/list (sortBy)
+import std/math (absFloat, intToFloat)
+import std/result (Err, Ok)
+import ./rng (Rng, fromSeed, gammaOf, nextBernoulli, nextBool, nextFloat, nextInt, nextRange, split, stateOf, wordToUnitFloat)
+import ./dist (nextBeta, nextBinomial, nextExponential, nextGamma, nextNormal, nextNormalWith, nextPoisson)
+import ./sample (bootstrapSample, chooseCategorical, normalFloats, shuffle, uniformFloats)
+
+pure func approx(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+pure func drawInts(rng: Rng, n: int, acc: [int]) -> [int] =
+  if n <= 0 then acc
+  else {
+    let (v, r1) = nextInt(rng)
+    drawInts(r1, n - 1, v :: acc)
+  }
+
+pure func sampleMeanVar(xs: Array[float]) -> (float, float) {
+  let n = length(xs)
+  let nf = intToFloat(n)
+  let m = sum(xs) / nf
+  (m, ssLoop(xs, 0, n, m, 0.0) / nf)
+}
+
+pure func ssLoop(xs: Array[float], i: int, n: int, m: float, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let d = get(xs, i) - m
+    ssLoop(xs, i + 1, n, m, acc + d * d)
+  }
+
+pure func collectDist(n: int, rng: Rng, f: (Rng -> (float, Rng)), acc: [float]) -> [float] =
+  if n <= 0 then acc
+  else {
+    let (v, r1) = f(rng)
+    collectDist(n - 1, r1, f, v :: acc)
+  }
+
+pure func collectIntDist(n: int, rng: Rng, f: (Rng -> (int, Rng)), acc: [float]) -> [float] =
+  if n <= 0 then acc
+  else {
+    let (v, r1) = f(rng)
+    collectIntDist(n - 1, r1, f, intToFloat(v) :: acc)
+  }
+
+pure func countTrue(n: int, rng: Rng, p: float, acc: int) -> int =
+  if n <= 0 then acc
+  else {
+    let (b, r1) = nextBernoulli(p, rng)
+    countTrue(n - 1, r1, p, if b then acc + 1 else acc)
+  }
+
+pure func checkCatCounts(ws: Array[float], n: int, rng: Rng, c0: int, c1: int, c2: int) -> (int, int, int) =
+  if n <= 0 then (c0, c1, c2)
+  else match chooseCategorical(ws, rng) {
+    Err(_) => (-1, -1, -1),
+    Ok((idx, r1)) =>
+      if idx == 0 then checkCatCounts(ws, n - 1, r1, c0 + 1, c1, c2)
+      else if idx == 1 then checkCatCounts(ws, n - 1, r1, c0, c1 + 1, c2)
+      else checkCatCounts(ws, n - 1, r1, c0, c1, c2 + 1)
+  }
+
+-- Frozen SplitMix64 reference vectors (Python 3 uint64 -> signed int64 exact)
+test "frozen splitmix64 seed=0" {
+  let (v1, r1) = nextInt(fromSeed(0))
+  let (v2, r2) = nextInt(r1)
+  let (v3, r3) = nextInt(r2)
+  let (v4, _) = nextInt(r3)
+  assert v1 == -2152535657050944081
+  assert v2 == 7960286522194355700
+  assert v3 == 487617019471545679
+  assert v4 == -537132696929009172
+}
+
+test "frozen splitmix64 seed=1" {
+  let (v1, r1) = nextInt(fromSeed(1))
+  let (v2, r2) = nextInt(r1)
+  let (v3, r3) = nextInt(r2)
+  let (v4, _) = nextInt(r3)
+  assert v1 == -7995527694508729151
+  assert v2 == -4689498862643123097
+  assert v3 == -534904783426661026
+  assert v4 == 8196980753821780235
+}
+
+test "frozen splitmix64 seed=42" {
+  let (v1, r1) = nextInt(fromSeed(42))
+  let (v2, r2) = nextInt(r1)
+  let (v3, r3) = nextInt(r2)
+  let (v4, _) = nextInt(r3)
+  assert v1 == -4767286540954276203
+  assert v2 == 2949826092126892291
+  assert v3 == 5139283748462763858
+  assert v4 == 6349198060258255764
+}
+
+test "frozen splitmix64 seed=-1" {
+  let (v1, r1) = nextInt(fromSeed(-1))
+  let (v2, r2) = nextInt(r1)
+  let (v3, r3) = nextInt(r2)
+  let (v4, _) = nextInt(r3)
+  assert v1 == -1956407806741107680
+  assert v2 == -1612297016619662647
+  assert v3 == 4048727598324417001
+  assert v4 == 7862637804313477842
+}
+
+test "frozen splitmix64 nextFloat seed=42" {
+  let (u1, r1) = nextFloat(fromSeed(42))
+  let (u2, r2) = nextFloat(r1)
+  let (u3, _) = nextFloat(r2)
+  assert approx(u1, 0.7415648787718233, 1.0e-15)
+  assert approx(u2, 0.1599103928769201, 1.0e-15)
+  assert approx(u3, 0.27860113025513866, 1.0e-15)
+}
+
+test "frozen split vectors seed=42" {
+  let (left, right) = split(fromSeed(42))
+  assert stateOf(left) == -4767286540954276203
+  assert gammaOf(left) == 2949826092126892291
+  assert stateOf(right) == 5139283748462763858
+  assert gammaOf(right) == -8218924759520530909
+  let (lv, _) = nextInt(left)
+  let (rv, _) = nextInt(right)
+  assert lv == -794343712025538495
+  assert rv == -6142686507384529667
+  -- Child gammas must be odd for full period
+  assert (gammaOf(left) & 1) == 1
+  assert (gammaOf(right) & 1) == 1
+}
+
+test "frozen box-muller and exponential seed=42" {
+  let (z0, _) = nextNormal(fromSeed(42))
+  let (e0, _) = nextExponential(2.5, fromSeed(42))
+  assert approx(z0, 0.4147197504315306, 1.0e-12)
+  assert approx(e0, 0.5412442392976058, 1.0e-12)
+}
+
+test "deterministic replay across identical seeds" {
+  let a = drawInts(fromSeed(999), 20, [])
+  let b = drawInts(fromSeed(999), 20, [])
+  let c = drawInts(fromSeed(1000), 20, [])
+  assert a == b
+  assert a != c
+}
+
+test "nextRange bounds including negative spans" {
+  let r0 = fromSeed(7)
+  let (v1, r1) = nextRange(-10, 10, r0)
+  let (v2, r2) = nextRange(5, 6, r1)
+  let (v3, _) = nextRange(100, 105, r2)
+  assert v1 >= -10 && v1 < 10
+  assert v2 == 5
+  assert v3 >= 100 && v3 < 105
+}
+
+test "nextBool and nextBernoulli sanity" {
+  let (b0, _) = nextBool(fromSeed(42))
+  assert b0 == true
+  let hits = countTrue(1000, fromSeed(123), 0.3, 0)
+  assert hits > 230 && hits < 370
+}
+
+test "uniform and normal bulk moment sanity" {
+  let (us, _) = uniformFloats(2000, fromSeed(101))
+  let (um, uv) = sampleMeanVar(us)
+  -- Uniform(0,1): mean=0.5, var=1/12=0.08333
+  assert approx(um, 0.5, 0.04)
+  assert approx(uv, 1.0 / 12.0, 0.02)
+
+  let (zs, _) = normalFloats(2000, fromSeed(202))
+  let (zm, zv) = sampleMeanVar(zs)
+  -- N(0,1): mean=0, var=1
+  assert approx(zm, 0.0, 0.1)
+  assert approx(zv, 1.0, 0.15)
+
+  let (zw, _) = nextNormalWith(10.0, 2.5, fromSeed(42))
+  assert approx(zw, 10.0 + 2.5 * 0.4147197504315306, 1.0e-12)
+}
+
+test "exponential gamma beta moment sanity" {
+  -- Exp(2.0): mean=0.5, var=0.25
+  let es = fromList(collectDist(1500, fromSeed(303), \r. nextExponential(2.0, r), []))
+  let (em, ev) = sampleMeanVar(es)
+  assert approx(em, 0.5, 0.07)
+  assert approx(ev, 0.25, 0.08)
+
+  -- Gamma(shape=3.0, scale=2.0): mean=6.0, var=12.0
+  let gs = fromList(collectDist(1500, fromSeed(404), \r. nextGamma(3.0, 2.0, r), []))
+  let (gm, gv) = sampleMeanVar(gs)
+  assert approx(gm, 6.0, 0.5)
+  assert approx(gv, 12.0, 2.5)
+
+  -- Gamma(shape=0.5, scale=1.0): mean=0.5, var=0.5 (exercises Ahrens-Dieter boost)
+  let gsSmall = fromList(collectDist(1500, fromSeed(405), \r. nextGamma(0.5, 1.0, r), []))
+  let (gsm, gsv) = sampleMeanVar(gsSmall)
+  assert approx(gsm, 0.5, 0.1)
+  assert approx(gsv, 0.5, 0.2)
+
+  -- Beta(2.0, 5.0): mean=2/7=0.2857, var=10/(49*8)=0.02551
+  let bs = fromList(collectDist(1500, fromSeed(505), \r. nextBeta(2.0, 5.0, r), []))
+  let (bm, bv) = sampleMeanVar(bs)
+  assert approx(bm, 2.0 / 7.0, 0.03)
+  assert approx(bv, 10.0 / 392.0, 0.01)
+}
+
+test "poisson knuth and ptrs moment sanity" {
+  -- Poisson(4.0): Knuth path, mean=4.0, var=4.0
+  let psSmall = fromList(collectIntDist(1500, fromSeed(606), \r. nextPoisson(4.0, r), []))
+  let (psm, psv) = sampleMeanVar(psSmall)
+  assert approx(psm, 4.0, 0.25)
+  assert approx(psv, 4.0, 0.8)
+
+  -- Poisson(100.0): PTRS path, mean=100.0, var=100.0
+  let psLarge = fromList(collectIntDist(1500, fromSeed(707), \r. nextPoisson(100.0, r), []))
+  let (plm, plv) = sampleMeanVar(psLarge)
+  assert approx(plm, 100.0, 1.5)
+  assert approx(plv, 100.0, 18.0)
+
+  let (p0, _) = nextPoisson(0.0, fromSeed(1))
+  assert p0 == 0
+}
+
+test "binomial bernoulli waiting-time and btrs sanity" {
+  -- Bernoulli path: n=20, p=0.4 => mean=8.0, var=4.8
+  let b1 = fromList(collectIntDist(1500, fromSeed(801), \r. nextBinomial(20, 0.4, r), []))
+  let (m1, v1) = sampleMeanVar(b1)
+  assert approx(m1, 8.0, 0.35)
+  assert approx(v1, 4.8, 0.9)
+
+  -- Waiting-time path: n=500, p=0.02 => mean=10.0, var=9.8
+  let b2 = fromList(collectIntDist(1500, fromSeed(802), \r. nextBinomial(500, 0.02, r), []))
+  let (m2, v2) = sampleMeanVar(b2)
+  assert approx(m2, 10.0, 0.45)
+  assert approx(v2, 9.8, 1.8)
+
+  -- BTRS path: n=200, p=0.35 => mean=70.0, var=45.5
+  let b3 = fromList(collectIntDist(1500, fromSeed(803), \r. nextBinomial(200, 0.35, r), []))
+  let (m3, v3) = sampleMeanVar(b3)
+  assert approx(m3, 70.0, 1.0)
+  assert approx(v3, 45.5, 8.0)
+
+  -- Symmetry p > 0.5: n=200, p=0.8 => mean=160.0
+  let b4 = fromList(collectIntDist(1000, fromSeed(804), \r. nextBinomial(200, 0.8, r), []))
+  let (m4, _) = sampleMeanVar(b4)
+  assert approx(m4, 160.0, 1.5)
+}
+
+test "chooseCategorical frequencies and error paths" {
+  let (c0, c1, c2) = checkCatCounts(fromList([1.0, 2.0, 7.0]), 1000, fromSeed(909), 0, 0, 0)
+  assert c0 > 60 && c0 < 150
+  assert c1 > 150 && c1 < 250
+  assert c2 > 640 && c2 < 760
+
+  let emptyRes = match chooseCategorical(fromList([]), fromSeed(1)) { Err(_) => true, Ok(_) => false }
+  let negRes = match chooseCategorical(fromList([1.0, -0.5]), fromSeed(1)) { Err(_) => true, Ok(_) => false }
+  let zeroRes = match chooseCategorical(fromList([0.0, 0.0]), fromSeed(1)) { Err(_) => true, Ok(_) => false }
+  assert emptyRes && negRes && zeroRes
+}
+
+test "shuffle preserves multiset and bootstrapSample bounds" {
+  let src = fromList([10, 20, 30, 40, 50, 60, 70, 80])
+  let (sh, _) = shuffle(src, fromSeed(314))
+  assert length(sh) == length(src)
+  let sortedSh = sortBy(\a b. if a < b then -1 else if a > b then 1 else 0, [
+    get(sh, 0), get(sh, 1), get(sh, 2), get(sh, 3),
+    get(sh, 4), get(sh, 5), get(sh, 6), get(sh, 7)
+  ])
+  assert sortedSh == [10, 20, 30, 40, 50, 60, 70, 80]
+
+  let bsOk = match bootstrapSample(src, 25, fromSeed(271)) {
+    Err(_) => false,
+    Ok((arr, _)) => length(arr) == 25
+  }
+  let bsEmpty = match bootstrapSample(fromList([]), 5, fromSeed(1)) { Err(_) => true, Ok(_) => false }
+  let bsNeg = match bootstrapSample(src, -1, fromSeed(1)) { Err(_) => true, Ok(_) => false }
+  assert bsOk && bsEmpty && bsNeg
+}
+
+pure func propWordToUnitBounds(z: int) -> bool
+  properties [forall(z: int) => wordToUnitFloat(z) >= 0.0 && wordToUnitFloat(z) < 1.0]
+{
+  let u = wordToUnitFloat(z)
+  u >= 0.0 && u < 1.0
+}
+
+pure func propSplitOddGamma(seed: int) -> bool
+  properties [forall(seed: int) => (gammaOf(fst(split(fromSeed(seed)))) & 1) == 1]
+{
+  let (l, r) = split(fromSeed(seed))
+  (gammaOf(l) & 1) == 1 && (gammaOf(r) & 1) == 1
+}
+
+pure func fst[a, b](p: (a, b)) -> a =
+  match p { (x, _) => x }

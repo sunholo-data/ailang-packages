@@ -1,0 +1,238 @@
+-- Pure gamma, beta, combinatorial log functions, and regularized incomplete
+-- gamma / beta functions built on Core-1 std/math.{lgamma, isInf, isFinite, copysign}.
+--
+-- All functions are pure (! {}) and total on IEEE-754 inputs, returning NaN
+-- outside their mathematical domain (and -Inf for logChoose when k < 0 or k > n).
+module sunholo/special_math/gamma
+
+import std/math (PI, absFloat, copysign, exp, floor, intToFloat, isFinite, isInf, isNaN, lgamma, log, log1p, sin)
+
+pure func nan() -> float = 0.0 / 0.0
+pure func posInf() -> float = 1.0 / 0.0
+pure func negInf() -> float = -1.0 / 0.0
+pure func fpMin() -> float = 1.0e-300
+
+-- Clamp a probability value into [0.0, 1.0] to absorb tiny floating-point roundoff.
+export pure func clampUnit(x: float) -> float
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  if x < 0.0 then 0.0
+  else if x > 1.0 then 1.0
+  else x
+}
+
+pure func factLoop(n: int, acc: float) -> float =
+  if n <= 1 then acc
+  else factLoop(n - 1, acc * intToFloat(n))
+
+-- Gamma function Gamma(x).
+-- Exact for integers 1..21; exp(lgamma(x)) for x > 0; Euler reflection for negative non-integers.
+-- Returns NaN at non-positive integer poles and for -Inf / NaN.
+export pure func gamma(x: float) -> float
+  ensures { if x > 0.0 && !isNaN(x) then result > 0.0 else true }
+{
+  if isNaN(x) then x
+  else if isInf(x) then
+    if x > 0.0 then x else nan()
+  else if x <= 0.0 && floor(x) == x then nan()
+  else if x >= 1.0 && x <= 21.0 && floor(x) == x then factLoop(intToFloatToInt(x) - 1, 1.0)
+  else if x > 0.0 then
+    if x > 171.6243769563027 then posInf()
+    else exp(lgamma(x))
+  else {
+    -- Euler reflection: Gamma(x) = pi / (sin(pi*x) * Gamma(1 - x))
+    -- Use range reduction f = x - floor(x) in (0, 1) to preserve sign and accuracy.
+    let k = floor(x)
+    let f = x - k
+    let fSmall = if f > 0.5 then 1.0 - f else f
+    let sAbs = sin(PI() * fSmall)
+    let halfK = floor(k * 0.5)
+    let sign = if k - 2.0 * halfK == 0.0 then 1.0 else -1.0
+    let lg1mx = lgamma(1.0 - x)
+    let logMag = log(PI()) - lg1mx - log(sAbs)
+    if logMag < -746.0 then copysign(0.0, sign)
+    else if logMag > 709.782712893384 then copysign(posInf(), sign)
+    else copysign(exp(logMag), sign)
+  }
+}
+
+-- Convert a small positive integer-valued float (1..21) to int without extra imports.
+pure func intToFloatToIntLoop(target: float, k: int) -> int =
+  if intToFloat(k) >= target then k
+  else intToFloatToIntLoop(target, k + 1)
+
+pure func intToFloatToInt(x: float) -> int = intToFloatToIntLoop(x, 1)
+
+-- Natural logarithm of the Beta function: ln(B(a, b)) = lgamma(a) + lgamma(b) - lgamma(a + b).
+-- Requires a > 0 and b > 0; returns NaN otherwise.
+export pure func lbeta(a: float, b: float) -> float
+  ensures { if a <= 0.0 || b <= 0.0 then isNaN(result) else if a == 1.0 && b == 1.0 then result == 0.0 else true }
+{
+  if isNaN(a) || isNaN(b) || a <= 0.0 || b <= 0.0 then nan()
+  else if isInf(a) || isInf(b) then negInf()
+  else lgamma(a) + lgamma(b) - lgamma(a + b)
+}
+
+-- Beta function B(a, b) = Gamma(a) * Gamma(b) / Gamma(a + b).
+-- Requires a > 0 and b > 0; returns NaN otherwise.
+export pure func beta(a: float, b: float) -> float
+  ensures { if a <= 0.0 || b <= 0.0 then isNaN(result) else if result == result then result >= 0.0 else true }
+{
+  if isNaN(a) || isNaN(b) || a <= 0.0 || b <= 0.0 then nan()
+  else if isInf(a) || isInf(b) then 0.0
+  else exp(lbeta(a, b))
+}
+
+-- Natural logarithm of n! = lgamma(n + 1).
+-- Returns NaN for negative n, 0.0 for n == 0 or n == 1.
+export pure func logFactorial(n: int) -> float
+  ensures { if n < 0 then isNaN(result) else result >= 0.0 }
+{
+  if n < 0 then nan()
+  else if n <= 1 then 0.0
+  else lgamma(intToFloat(n + 1))
+}
+
+-- Natural logarithm of binomial coefficient C(n, k).
+-- Returns NaN for n < 0, -Inf for k < 0 or k > n, and 0.0 for k == 0 or k == n.
+export pure func logChoose(n: int, k: int) -> float
+  ensures { if n < 0 then isNaN(result) else if k < 0 || k > n then isInf(result) && result < 0.0 else result >= 0.0 }
+{
+  if n < 0 then nan()
+  else if k < 0 || k > n then negInf()
+  else if k == 0 || k == n then 0.0
+  else lgamma(intToFloat(n + 1)) - lgamma(intToFloat(k + 1)) - lgamma(intToFloat(n - k + 1))
+}
+
+-- Power series for regularized lower incomplete gamma P(a, x) (best for x < a + 1).
+pure func gammaSerLoop(x: float, ap: float, del: float, sum: float, itersLeft: int) -> float =
+  if itersLeft <= 0 then sum
+  else {
+    let nextAp = ap + 1.0
+    let nextDel = del * x / nextAp
+    let nextSum = sum + nextDel
+    if absFloat(nextDel) <= absFloat(nextSum) * 1.0e-15 then nextSum
+    else gammaSerLoop(x, nextAp, nextDel, nextSum, itersLeft - 1)
+  }
+
+pure func gammaSer(a: float, x: float) -> float {
+  let logPref = -x + a * log(x) - lgamma(a)
+  if logPref < -746.0 then 0.0
+  else {
+    let sum = gammaSerLoop(x, a, 1.0 / a, 1.0 / a, 5000)
+    clampUnit(exp(logPref) * sum)
+  }
+}
+
+pure func safeMin(v: float) -> float =
+  if absFloat(v) < fpMin() then fpMin() else v
+
+-- Modified Lentz continued fraction for regularized upper incomplete gamma Q(a, x)
+-- (best for x >= a + 1).
+pure func gammaCFLoop(a: float, b: float, c: float, d: float, h: float, i: int, itersLeft: int) -> float =
+  if itersLeft <= 0 then h
+  else {
+    let fi = intToFloat(i)
+    let an = -fi * (fi - a)
+    let nb = b + 2.0
+    let nd = 1.0 / safeMin(an * d + nb)
+    let nc = safeMin(nb + an / c)
+    let del = nd * nc
+    let nh = h * del
+    if absFloat(del - 1.0) <= 1.0e-15 then nh
+    else gammaCFLoop(a, nb, nc, nd, nh, i + 1, itersLeft - 1)
+  }
+
+pure func gammaCF(a: float, x: float) -> float {
+  let logPref = -x + a * log(x) - lgamma(a)
+  if logPref < -746.0 then 0.0
+  else {
+    let b0 = x + 1.0 - a
+    let c0 = 1.0 / fpMin()
+    let d0 = 1.0 / safeMin(b0)
+    let h = gammaCFLoop(a, b0, c0, d0, d0, 1, 5000)
+    clampUnit(exp(logPref) * h)
+  }
+}
+
+-- Regularized lower incomplete gamma function P(a, x) = (1/Gamma(a)) * int_0^x t^(a-1) e^(-t) dt.
+-- Requires a > 0 and x >= 0; returns NaN otherwise.
+export pure func incGammaP(a: float, x: float) -> float
+  ensures { if a <= 0.0 || x < 0.0 then isNaN(result) else if result == result then result >= 0.0 && result <= 1.0 else true }
+{
+  if isNaN(a) || isNaN(x) || a <= 0.0 || x < 0.0 then nan()
+  else if isInf(a) && isInf(x) then nan()
+  else if x == 0.0 then 0.0
+  else if isInf(x) then 1.0
+  else if isInf(a) then 0.0
+  else if x < a + 1.0 then gammaSer(a, x)
+  else clampUnit(1.0 - gammaCF(a, x))
+}
+
+-- Regularized upper incomplete gamma function Q(a, x) = 1 - P(a, x).
+-- Uses Lentz CF directly for x >= a + 1 to preserve full relative precision in the right tail.
+-- Requires a > 0 and x >= 0; returns NaN otherwise.
+export pure func incGammaQ(a: float, x: float) -> float
+  ensures { if a <= 0.0 || x < 0.0 then isNaN(result) else if result == result then result >= 0.0 && result <= 1.0 else true }
+{
+  if isNaN(a) || isNaN(x) || a <= 0.0 || x < 0.0 then nan()
+  else if isInf(a) && isInf(x) then nan()
+  else if x == 0.0 then 1.0
+  else if isInf(x) then 0.0
+  else if isInf(a) then 1.0
+  else if x < a + 1.0 then clampUnit(1.0 - gammaSer(a, x))
+  else gammaCF(a, x)
+}
+
+-- Modified Lentz continued fraction for incomplete beta (Numerical Recipes §6.4).
+pure func betaCFLoop(a: float, b: float, x: float, qab: float, qap: float, qam: float, c: float, d: float, h: float, m: int, itersLeft: int) -> float =
+  if itersLeft <= 0 then h
+  else {
+    let fm = intToFloat(m)
+    let fm2 = 2.0 * fm
+    -- Even step
+    let aa1 = fm * (b - fm) * x / ((qam + fm2) * (a + fm2))
+    let d1 = 1.0 / safeMin(1.0 + aa1 * d)
+    let c1 = safeMin(1.0 + aa1 / c)
+    let h1 = h * d1 * c1
+    -- Odd step
+    let aa2 = -(a + fm) * (qab + fm) * x / ((a + fm2) * (qap + fm2))
+    let d2 = 1.0 / safeMin(1.0 + aa2 * d1)
+    let c2 = safeMin(1.0 + aa2 / c1)
+    let del = d2 * c2
+    let h2 = h1 * del
+    if absFloat(del - 1.0) <= 1.0e-15 then h2
+    else betaCFLoop(a, b, x, qab, qap, qam, c2, d2, h2, m + 1, itersLeft - 1)
+  }
+
+pure func betaCF(a: float, b: float, x: float) -> float {
+  let qab = a + b
+  let qap = a + 1.0
+  let qam = a - 1.0
+  let d0 = 1.0 / safeMin(1.0 - qab * x / qap)
+  betaCFLoop(a, b, x, qab, qap, qam, 1.0, d0, d0, 1, 5000)
+}
+
+-- Regularized incomplete beta function I_x(a, b) = B(x; a, b) / B(a, b).
+-- Uses modified Lentz continued fraction with symmetry transform x < (a+1)/(a+b+2).
+-- Parameter order matches Numerical Recipes betai(a, b, x) and scipy.special.betainc(a, b, x).
+-- Requires a > 0, b > 0, and 0 <= x <= 1; returns NaN otherwise.
+export pure func incBeta(a: float, b: float, x: float) -> float
+  ensures { if a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 then isNaN(result) else if result == result then result >= 0.0 && result <= 1.0 else true }
+{
+  if isNaN(a) || isNaN(b) || isNaN(x) || a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 then nan()
+  else if !isFinite(a) || !isFinite(b) then nan()
+  else if x == 0.0 then 0.0
+  else if x == 1.0 then 1.0
+  else {
+    let logBt = lgamma(a + b) - lgamma(a) - lgamma(b) + a * log(x) + b * log1p(-x)
+    let useDirect = x < (a + 1.0) / (a + b + 2.0)
+    if logBt < -746.0 then
+      if useDirect then 0.0 else 1.0
+    else {
+      let bt = exp(logBt)
+      if useDirect then clampUnit(bt * betaCF(a, b, x) / a)
+      else clampUnit(1.0 - bt * betaCF(b, a, 1.0 - x) / b)
+    }
+  }
+}

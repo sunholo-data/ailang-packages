@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.0
+
+New, pure (`! {}`):
+
+- `fmt`: reusable CLI formatting helpers for downstream packages without changing any existing widget or demo API:
+  - `formatTable` / `formatTableWith` with `Align` (`Left`, `Center`, `Right`), `BorderStyle` (`Ascii`, `Rounded`, `Square`, `Plain`), `TableOptions` + `defaultTableOptions()`, Unicode column-width alignment, control sanitization, and optional `maxWidth` truncation.
+  - `formatBox` / `formatBoxWith` with `BoxOptions` + `defaultBoxOptions()`, optional title, padding, min/max width wrapping, and sanitization.
+  - `formatProgress` / `formatProgressWith` with `ProgressOptions` + `defaultProgressOptions()`, safe `total <= 0` handling, clamping, optional label, percent, and counts.
+  - `alignCell` and `truncateCells` helpers.
+
+## 0.4.1
+
+Fixed: text of more than about 10,000 characters stopped the program ("max recursion depth") in `ui.safeText` and `ui.cells`, and so in
+`rows.plain`, `rows.firstRows` and Markdown.
+
+## 0.4.0
+
+New, all pure:
+
+- `markdown`: Markdown a line at a time, so a reply can be drawn while it is written. `settled` serves programs that can't
+  keep state between pieces.
+- `rows`: wrapping that keeps the spaces a line starts with, and `paint` for colours.
+- `spans`: coloured text as data. `widgets.frameSpans` and `ui.screenRows` page through coloured rows. Escape codes in
+  the text itself are still removed.
+- `input_box`: a message box of several rows.
+- `width`: columns per character, after Unicode 16.
+- `events.lineEventWith`, `defaultLineKeys` and `without`, and `adapter.readInputWith`: a program can use `q`, `0`, `n` and `v` itself in line
+  mode. The words `lineEvent` knows have not changed.
+
+Changed: `ui.cells`, and so `wrap` and `pad`, now follow Unicode's widths. Braille, small shapes and most symbols count
+as one column instead of two; accents that combine with the letter before them count as none.
+
+Needs AILANG 1.0.0 or newer; 0.3.1 allowed older ones.
+
 ## 0.3.1
 
 Fix: transcript integers. AILANG's `std/json` now decodes an integer literal such as `60` as `JInt(60)`; only fractional and

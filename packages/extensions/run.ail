@@ -1,0 +1,94 @@
+module sunholo/extensions/run
+
+-- Calls extensions. What a crash means is part of each hook: a guard refuses, and the others change nothing.
+import std/fs (writeFileResult, removeFileResult)
+import std/json (encode, jo, kv, js)
+import std/list (length as listLength)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join, trim, endsWith, substring, length)
+import pkg/sunholo/coding_tools/text (clip)
+import ./file (Extension, Tool, hooked, nameOf)
+import ./load (Host, compiler)
+
+pure func withoutLastNewline(s: string) -> string = if endsWith(s, "\n") then substring(s, 0, length(s) - 1) else s
+
+-- `arguments` is the JSON from the model. `ms` is the time limit.
+export func call(h: Host, t: Tool, arguments: string, ms: int) -> Result[string, string] ! {FS, Process}
+requires { h.ailang != "", h.scratch != "", ms > 0 }
+{
+  let args = "${h.scratch}.args"
+  match writeFileResult(args, if t.takesNothing then "null" else if trim(arguments) == "" then "{}" else arguments) {
+    Err(e) => Err(e),
+    Ok(_) => {
+      let out = compiler(h, ["run", "--caps", join(",", t.effects), "--entry", t.schema.name, "--args-file", args, t.file], ms)
+      let _ = removeFileResult(args)
+      match out { Ok(s) => Ok(withoutLastNewline(s)), Err(e) => Err(e) }
+    }
+  }
+}
+
+-- Whether any extension wants to see replies as they arrive.
+export pure func watches(es: [Extension]) -> bool ! {}
+ensures { not result || listLength(es) > 0 }
+{ listLength(hooked(es, "on_stream")) > 0 }
+
+-- Why the reply so far should stop, or "", and which rules crashed. `tool` is "" for text, or the tool being called.
+export func objection(h: Host, es: [Extension], tool: string, text: string) -> { why: string, failed: [string] } ! {FS, Process}
+requires { h.ailang != "", h.scratch != "" }
+{ object(h, hooked(es, "on_stream"), encode(jo([kv("tool", js(tool)), kv("text", js(text))])), []) }
+
+func object(h: Host, rules: [Tool], args: string, failed: [string]) -> { why: string, failed: [string] } ! {FS, Process} = match rules {
+  [] => { why: "", failed: failed },
+  r :: rest => match call(h, r, args, 10000) {
+    Err(e) => object(h, rest, args, failed ++ ["extension ${nameOf(r.file)} failed: ${clip(e, 2000)}"]),
+    Ok(why) => if trim(why) == "" then object(h, rest, args, failed) else { why: "extension ${nameOf(r.file)}: ${trim(why)}", failed: failed }
+  }
+}
+
+-- Runs on_call. "" lets the call through. A guard that crashes refuses, because it did not say yes.
+export func refusal(h: Host, es: [Extension], tool: string, arguments: string) -> string ! {FS, Process}
+requires { h.ailang != "", h.scratch != "" }
+{ ask(h, hooked(es, "on_call"), encode(jo([kv("tool", js(tool)), kv("arguments", js(arguments))]))) }
+
+func ask(h: Host, guards: [Tool], args: string) -> string ! {FS, Process} = match guards {
+  [] => "",
+  g :: rest => match call(h, g, args, 10000) {
+    Err(e) => "extension ${nameOf(g.file)} failed: ${clip(e, 2000)}",
+    Ok(why) => if trim(why) == "" then ask(h, rest, args) else "refused by extension ${nameOf(g.file)}: ${why}"
+  }
+}
+
+-- Runs on_result. Each gets the last one's text. One that crashes changes nothing, and says so.
+export func rewrite(h: Host, es: [Extension], tool: string, arguments: string, result: string) -> string ! {FS, Process}
+requires { h.ailang != "", h.scratch != "" }
+{ pass(h, hooked(es, "on_result"), tool, arguments, result) }
+
+func pass(h: Host, hs: [Tool], tool: string, arguments: string, result: string) -> string ! {FS, Process} = match hs {
+  [] => result,
+  t :: rest => {
+    let next = match call(h, t, encode(jo([kv("tool", js(tool)), kv("arguments", js(arguments)), kv("result", js(result))])), 10000) {
+      Ok(s) => s,
+      Err(e) => "${result}\n[extension ${nameOf(t.file)} failed: ${clip(e, 2000)}]"
+    }
+    pass(h, rest, tool, arguments, next)
+  }
+}
+
+-- Asks the first extension with on_compact which results to leave out. None if there is none.
+export func choose(h: Host, es: [Extension], args: string) -> Option[Result[string, string]] ! {FS, Process}
+requires { h.ailang != "", h.scratch != "" }
+{ first(h, es, "on_compact", args) }
+
+-- Asks the first extension with on_handoff for a summary of the older part. None if there is none.
+export func summarise(h: Host, es: [Extension], args: string) -> Option[Result[string, string]] ! {FS, Process}
+requires { h.ailang != "", h.scratch != "" }
+{ first(h, es, "on_handoff", args) }
+
+func first(h: Host, es: [Extension], hook: string, args: string) -> Option[Result[string, string]] ! {FS, Process} = match hooked(es, hook) {
+  [] => None,
+  t :: _ => match call(h, t, args, 30000) {
+    Ok(s) => Some(Ok(s)),
+    Err(e) => Some(Err("extension ${nameOf(t.file)} failed: ${clip(e, 2000)}"))
+  }
+}

@@ -1,0 +1,67 @@
+module sunholo/web_pages/file
+
+-- Files on the web that are not text: PDF, Word, Excel, PowerPoint, OpenDocument, RTF, e-books. sunholo/ailang_parse
+-- reads them on this machine, without a model. For PDFs it runs poppler's programs.
+import std/bytes (toString)
+import std/fs (removeDirResult, removeFileResult, writeFileBytesResult)
+import std/list (filter)
+import std/option (Option, Some, None)
+import std/process (exec)
+import std/result (Result, Ok, Err)
+import std/string (contains, endsWith, replace, split, startsWith, toLower, trim)
+import docparse/services/markdown_writer (renderMarkdown)
+import docparse/services/orchestrator (defaultParseOptions, parseDocumentPure)
+import docparse/services/pdf_backend_external (parsePdfWithFallback)
+
+pure func kinds() -> [(string, string)] = [
+  ("pdf", "application/pdf"), ("docx", "wordprocessingml.document"), ("xlsx", "spreadsheetml.sheet"), ("pptx", "presentationml.presentation"),
+  ("odt", "opendocument.text"), ("ods", "opendocument.spreadsheet"), ("odp", "opendocument.presentation"), ("epub", "epub+zip"), ("rtf", "application/rtf")
+]
+
+pure func ending(url: string) -> string = match split(replace(toLower(url), "#", "?"), "?") { path :: _ => path, [] => "" }
+
+-- The kind of file, from what the server calls it, or from the address if the server only says that it is some file.
+export pure func kindOf(contentType: string, url: string) -> Option[string] ! {}
+ensures { contentType != "" || result == None }
+tests [
+  (("application/pdf; x=1", "https://a.b/x"), Some("pdf")), (("application/octet-stream", "https://a.b/X.DOCX?d=1.pdf"), Some("docx")), (("application/zip", "https://a.b/x.epub#p"), Some("epub")),
+  (("application/octet-stream", "https://a.b/x.bin"), None), (("image/png", "https://a.b/x.pdf"), None), (("", "https://a.b/x.pdf"), None)
+] {
+  let vague = any1(contentType, ["octet-stream", "application/zip", "binary", "x-download"])
+  match filter(\k. match k { (name, kind) => contains(contentType, kind) || (vague && endsWith(ending(url), ".${name}")) }, kinds()) { (name, _) :: _ => Some(name), [] => None }
+}
+
+pure func any1(s: string, parts: [string]) -> bool = filter(\p. contains(s, p), parts) != []
+
+-- The file as Markdown. It is on the disk while it is read, where only this user can see it.
+export func markdown(kind: string, content: bytes) -> Result[string, string] ! {FS, Process}
+ensures { match result { Ok(t) => trim(t) != "", Err(e) => e != "" } }
+= match ownFolder() {
+  Err(e) => Err("could not make a folder for it: ${e}"),
+  Ok(dir) => {
+    let path = "${dir}/file.${kind}"
+    let read = match writeFileBytesResult(path, content) {
+      Err(e) => Err("could not save it: ${e}"),
+      Ok(_) => if kind == "pdf" then pdf(path) else match parseDocumentPure(path, { defaultParseOptions() | extractImages: false }) {
+        Ok(r) => Ok(renderMarkdown(r.document)),
+        Err(e) => Err(e)
+      }
+    }
+    let _ = removeFileResult(path)
+    let _ = removeDirResult(dir)
+    match read {
+      Ok(t) => if trim(t) == "" then Err("there is no text in it") else Ok(trim(t)),
+      Err(e) => Err(replace(e, path, "the file"))
+    }
+  }
+}
+
+func ownFolder() -> Result[string, string] ! {Process} = match exec("mktemp", ["-d"]) {
+  Err(e) => Err(show(e)),
+  Ok(r) => if r.exitCode == 0 then Ok(trim(toString(r.stdout))) else Err("mktemp failed")
+}
+
+func pdf(path: string) -> Result[string, string] ! {FS, Process} = match parsePdfWithFallback("poppler", path, "") {
+  Ok(r) => Ok(renderMarkdown({ format: "pdf", filename: "", metadata: r.doc.metadata, blocks: r.doc.blocks })),
+  Err(e) => Err("${e} (reading PDFs needs pdftotext and pdftohtml, from poppler)")
+}

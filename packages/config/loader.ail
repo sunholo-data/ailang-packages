@@ -1,56 +1,196 @@
 -- Config loading from environment variables
 --
--- Standardizes the pattern every project uses: getEnvOr for defaults,
--- getEnv for required vars, with clear error messages.
+-- Standardizes validated environment loading with required/optional/default
+-- helpers, typed parsers, multi-error collection, and pure .env parsing.
 --
 -- Usage:
---   import pkg/sunholo/config/loader (requireEnv, optionalEnv, loadConfig)
---
---   let project = requireEnv("GOOGLE_CLOUD_PROJECT")
---   let port = optionalEnv("PORT", "8080")
+--   import pkg/sunholo/config/loader (
+--     requireEnv, optionalEnv, requireAll, requireAllErrors,
+--     requireInt, optionalInt, requireFloat, optionalFloat,
+--     requireBool, optionalBool, requireEnum, requireCsvList,
+--     validateAll, parseDotenv
+--   )
 
 module sunholo/config/loader
 
 import std/env (getEnv, getEnvOr)
-import std/result (Ok, Err)
+import std/list (length as listLen, reverse as listRev)
+import std/result (Result, Ok, Err)
+import std/string (length as strLen, trim)
+import ./parse (
+  parseBoolValue,
+  parseCsvListValue,
+  parseDotenv as parseDotenvPure,
+  parseDotenvMap as parseDotenvMapPure,
+  parseEnumValue,
+  parseFloatValue,
+  parseIntValue,
+  validateAll as validateAllPure
+)
 
--- Load a required environment variable, fail with clear error if missing
---
--- Example:
---   match requireEnv("GOOGLE_CLOUD_PROJECT") {
---     Ok(project) => -- use project
---     Err(e) => println(e)  -- "Required env var GOOGLE_CLOUD_PROJECT is not set"
---   }
-export func requireEnv(name: string) -> Result[string, string] ! {Env} =
+-- Load a required environment variable, fail with clear error if missing or empty
+export func requireEnv(name: string) -> Result[string, string] ! {Env}
+ensures { match result { Ok(v) => v != "", Err(e) => e != "" } }
+{
   match getEnv(name) {
-    Ok(value) => {
+    Ok(value) =>
       if value == "" then Err("Required env var ${name} is empty")
-      else Ok(value)
-    },
+      else Ok(value),
     Err(_) => Err("Required env var ${name} is not set")
   }
+}
 
 -- Load an optional environment variable with a default
-export func optionalEnv(name: string, defaultValue: string) -> string ! {Env} =
+export func optionalEnv(name: string, defaultValue: string) -> string ! {Env}
+requires { strLen(name) > 0 }
+{
   getEnvOr(name, defaultValue)
+}
 
--- Load multiple required env vars, returning first error
--- Useful for startup validation
---
--- Example:
---   match requireAll(["GOOGLE_CLOUD_PROJECT", "API_KEY", "DATABASE"]) {
---     Ok(values) => -- values is [projectId, apiKey, dbName]
---     Err(e) => println("Missing config: ${e}")
---   }
-export func requireAll(names: [string]) -> Result[[string], string] ! {Env} =
+-- Load multiple required env vars, returning the first error (preserved from 0.1.x)
+export func requireAll(names: [string]) -> Result[[string], string] ! {Env}
+ensures { match result { Ok(xs) => listLen(xs) == listLen(names), Err(e) => e != "" } }
+{
   collectRequired(names, [])
+}
 
-func collectRequired(names: [string], acc: [string]) -> Result[[string], string] ! {Env} =
+func collectRequired(names: [string], accRev: [string]) -> Result[[string], string] ! {Env} =
   match names {
-    [] => Ok(acc),
+    [] => Ok(listRev(accRev)),
     name :: rest =>
       match requireEnv(name) {
-        Ok(value) => collectRequired(rest, acc ++ [value]),
+        Ok(value) => collectRequired(rest, value :: accRev),
         Err(e) => Err(e)
       }
   }
+
+-- Load multiple required env vars, collecting ALL missing/empty errors
+export func requireAllErrors(names: [string]) -> Result[[string], [string]] ! {Env}
+ensures { match result { Ok(xs) => listLen(xs) == listLen(names), Err(es) => listLen(es) > 0 } }
+{
+  collectRequiredErrors(names, [], [])
+}
+
+func collectRequiredErrors(names: [string], oksRev: [string], errsRev: [string]) -> Result[[string], [string]] ! {Env} =
+  match names {
+    [] =>
+      match errsRev {
+        [] => Ok(listRev(oksRev)),
+        _ => Err(listRev(errsRev))
+      },
+    name :: rest =>
+      match requireEnv(name) {
+        Ok(value) => collectRequiredErrors(rest, value :: oksRev, errsRev),
+        Err(e) => collectRequiredErrors(rest, oksRev, e :: errsRev)
+      }
+  }
+
+-- Load a required integer environment variable
+export func requireInt(name: string) -> Result[int, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match requireEnv(name) {
+    Ok(raw) => parseIntValue(name, raw),
+    Err(e) => Err(e)
+  }
+}
+
+-- Load an optional integer environment variable.
+-- Returns Ok(defaultValue) when unset or empty; returns Err on malformed integer.
+export func optionalInt(name: string, defaultValue: int) -> Result[int, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match getEnv(name) {
+    Ok(raw) =>
+      if raw == "" then Ok(defaultValue)
+      else parseIntValue(name, raw),
+    Err(_) => Ok(defaultValue)
+  }
+}
+
+-- Load a required float environment variable
+export func requireFloat(name: string) -> Result[float, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match requireEnv(name) {
+    Ok(raw) => parseFloatValue(name, raw),
+    Err(e) => Err(e)
+  }
+}
+
+-- Load an optional float environment variable.
+-- Returns Ok(defaultValue) when unset or empty; returns Err on malformed float.
+export func optionalFloat(name: string, defaultValue: float) -> Result[float, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match getEnv(name) {
+    Ok(raw) =>
+      if raw == "" then Ok(defaultValue)
+      else parseFloatValue(name, raw),
+    Err(_) => Ok(defaultValue)
+  }
+}
+
+-- Load a required boolean environment variable (true/false/1/0/yes/no/on/off)
+export func requireBool(name: string) -> Result[bool, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match requireEnv(name) {
+    Ok(raw) => parseBoolValue(name, raw),
+    Err(e) => Err(e)
+  }
+}
+
+-- Load an optional boolean environment variable.
+-- Returns Ok(defaultValue) when unset or empty; returns Err on malformed bool.
+export func optionalBool(name: string, defaultValue: bool) -> Result[bool, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match getEnv(name) {
+    Ok(raw) =>
+      if raw == "" then Ok(defaultValue)
+      else parseBoolValue(name, raw),
+    Err(_) => Ok(defaultValue)
+  }
+}
+
+-- Load a required enum environment variable checked against an allowlist
+export func requireEnum(name: string, allowed: [string]) -> Result[string, string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match requireEnv(name) {
+    Ok(raw) => parseEnumValue(name, raw, allowed),
+    Err(e) => Err(e)
+  }
+}
+
+-- Load a required comma-separated list environment variable (trimmed, empties dropped)
+export func requireCsvList(name: string) -> Result[[string], string] ! {Env}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  match requireEnv(name) {
+    Ok(raw) => Ok(parseCsvListValue(raw)),
+    Err(e) => Err(e)
+  }
+}
+
+-- Pure multi-error collector (re-exported for convenience alongside Env loaders)
+export pure func validateAll(results: [Result[string, string]]) -> Result[[string], [string]] ! {}
+ensures { not (listLen(results) == 0) || (match result { Ok(xs) => listLen(xs) == 0, Err(_) => false }) }
+{
+  validateAllPure(results)
+}
+
+-- Pure .env text parser (re-exported so callers don't need FS unless they want it)
+export pure func parseDotenv(content: string) -> Result[[(string, string)], string] ! {}
+ensures { not (trim(content) == "") || (match result { Ok(xs) => listLen(xs) == 0, Err(_) => false }) }
+{
+  parseDotenvPure(content)
+}
+
+-- Pure .env text parser returning a Map[string, string]
+export pure func parseDotenvMap(content: string) -> Result[Map[string, string], string] ! {}
+ensures { not (trim(content) == "") || (match result { Ok(_) => true, Err(_) => false }) }
+{
+  parseDotenvMapPure(content)
+}

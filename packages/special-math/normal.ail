@@ -1,0 +1,135 @@
+-- Pure standard normal CDF, inverse CDF (probit), and inverse error function
+-- built on Core-1 std/math.{erf, erfc, copysign, isFinite, isNaN}.
+--
+-- normalCdf uses 0.5 * erfc(-x / sqrt(2)) to preserve full relative accuracy in
+-- extreme left tails. normalInvCdf uses Peter J. Acklam's rational approximation
+-- followed by Halley polish to reach full IEEE-754 float64 precision.
+module sunholo/special_math/normal
+
+import std/math (PI, absFloat, copysign, erf, erfc, exp, isFinite, isNaN, log, sqrt)
+
+pure func nan() -> float = 0.0 / 0.0
+pure func posInf() -> float = 1.0 / 0.0
+pure func negInf() -> float = -1.0 / 0.0
+pure func invSqrt2() -> float = 0.7071067811865475244
+pure func sqrt2Pi() -> float = 2.5066282746310005024
+pure func twoOverSqrtPi() -> float = 1.1283791670955125739
+
+-- Clamp a probability value into [0.0, 1.0].
+export pure func clampProb(p: float) -> float
+  ensures { result >= 0.0, result <= 1.0 }
+{
+  if p < 0.0 then 0.0
+  else if p > 1.0 then 1.0
+  else p
+}
+
+-- Standard normal cumulative distribution function Phi(x) = P(Z <= x).
+-- Uses erfc for full tail accuracy down to subnormal left tails (x ~ -38).
+export pure func normalCdf(x: float) -> float
+  ensures { if result == result then result >= 0.0 && result <= 1.0 else true }
+{
+  if isNaN(x) then x
+  else clampProb(0.5 * erfc(-x * invSqrt2()))
+}
+
+-- Acklam rational approximation for lower/central region (0 < p <= 0.5).
+pure func acklamLower(p: float) -> float {
+  let pLow = 0.02425
+  if p < pLow then {
+    -- Rational approximation for lower tail: q = sqrt(-2*ln(p))
+    let q = sqrt(-2.0 * log(p))
+    let num = (((((-7.784894002430293e-03 * q - 3.223964580411365e-01) * q - 2.400758277161838e+00) * q - 2.549732539343734e+00) * q + 4.374664141464968e+00) * q + 2.938163982698783e+00)
+    let den = ((((7.784695709041462e-03 * q + 3.224671290700398e-01) * q + 2.445134137142996e+00) * q + 3.754408661907416e+00) * q + 1.0)
+    num / den
+  } else {
+    -- Rational approximation for central region
+    let q = p - 0.5
+    let r = q * q
+    let num = (((((-3.969683028665376e+01 * r + 2.209460984245205e+02) * r - 2.759285104469687e+02) * r + 1.383577518672690e+02) * r - 3.066479806614716e+01) * r + 2.506628277459239e+00) * q
+    let den = (((((-5.447609879822406e+01 * r + 1.615858368580409e+02) * r - 1.556989798598866e+02) * r + 6.680131188771972e+01) * r - 1.328068155288572e+01) * r + 1.0)
+    num / den
+  }
+}
+
+-- Single Halley polish step for Phi(x) = p on the lower half (p <= 0.5, x <= 0).
+pure func halleyNormalStep(x: float, p: float) -> float {
+  let e = 0.5 * erfc(-x * invSqrt2()) - p
+  let phi = exp(-0.5 * x * x) / sqrt2Pi()
+  if phi == 0.0 || !isFinite(phi) then x
+  else {
+    let u = e / phi
+    if !isFinite(u) then x
+    else {
+      let denom = 1.0 + 0.5 * x * u
+      if denom == 0.0 || !isFinite(denom) then x
+      else x - u / denom
+    }
+  }
+}
+
+pure func normalInvCdfLower(p: float) -> float {
+  let x0 = acklamLower(p)
+  let x1 = halleyNormalStep(x0, p)
+  halleyNormalStep(x1, p)
+}
+
+-- Inverse standard normal CDF (probit / quantile function) Phi^(-1)(p).
+-- Returns -Inf at 0.0, +Inf at 1.0, 0.0 at 0.5, and NaN outside [0.0, 1.0].
+export pure func normalInvCdf(p: float) -> float
+  ensures { if p > 0.5 && p <= 1.0 then result > 0.0 else if p >= 0.0 && p < 0.5 then result < 0.0 else if p == 0.5 then result == 0.0 else isNaN(result) }
+{
+  if isNaN(p) || p < 0.0 || p > 1.0 then nan()
+  else if p == 0.0 then negInf()
+  else if p == 1.0 then posInf()
+  else if p == 0.5 then 0.0
+  else if p < 0.5 then normalInvCdfLower(p)
+  else -normalInvCdfLower(1.0 - p)
+}
+
+-- Halley polish step for erf(x) = y (central region |y| <= 0.7).
+pure func halleyErfStep(x: float, y: float) -> float {
+  let f = erf(x) - y
+  let df = twoOverSqrtPi() * exp(-x * x)
+  if df == 0.0 || !isFinite(df) then x
+  else {
+    let u = f / df
+    if !isFinite(u) then x else x - u / (1.0 + x * u)
+  }
+}
+
+-- Halley polish step for erfc(x) = q (tail region x > 0, q = 1 - |y|).
+pure func halleyErfcStep(x: float, q: float) -> float {
+  let f = q - erfc(x)
+  let df = twoOverSqrtPi() * exp(-x * x)
+  if df == 0.0 || !isFinite(df) then x
+  else {
+    let u = f / df
+    if !isFinite(u) then x else x - u / (1.0 + x * u)
+  }
+}
+
+-- Inverse error function erf^(-1)(y) for y in [-1.0, 1.0].
+-- Returns -Inf at -1.0, +Inf at 1.0, 0.0 at 0.0, and NaN outside [-1.0, 1.0].
+export pure func erfInv(y: float) -> float
+  ensures { if y > 0.0 && y <= 1.0 then result > 0.0 else if y >= -1.0 && y < 0.0 then result < 0.0 else if y == 0.0 then result == 0.0 else isNaN(result) }
+{
+  if isNaN(y) || y < -1.0 || y > 1.0 then nan()
+  else if y == 0.0 then 0.0
+  else if y == 1.0 then posInf()
+  else if y == -1.0 then negInf()
+  else {
+    let ay = absFloat(y)
+    if ay <= 0.7 then {
+      let x0 = normalInvCdf(0.5 + 0.5 * y) * invSqrt2()
+      let x1 = halleyErfStep(x0, y)
+      halleyErfStep(x1, y)
+    } else {
+      let q = 1.0 - ay
+      let x0 = -normalInvCdfLower(0.5 * q) * invSqrt2()
+      let x1 = halleyErfcStep(x0, q)
+      let x2 = halleyErfcStep(x1, q)
+      copysign(x2, y)
+    }
+  }
+}

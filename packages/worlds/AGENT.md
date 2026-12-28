@@ -78,6 +78,25 @@ runtime assertions, not proofs. Celestial has no further dependencies.
   assumptions. State boundaries are half-open [start,nextStart). `epochs`
   returns timed changes only, including collapse trace expiry, not an invented
   start for the long-lived background. It is not a model of repeated epochs.
+  Added in 0.7.0 (D-208, LL-5): pure keyed upheaval streams and unrest thinning
+  (`UpheavalKind`, `Origin`, `Upheaval`, `Candidate`, `Draw`, `Endpoint`,
+  `StreamError`, 12 constants, `upheavalStream`, `upheavalsIn`, `mindSpan`,
+  `unrestCandidates`, `keeps`, `keptUpheaval`, `upheavalsWithUnrest`,
+  `injected`, `mergeUpheavals`, `mergeStreams`, `appendStreams`). Callers supply
+  pure uniform sources `u: (int) -> float` in `[0,1)` for all integer indices,
+  including negative cells (`-2^33 <= c <= 2^33 - 1`, covering `[-2^40, 2^40]`).
+  Each 128-year cell `c` reads fixed indices in order: `256c` (Poisson count,
+  capped at 64), `256c + k` (position on a 2^20 grid, `k = 1..count`),
+  `256c + 64 + k` (kind: `Revolution` if `< 0.5` else `Disaster`), and for
+  `unrestCandidates` only `256c + 128 + k` (`keepPpm` in `0..999,999`, retained
+  iff `keepPpm < U` for `U` in `[0, 1,000,000]`). Offsets `256c + 193 ..
+  256c + 255` are reserved and never read. Clamped spans above
+  `maxUpheavalSpanYr()` (2^19 = 524,288 yr, at most 4,097 cells per call) return
+  `Err(OversizedWindow(span))`; split longer spans into consecutive half-open
+  windows joined with `appendStreams`. **Error contract:** `Ok([])` means no
+  event in a valid window (or a barren history / empty clipped intersection) and
+  never masks a fault; callers must propagate every `Err(StreamError)` and never
+  substitute an empty list.
 
 - `planet_model`: explicitly inferred synthesis priors, not measured values.
   `dwarfInTable` / `dwarfMassSun` linearly interpolate a selected 18-knot subset
@@ -100,7 +119,12 @@ runtime assertions, not proofs. Celestial has no further dependencies.
   High-radius predictions are broad and prior-dependent. Apply to labelled
   synthetic populations only; never replace archive or curated values.
 
-- `propagate` (0.2.0): the prediction at arrival. `Belief` is a record of eight
+- `propagate` (0.2.0; 0.4.0 adds `propagateEach(parts, years)`, `propagateExact`
+  on every (belief, params) part bit for bit with rows shared per lifetime, and
+  `propagateMixture(parts, years)`, their weighted mean; 0.5.0 adds
+  `mixtureGroups(parts)` and `propagateGroups(groups, evidence, years)`: the same
+  prediction with the parts collapsed per lifetime and any world's per-state
+  evidence applied, at the cost of one row set per lifetime): the prediction at arrival. `Belief` is a record of eight
   probabilities (`sterile`, `microbial`, `complex`, `preTech`, `technological`,
   `remnant`, `transcended`, `ecocide`); `certain(state)`, `probabilityOf`,
   `validBelief` (non-negative, sum within 1e-9 of 1). Time is in years.
@@ -163,6 +187,42 @@ runtime assertions, not proofs. Celestial has no further dependencies.
 - `history` also exports its fixed design constants: `preTechLeadLoYr`,
   `preTechLeadHiYr`, `collapseShare`, `ecocideShare`, `transcendenceShare`.
 
+- `age` (0.6.0): a star's age gates life's stages. `paramsAt(p, habitableYr)`
+  returns the world's own `Params` (times and fTech unchanged): life by
+  Sandberg's rate model with its time scaled, 1 - (1 - fLife)^(h/4.404 Gyr);
+  complex life and minds by the hard-steps law ((h - d)/(hE - d))^n after the
+  oxygenation delay d = 1.974 Gyr, n = 2 and 3; capped at Earth's time, so an
+  Earth-age or older world keeps every baseline number bit for bit. Below the
+  delay there is no complex life and no minds. `habitableYr(age, mSun)` is
+  min(age, tMS) - 0.163 Gyr; `msLifetimeYr` interpolates Rushby et al. 2013
+  Table 3. `AgeEstimate` (`AgeNormal`, `AgeRange`, `AgeUnknown` = the thin
+  disc's 10 Gyr), `ageNodes`/`habitableNodes` (quadrature, panels at the
+  gates' kinks, ages clamped to the main sequence) and `paramsOver` /
+  `paramsKnowing` give one `Params` whose epoch-0 shares are exactly the age
+  mixture's: use it for a reasoner who knows only an estimate (the truth draws
+  its age with `ageQuantileYr`). `lineageShare` / `discLineageShare` scale a
+  count of civilisations by the ages of the worlds counted (0.597 to 0.604 over
+  the thin disc). Every constant is cited in CHANGELOG 0.6.0; the cap and the
+  disc's flat history are Design.
+- `ensemble` (0.4.0): what a reasoner who does not know which universe it is in
+  should believe. `priorNodes(baseline, grid)` holds the four dialled priors as
+  weighted universes (`Node = {weight, params}`, weights summing to 1); every
+  node is a `drawParams` draw with the node's fLife, so it goes through
+  `history`, `stateShares` and `propagate` unchanged. `defaultGrid()` is 1,080
+  universes, accurate to about 0.3 % on the predictive technological share
+  (CHANGELOG 0.4.0 table); `finerGrid` is the convergence check. Use
+  `mixVectors(nodes, map(stateShares))` for the predictive prior over the eight
+  states, `reweigh(nodes, logLik)` to learn (log-likelihood per node of
+  everything seen; worlds are independent given the universe, so the
+  log-likelihoods of several worlds add), and `propagate.propagateMixture` with
+  one part per node (weight, that node's posterior, its params) for the
+  prediction at arrival, or, for many worlds, `mixtureGroups` once over
+  (weight, stateShares, params) and `propagateGroups(groups, evidence, years)` per world. **The mean over nodes is not a universe**: never pass
+  mean parameters to `propagateExact` or `historyOf`; mix the results instead.
+  The nodes are a numerical rule, not a prior of their own: the prior is the
+  baseline's. A sample of worlds chosen for their state (only the living ones,
+  only the ones heard) is not independent of the universe; leave such worlds
+  out of `reweigh` or model the choice.
 - `selection` (0.3.0): drawing a universe from the priors, testing it, and
   saying how rare an accepted one is. All functions return
   `Result[_, SelectionError]`; an `Err` names why nothing was computed
@@ -312,6 +372,17 @@ Validation commands: `ailang lock`, `ailang check --package .`,
 that involve transcendental functions are runtime assertions, not claimed
 SMT proofs. Packages remain unpublished until the attended release handoff.
 
+Validation of 0.7.0 on AILANG v1.0.0, 2026-12-18: check 29 files; strict-VM
+suite and native suite 195 passed, 0 failed, 0 skipped (`upheaval_test.ail`:
+37 named tests); `tools/world_upheavals_ref.py --check` in the game repo is the
+independent oracle (33 checks). Seven deliberate faults in `history.ail` were
+killed (float cell bound, 2^20 span, clamped unrest, swapped merge order,
+same-grid-point slot order, injected record fields, the history's end clip).
+The upheaval `ensures` clauses are documentation checked by the verifier where
+it can: `ailang test` does not evaluate them, and `ailang run
+--verify-contracts` checks them only on the interpreter, so the named tests,
+not the contracts, are the behavioural gate.
+
 Validation of 0.3.0 on AILANG v0.56.1 (`05c860a`), 2026-11-12: check 24 files;
 native 129 passed, 0 failed, 0 skipped; strict-VM suite 129 passed with 126
 named-test bodies on the VM and none falling back. `acceptanceProbability`
@@ -344,7 +415,8 @@ produce `nil expression node` in `ailang fmt` although check/test accept them.
 Reported with a reduced reproduction to the upstream GCP inbox; no VM or
 interpreter workaround is present in package logic.
 
-- `epoch_statistics`: `Probabilities`, `historyProbabilities`, `traceCappedMean`.
+- `epoch_statistics`: `Probabilities`, `historyProbabilities`, `traceCappedMean`,
+  `stateShares` (0.4.0: the eight states' shares at epoch 0, normalised).
   Reusable exact marginals of `history`'s finite uniform onset window. `life`
   is the immutable inhabited background, including ended lineages;
   `mindsWindow` is a technological epoch intersecting [0,futureWindowYr];

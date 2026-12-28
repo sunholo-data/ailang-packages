@@ -1,0 +1,98 @@
+-- Offline pure unit tests for sunholo/sqlite_worker/query.
+module sunholo/sqlite_worker/query_test
+
+import std/list (length as listLength)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (contains, length)
+import pkg/sunholo/sql_builder/sql (
+  Col, Eq, Param, PInt, PText, PNull, PBool,
+  selectFrom, columns, whereExpr, insertInto, updateTable, updateWhere, deleteFrom, deleteWhere
+)
+import pkg/sunholo/worker_rpc/protocol (encodeRequest, decodeRequest)
+import ./query (
+  CNull, CBool, CInt, CFloat, CText, InvalidConfig, SqlErr, DecodeErr,
+  defaultConfig, readonlyConfig, buildArgs, inlineParams,
+  buildSelectScript, buildInsertScript, buildUpdateScript, buildDeleteScript,
+  wrapTransaction, encodeQueryRpc, decodeJsonRows, decodeRpcRows,
+  rowGet, cellAsString, cellAsInt, cellAsFloat, cellAsBool, formatSqliteError
+)
+
+test "buildSelectScript renders safely escaped SQLite query" {
+  let q = whereExpr(
+    Eq(Col("name"), Param(PText("O'Reilly"))),
+    columns([Col("id"), Col("name")], selectFrom("users"))
+  ) in
+  match buildSelectScript(q) {
+    Ok(sql) =>
+      sql == "SELECT \"id\", \"name\" FROM \"users\" WHERE (\"name\" = 'O''Reilly');",
+    Err(_) => false
+  }
+}
+
+test "inlineParams ignores question marks inside quotes and rejects count mismatch" {
+  let okRes = inlineParams({ sql: "SELECT '?' AS mark, \"a?b\" FROM t WHERE id = ?", params: [PInt(7)] }) in
+  let missingRes = inlineParams({ sql: "SELECT * FROM t WHERE id = ? AND k = ?", params: [PInt(7)] }) in
+  let extraRes = inlineParams({ sql: "SELECT * FROM t WHERE id = ?", params: [PInt(1), PInt(2)] }) in
+  okRes == Ok("SELECT '?' AS mark, \"a?b\" FROM t WHERE id = 7") &&
+  (match missingRes { Err(SqlErr(_)) => true, _ => false }) &&
+  (match extraRes { Err(SqlErr(_)) => true, _ => false })
+}
+
+test "insert, update, delete, and transaction builders produce valid scripts" {
+  let ins = buildInsertScript(insertInto("items", [("id", PInt(1)), ("label", PText("a"))])) in
+  let upd = buildUpdateScript(updateWhere(Eq(Col("id"), Param(PInt(1))), updateTable("items", [("label", PText("b"))]))) in
+  let del = buildDeleteScript(deleteWhere(Eq(Col("id"), Param(PInt(1))), deleteFrom("items"))) in
+  let tx = wrapTransaction(["INSERT INTO t VALUES (1);", "UPDATE t SET x = 2;"]) in
+  let emptyTx = wrapTransaction([]) in
+  ins == Ok("INSERT INTO \"items\" (\"id\", \"label\") VALUES (1, 'a');") &&
+  upd == Ok("UPDATE \"items\" SET \"label\" = 'b' WHERE (\"id\" = 1);") &&
+  del == Ok("DELETE FROM \"items\" WHERE (\"id\" = 1);") &&
+  (match tx { Ok(s) => contains(s, "BEGIN IMMEDIATE;") && contains(s, "COMMIT;"), Err(_) => false }) &&
+  (match emptyTx { Err(InvalidConfig(_)) => true, _ => false })
+}
+
+test "buildArgs includes json mode, timeout, and readonly flags properly" {
+  let roArgs = buildArgs(readonlyConfig("/tmp/app.db"), "SELECT 1;") in
+  let rwArgs = buildArgs(defaultConfig(":memory:"), "SELECT 1;") in
+  listLength(roArgs) == 6 &&
+  listLength(rwArgs) == 5
+}
+
+test "decodeJsonRows and typed cell accessors handle all JSON types" {
+  let payload = "[{\"id\":1,\"name\":\"alice\",\"score\":9.5,\"active\":true,\"note\":null}]" in
+  match decodeJsonRows(payload) {
+    Ok(qr) =>
+      qr.rowCount == 1 &&
+      qr.columns == ["id", "name", "score", "active", "note"] &&
+      match qr.rows {
+        r :: [] =>
+          (match rowGet(r, "id") { Some(c) => cellAsInt(c) == Some(1) && cellAsFloat(c) == Some(1.0), None => false }) &&
+          (match rowGet(r, "name") { Some(c) => cellAsString(c) == Some("alice"), None => false }) &&
+          (match rowGet(r, "score") { Some(c) => cellAsFloat(c) == Some(9.5), None => false }) &&
+          (match rowGet(r, "active") { Some(c) => cellAsBool(c) == Some(true), None => false }) &&
+          rowGet(r, "note") == Some(CNull) &&
+          rowGet(r, "missing") == None,
+        _ => false
+      },
+    Err(_) => false
+  }
+}
+
+test "decodeJsonRows treats empty stdout as 0 rows and rejects malformed JSON" {
+  match (decodeJsonRows("   "), decodeJsonRows("{\"not\":\"array\"}"), decodeJsonRows("{bad")) {
+    (Ok(qr), Err(DecodeErr(_)), Err(DecodeErr(_))) =>
+      qr.rowCount == 0 && qr.rows == [] && length(formatSqliteError(DecodeErr("x"))) > 0,
+    _ => false
+  }
+}
+
+test "encodeQueryRpc and decodeRpcRows integrate with sunholo/worker_rpc" {
+  let req = encodeQueryRpc(11, readonlyConfig("/tmp/test.db"), "SELECT 1 AS ok;") in
+  let line = encodeRequest(req) in
+  let okResp = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"rows\":[{\"ok\":1}]}}\n" in
+  let errResp = "{\"jsonrpc\":\"2.0\",\"id\":11,\"error\":{\"code\":-32000,\"message\":\"locked\"}}\n" in
+  (match decodeRequest(line) { Ok(r) => r.method == "sqlite.query" && r.id == Some(11), Err(_) => false }) &&
+  (match decodeRpcRows(okResp) { Ok(qr) => qr.rowCount == 1, Err(_) => false }) &&
+  (match decodeRpcRows(errResp) { Err(SqlErr(_)) => true, _ => false })
+}

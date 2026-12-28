@@ -6,41 +6,20 @@ import std/json    (Json, decode, asArray, keys, get)
 import std/list    (map, length, head)
 import std/option  (Option, Some, None)
 import std/result  (Result, Ok, Err)
-import std/string  (trim)
+import std/string  (trim, length as strLength)
 import ./types     (DB, QueryResult)
 
 -- Execute SQL and return full QueryResult.
--- Row values are Json — use std/json helpers (get, asString, asNumber, etc.) to extract fields.
---
--- Opens the database READ-ONLY. DuckDB allows either many readers or one
--- writer, so opening read-write for a SELECT took the exclusive lock and two
--- simultaneous reads of the same file collided — measured 26 Sept 2026 against
--- an 83k-message archive, 3 of 4 concurrent `eparse query` calls failed with
--- "Conflicting lock is held". DuckDB's own error names -readonly as the fix.
--- Anything serving reads concurrently (an MCP server, several shells) hit it.
---
--- Two consequences worth stating, because both change behaviour:
---
---   * A write sent through this READ half is refused by DuckDB rather than
---     performed. Writes belong in ./schema execScript, which still opens
---     read-write.
---   * Querying a path that does not exist is now an error ("Cannot open
---     database ... in read-only mode: database does not exist") instead of
---     silently CREATING an empty database and returning no rows. A caller
---     that meant to create one wants execScript; a caller with a typo wants
---     the error.
---
--- ":memory:" keeps the read-write form — DuckDB refuses to launch an
--- in-memory database read-only, and it has no second process to race.
-export func query(db: DB, sql: string) -> Result[QueryResult, string] ! {Process} =
+-- Opens the database READ-ONLY except for "" or ":memory:".
+export func query(db: DB, sql: string) -> Result[QueryResult, string] ! {Process}
+requires { sql != "" }
+ensures { match result { Ok(qr) => qr.rowCount == length(qr.rows) && qr.rowCount >= 0, Err(e) => strLength(e) > 0 } } =
   runDuckdb(readArgs(db.path, sql))
 
--- The WRITE form: opens read-write, because it has to create and change
--- things. ./schema execScript is the only caller, and routing IT through
--- `query` is what made this split a naming convention rather than a fact —
--- turning `query` read-only briefly turned every write read-only too, and
--- `eparse index` could not create a fresh database at all.
-export func execRaw(db: DB, sql: string) -> Result[QueryResult, string] ! {Process} =
+-- The WRITE form: opens read-write, because it has to create and change things.
+export func execRaw(db: DB, sql: string) -> Result[QueryResult, string] ! {Process}
+requires { sql != "" }
+ensures { match result { Ok(qr) => qr.rowCount == length(qr.rows) && qr.rowCount >= 0, Err(e) => strLength(e) > 0 } } =
   runDuckdb([db.path, "-json", "-c", sql])
 
 func runDuckdb(args: [string]) -> Result[QueryResult, string] ! {Process} =
@@ -58,14 +37,18 @@ pure func readArgs(path: string, sql: string) -> [string] =
   else ["-readonly", path, "-json", "-c", sql]
 
 -- Execute SQL and return all rows. Each row is a Json (JObject).
-export func queryAll(db: DB, sql: string) -> Result[[Json], string] ! {Process} =
+export func queryAll(db: DB, sql: string) -> Result[[Json], string] ! {Process}
+requires { sql != "" }
+ensures { match result { Ok(_) => true, Err(e) => strLength(e) > 0 } } =
   match query(db, sql) {
     Err(e)  => Err(e),
     Ok(qr)  => Ok(qr.rows)
   }
 
 -- Execute SQL and return the first row (a Json), or None if empty.
-export func queryOne(db: DB, sql: string) -> Result[Option[Json], string] ! {Process} =
+export func queryOne(db: DB, sql: string) -> Result[Option[Json], string] ! {Process}
+requires { sql != "" }
+ensures { match result { Ok(_) => true, Err(e) => strLength(e) > 0 } } =
   match query(db, sql) {
     Err(e)   => Err(e),
     Ok(qr)   =>
@@ -76,7 +59,9 @@ export func queryOne(db: DB, sql: string) -> Result[Option[Json], string] ! {Pro
   }
 
 -- Execute SQL returning a single scalar value (first column of first row).
-export func scalar(db: DB, sql: string) -> Result[Option[Json], string] ! {Process} =
+export func scalar(db: DB, sql: string) -> Result[Option[Json], string] ! {Process}
+requires { sql != "" }
+ensures { match result { Ok(_) => true, Err(e) => strLength(e) > 0 } } =
   match queryOne(db, sql) {
     Err(e)        => Err(e),
     Ok(None)      => Ok(None),
@@ -89,9 +74,6 @@ export func scalar(db: DB, sql: string) -> Result[Option[Json], string] ! {Proce
 
 -- ── Internal ──────────────────────────────────────────────────────────────────
 
--- duckdb -json outputs a JSON array of objects: [{"col": val, ...}, ...]
--- Empty result set outputs "" or "[]".
--- Each Row is a Json (JObject) — callers use std/json.get / asString / asNumber.
 @allow_empty_ok("a query matching zero rows is a successful query: duckdb -json prints \"\" or [] for an empty result set, and callers must see Ok with no rows, not Err")
 func parseResult(raw: string) -> Result[QueryResult, string] =
   if raw == "" || raw == "[]"

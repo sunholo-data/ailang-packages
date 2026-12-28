@@ -1,39 +1,142 @@
--- HTTP response parsing helpers
---
--- Standard patterns for handling API responses: JSON decode, status check,
--- field extraction with error context.
+-- HTTP response parsing, typed error ADTs, status classifiers, and Link pagination helpers
 --
 -- Usage:
---   import pkg/sunholo/http_helpers/response (requireOk, parseJsonBody, requireField)
+--   import pkg/sunholo/http_helpers/response (
+--     HttpError, requireOk, requireOkTyped, parseJsonBody, requireField,
+--     isSuccess, isClientError, isServerError, isRetryable, extractNextLink
+--   )
 
 module sunholo/http_helpers/response
 
-import std/json (decode, getString, getInt, getNumber, getArray, getObject)
-import std/option (getOrElse, isSome)
-import std/result (Ok, Err)
+import std/net (HttpResponse)
+import std/json (Json, decode, getString)
+import std/list (map)
+import std/option (Option, Some, None, getOrElse, isSome)
+import std/result (Result, Ok, Err)
+import std/string (contains, endsWith, indexOf, length, split, startsWith, substring, toLower, trim)
 
--- Type alias for HTTP response (matches std/net HttpResponse shape)
-type HttpResponse = {
-  status: int,
-  headers: [{name: string, value: string}],
-  body: string,
-  ok: bool
-}
+-- Structured HTTP error type for typed error handling across request and response layers.
+export type HttpError =
+  | HttpStatus(int, string)
+  | HttpNetwork(string)
+  | HttpParseError(string)
+  | HttpInvalidRequest(string)
+  deriving (Eq)
 
--- Check response status is 2xx, return body or error with status
-export pure func requireOk(resp: HttpResponse) -> Result[string, string] =
+-- True for 2xx HTTP status codes.
+export pure func isSuccess(status: int) -> bool ! {}
+ensures { result == (status >= 200 && status < 300) } =
+  status >= 200 && status < 300
+
+-- True for 3xx HTTP status codes.
+export pure func isRedirect(status: int) -> bool ! {}
+ensures { result == (status >= 300 && status < 400) } =
+  status >= 300 && status < 400
+
+-- True for 4xx HTTP status codes.
+export pure func isClientError(status: int) -> bool ! {}
+ensures { result == (status >= 400 && status < 500) } =
+  status >= 400 && status < 500
+
+-- True for 5xx HTTP status codes.
+export pure func isServerError(status: int) -> bool ! {}
+ensures { result == (status >= 500 && status < 600) } =
+  status >= 500 && status < 600
+
+-- True for status codes commonly safe to retry: 408, 429, and 5xx.
+export pure func isRetryable(status: int) -> bool ! {}
+ensures { result == (status == 408 || status == 429 || (status >= 500 && status < 600)) } =
+  status == 408 || status == 429 || isServerError(status)
+
+-- True when an HttpError represents a transient network or retryable HTTP status failure.
+export pure func isRetryableError(err: HttpError) -> bool ! {}
+ensures { match err { HttpNetwork(_) => result, HttpStatus(code, _) => result == isRetryable(code), _ => not result } } =
+  match err {
+    HttpNetwork(_) => true,
+    HttpStatus(code, _) => isRetryable(code),
+    HttpParseError(_) => false,
+    HttpInvalidRequest(_) => false
+  }
+
+-- Human-readable description of an HttpError.
+export pure func formatHttpError(err: HttpError) -> string ! {}
+ensures { length(result) > 0 } =
+  match err {
+    HttpStatus(code, body) => "HTTP ${show(code)}: ${body}",
+    HttpNetwork(msg) => "Network error: ${msg}",
+    HttpParseError(msg) => "Parse error: ${msg}",
+    HttpInvalidRequest(msg) => "Invalid request: ${msg}"
+  }
+
+-- Check response status is 2xx, return body or formatted string error.
+-- Preserved from v0.1.x; updated to accept std/net.HttpResponse (including bodyBytes).
+export pure func requireOk(resp: HttpResponse) -> Result[string, string] ! {}
+ensures { match result { Ok(body) => resp.ok && body == resp.body, Err(msg) => not resp.ok && length(msg) > 0 } } =
   if resp.ok then Ok(resp.body)
   else Err("HTTP ${show(resp.status)}: ${resp.body}")
 
--- Parse response body as JSON
-export pure func parseJsonBody(body: string) -> Result[Json, string] =
+-- Check response status is 2xx, return body or typed HttpStatus error.
+export pure func requireOkTyped(resp: HttpResponse) -> Result[string, HttpError] ! {}
+ensures { match result { Ok(body) => isSuccess(resp.status) && body == resp.body, Err(HttpStatus(code, _)) => not isSuccess(resp.status) && code == resp.status, Err(_) => false } } =
+  if isSuccess(resp.status) then Ok(resp.body)
+  else Err(HttpStatus(resp.status, resp.body))
+
+-- Parse response body as JSON (string error for v0.1.x compatibility).
+export pure func parseJsonBody(body: string) -> Result[Json, string] ! {}
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
   match decode(body) {
     Ok(json) => Ok(json),
     Err(e) => Err("JSON parse error: ${e}")
   }
 
--- Extract a required string field from JSON, with context for errors
-export pure func requireField(json: Json, field: string) -> Result[string, string] =
+-- Require 2xx status and parse body as JSON with typed HttpError.
+export pure func parseJsonResponse(resp: HttpResponse) -> Result[Json, HttpError] ! {}
+ensures { match result { Ok(_) => isSuccess(resp.status), Err(HttpStatus(code, _)) => not isSuccess(resp.status) && code == resp.status, Err(HttpParseError(_)) => isSuccess(resp.status), Err(_) => false } } =
+  match requireOkTyped(resp) {
+    Err(e) => Err(e),
+    Ok(body) =>
+      match decode(body) {
+        Ok(json) => Ok(json),
+        Err(e) => Err(HttpParseError("JSON parse error: ${e}"))
+      }
+  }
+
+-- Extract a required string field from JSON, with context for errors.
+export pure func requireField(json: Json, field: string) -> Result[string, string] ! {}
+ensures { match result { Ok(_) => true, Err(e) => length(e) > 0 } } =
   let val = getString(json, field)
   in if isSome(val) then Ok(getOrElse(val, ""))
      else Err("Missing required field: ${field}")
+
+-- Parse RFC 8288 Link header value to find the URL marked rel="next" (or rel=next).
+pure func findNextInLinkValue(headerVal: string) -> Option[string] =
+  findNextInParts(split(headerVal, ","))
+
+pure func findNextInParts(parts: [string]) -> Option[string] =
+  match parts {
+    [] => None,
+    part :: rest =>
+      let trimmed = trim(part)
+      let lower = toLower(trimmed)
+      in if contains(lower, "rel=\"next\"") || contains(lower, "rel=next") then
+           match (indexOf(trimmed, "<"), indexOf(trimmed, ">")) {
+             (Some(start), Some(endIdx)) if endIdx > start + 1 =>
+               Some(substring(trimmed, start + 1, endIdx)),
+             _ => findNextInParts(rest)
+           }
+         else findNextInParts(rest)
+  }
+
+-- Extract the next-page URL from an HTTP response header list via RFC 8288 Link header.
+export pure func extractNextLink(headers: [{name: string, value: string}]) -> Option[string] ! {}
+ensures { match result { Some(u) => length(u) > 0, None => true } } =
+  match headers {
+    [] => None,
+    h :: rest =>
+      if toLower(trim(h.name)) == "link" then
+        match findNextInLinkValue(h.value) {
+          Some(url) => Some(url),
+          None => extractNextLink(rest)
+        }
+      else extractNextLink(rest)
+  }

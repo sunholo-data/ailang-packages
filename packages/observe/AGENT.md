@@ -41,10 +41,155 @@ the output of a budget for stated inputs, never an authored range.
 - How much a civilisation's waste heat brightens its star in the infrared:
   `wasteHeatExcess(gamma, lambdaM, starTempK, wasteTempK)`.
 
+**How long and how often a beam is on you (`ladder`, SI, OB-119..OB-150):**
+the link budget says how far a transmitter is heard while its beam is on the
+receiver; `ladder` says for how long and how often. `beamFraction(powerW,
+eirpW)`, `dwellTrackedS(beamRad, speedAcrossMs, targetDistanceM)`,
+`longestTrackS`, `onSignalS(etaTx, dwellS, trackS)`, `litShare(fTx, fBeam,
+fSky)`, `expectedCrossings(p, onS, lookS)`, `codedReachM`, `beaconRevisitS`.
+The registry's reference radar: `typicalRadarOnS()` (217.6 s) and
+`areciboRandomLitShare()`. **Integrate a radar for at most `onSignalS`, never
+for the whole look**: a long stare gains crossings in proportion to its length,
+not reach.
+
+**A beacon's target list (`beacon`, SI, OB-188..OB-196):** a beacon visits a
+list of stars in turn (Benford et al. 2010, Eq. 6). `targetsInSweep(beamRad,
+sweptShare)` = 16F/θ² targets; `listRevisitS(targets, dwellS)`;
+`spotDiameterM(beamRad, distanceM)` and `insideBeam(offAxisM, beamRad,
+distanceM)` (a ship at a targeted star is inside; one 550 AU off the axis may
+not be); `expectedVisits(lookS, revisitS)` and `hearChance(lookS, revisitS,
+perVisitDetect)`. The registry's beacon is `designBeacon...` (1e17 W, 1 s, a
+1e-4 rad beam over 1e-4 of its sky: 160,000 targets every 1.852 days). The
+paper's beacons are broadband pulses (`broadbandPulseHz`, wider than 1 MHz):
+heard by `ladder.codedReachM`, 376 ly to the hint, not the narrowband 11,900.
+
+**A star as a gravitational lens (`lens`, SI, OB-168..OB-187):**
+`focalDistanceAu(radiusSun, massSun)` (the Sun 547.8 AU) is R / the weak
+deflection from `sunholo/relativity`; `onAxisGain(gm, lambdaM)` = 4π² r_g/λ;
+`averagedGain(gm, lambdaM, zM, apertureM)` is what a telescope actually
+collects from a point source (far less than the on-axis gain once the aperture
+is wider than `psfCoreRadiusM`); `lensedLookSnr(distanceM, apertureM, seconds,
+fluxRelEarthTwin, gainRelSun)` for a whole-planet spectrum. **At radio
+frequencies the Sun's corona moves the focus out** (`solarPlasmaCriticalHz`,
+`solarPlasmaFocusM`, `solarPlasmaNearestFocusM`): no focus at all below about
+120 GHz at the limb, and at the hydrogen line none nearer than 0.6 ly. Do not
+apply `onAxisGain` to radio at the vacuum focal distance.
+
+**A black hole as a lens, and a fall onto it (`lens`, from 0.4.1, r_s units):**
+a dark lens has no surface and no corona, so its focal line starts close in.
+`darkLensFocusImpactRs(zRs)` is the impact parameter (r_s) of the rays that
+cross the axis zRs behind the hole, from `sunholo/relativity`'s exact
+deflection (weak field sqrt(2z)); `darkLensGainAt(massSun, zRs, lambdaM)` is
+the on-axis gain there by stationary phase: `onAxisGain` far out, 1.1 % more at
+2190 r_s for 10 M☉. Needs zRs >= 100 (paraxial). `freeFallProperTimeS(massSun,
+fromRs, toRs)` is the faller's proper time from rest (the exact cycloid, equal
+to the Newtonian fall time); `freeFallStartRs(massSun, seconds, toRs)` inverts
+it (10 M☉, 90 days to 2190 r_s: 1.3618e7 r_s, 2.688 AU);
+`freeFallBetaAt(fromRs, atRs)` is the speed a static observer at atRs measures
+(0.02137 there).
+
+**A mass passing a star (`encounter`, from 0.4.1, SI):** `tidalKickMs(gm,
+passM, speedMs, orbitM)` = 2GMa/(q²V), the largest kick (relative to the star)
+a planet at a gets from a mass passing at q and V, in the impulse
+approximation and the distant tide (a << q); `earthKickFraction(massSun,
+passAu, speedKmS)` is Earth's kick over its 29.78 km/s (10 M☉ at 10 AU and
+45 km/s: 13 %). **Invalid when the passage time q/V is not short against the
+orbital period** (10 AU at 45 km/s already lasts about a year): slower or wider
+passes kick far less, and within a few AU the outcome is chaotic.
+
+**The corona as the noise; the dark lens's photons (`lens`, from 0.5.0, SI,
+OB-197..OB-201):** `lensedLookSnr` is the 2018 point-source photon figure
+(10³ in 1 s) and **ignores the Sun's corona**. Turyshev & Toth 2020 treat the
+planet as the extended source it is and find the corona dominates the noise:
+`coronaLimitedSnrPerRootS(zM, apertureM, distanceM, radiusRelEarth,
+brightnessRelEarth)` is their Eq. 126 (1.24 per root second for 1 m, 650 AU,
+30 pc; 800 times below the 2018 figure). It is linear in the planet's radius
+and surface brightness (not its area) and inverse in its distance (not the
+square). `starCoronaSnrPerRootS` assumes another star's corona is the Sun's in
+the star's own units (an assumption). A black hole has no corona:
+`darkLensSnrPerRootS` is the planet's own shot noise, from
+`darkLensPhotonRate`, the smaller of the extended blur (`blurPhotonRate`) and
+the point-source rate (`pointPhotonRate`, once the image, `imageRadiusM`, fits
+inside the aperture).
+
+**Technosignatures (`techno`, from 0.5.0, OB-202..OB-206):** Lin et al. 2014's
+gases, CF4 (half-life 50,000 years: a remnant keeps it hundreds of thousands
+of years) and CFC-11 (short-lived: an active civilisation). `cf4Ppt(tau, dt)`
+is Lin's constant production (40 ppt in 1950, 75 today) with decay;
+`cf4LastsYr`; `linDays(gas, pal)` their Fig. 2 (10 PAL from the text, 1 and
+100 read from the figure); `timeRelO2(gas, pal, hostTeffK)` the gas's time over
+the O2 time in the same light. Loeb & Turner 2012's night lights:
+`earthNightContrast` (1 / 6e5), `lightsContrast`. The reading:
+`readTimeS(threshold, depth, snrPerRootS)` = (threshold / (depth × rate))²,
+`continuumReadS`, `gasReadS`, `lightsReadS`, `featureSnr`. **A game
+approximation:** Lin's times are transmission against a white dwarf; the
+transfer to a lensed reflected-light spectrum keeps each gas's strength
+relative to O2 and ignores the planet's thermal emission (which would shorten
+the gas reading).
+
+**From 0.6.0, `survey` also prices hovering and circling a lens (`hoverAccelMs2`, `hoverDvPerDayMs`,
+`circularSpeedMs`, `orbitPeriodS`, `planeChangeDvMs`), hops at a chosen speed (`hopMassKg`, `hopTimeS`),
+long tours (`nnTourLengthEstimate`, an estimate) and blind pointing (`orbitImageRadiusM`, `offImageDwellS`).**
+
+**Touring a focal sphere; holding a focal point (`survey`, from 0.5.0,
+OB-207..OB-209):** `focalPoint(lens, toWorld, F)` is the antipode;
+`angleBetween`; the ship flies the chord, `chordLength(r, theta)`, not the arc;
+`nearestNeighbourOrder(ds, start)` and `tourOrder(ds)` (repeated nearest
+neighbour: **a heuristic**, not the shortest order); `tourLength(r, ds,
+order)` = out + chords + back. Station keeping: `sunReflexSpeedMs` (12.46 m/s
+from Jupiter), `sunReflexAccelMs2`, `focalDriftMs(v, z, z0)` = v z / z0,
+`imageOrbitAccelMs2`, `holdDvPerDayMs` (0.072 m/s a day for an Earth twin at
+30 pc and 650 AU), `photonDriveMassKg(m, dv)` = m dv / c.
+
+**What a narrowband radio detection is worth (`seti`):** nothing natural is
+narrower than about 1e-6 of its frequency (Tarter 2001), so a false narrowband
+signal is noise or interference. `thermalFalseAlarm(snr, searchTrials(...))`,
+`falseAlarm(snr, trials, soiRatePerLook())` (1 in 2,769 target observations,
+Breakthrough Listen), `referenceWindowFraction()` (a re-observation within
++-2 kHz of 800 MHz), `narrowbandLogLr(looks, ...)` and `referenceLogLr(looks,
+threshold)`. A first detection at SNR 10 is worth a likelihood ratio of 2,769;
+a confirmation in its window, 1.5e12; a hint (SNR 5) nothing. `belief` weighs a
+miss against `searchThresholdSnr()`, S/N 10 (Price et al. 2020): a re-look that
+would have reached SNR 10 only halves a candidate, one that would have reached
+20 rules it out (OB-165, OB-167).
+
 **Belief (`belief`, a game model):** `posterior(prior, host, observations)` is
 Bayes over the eight planet states. `likelihood(signal, host, state)` is the
 chance a world in that state shows a signal. Every number in this module is a
 design value awaiting review; none comes from the physics registry.
+
+**A long-lived gas fades after its makers end (`belief`, 0.8.0, OB-215..OB-217).**
+`likelihoodRow`'s IndustrialGas row gives Remnant, Transcended and Ecocide one
+chance however long ago they ended. CF4 is readable (>= 1 PAL) for
+`industrialGasLastsYr(L)` = `techno.cf4LastsYr(L, 1)` years after L years of
+industry (40,498 for a century, 515,276 at the steady state), then not at all.
+`industrialGasAt(host, state, L, t)` is the chance at a known time t since the
+end. When t is unknown, build a `GasFade` from the prior on it: `gasFadeOf(GasEpoch)`
+does that under sunholo/worlds' epoch model (t uniform on [0, W/2 - L], a
+collapse's traces log-uniform), and then use `likelihoodRowFaded`,
+`likelihoodFaded`, `posteriorFaded` or `evidenceFaded` (the eight states'
+likelihoods to a factor common to every state and fade, so vectors from
+different universes' fades can be mixed). `noGasFade()` is 0.7.0's row, bit for
+bit. Weighing many absences of the gas with the constant row rules out
+universes with many ended civilisations far too hard.
+
+**Transient strike flash and host contrast (`flash`, 0.9.0, OB-233..OB-235):**
+a transient's total flux placed on the Sun's apparent V-magnitude scale
+(`1,361 W/m^2` at `m = -26.74`, as if the flash had the Sun's spectrum; not a
+true bolometric magnitude),
+needing no bandpass or detector budget.
+- `apparentMagnitude(e, fRad, tau, dLy)` computes
+  `F = e fRad / [4 pi (dLy ly)^2 tau]` (W/m^2) and returns raw
+  `-26.74 - 2.5 log10(F / 1361)` (`e` in J, `fRad in [1e-12, 1]`, `tau` in s,
+  `dLy` in ly; positive dimensional inputs in `[1e-12, 1e40]`, no log of zero).
+  At `fRad = 0.30, tau = 100 s, dLy = 10 ly`: `4.374e23 J` gives `15.927 mag`
+  (OB-233: `15.9 mag`); `6.346e19 J` / `15 Gt` gives `25.5 mag` (OB-235). Ten
+  times the distance adds exactly `+5 mag`.
+- `fluxOverHost(e, fRad, tau, hostLumW)` = `(e fRad / tau) / hostLumW` and
+  `fluxOverSun(e, fRad, tau)` (using `solarLuminosityW()` = `3.828e26 W`) return
+  the exact distance-independent physical flux ratio over the host star
+  (OB-234: `3.428e-6`). Do not compute contrast from tenths-rounded display
+  magnitudes (`10^(-13.6/2.5) = 3.63e-6`), which introduces rounding drift.
 
 It is pure: no effects, deterministic, and the same bits on the bytecode VM
 (`--strict-bytecode`) and the interpreter.
@@ -144,6 +289,15 @@ Validate inputs yourself. The cases that matter:
 - `wasteHeatExcess` needs γ < 1.
 - `belief`: record `O2CH4` or `O2` for one spectrum, never both. Looks at the
   same signal saturate at the table's value; different signals multiply.
+- `Beacon` and `Leakage` (narrowband) are not capped (from 0.3.0): two
+  detections of one world are read as a confirmation, so record a second
+  detection only when it matches the first one's frequency window; an
+  unrelated hit at the same world is no evidence either way, so leave it out.
+  For a miss, `snr` is the SNR the look would have reached on the signal seen
+  before (a persistent transmitter at that flux): a non-repeat at a reachable
+  SNR makes the candidate fall back. A miss at SNR 0 says nothing. Record a
+  narrowband detection only at S/N 10 or more (`searchThresholdSnr`): below it
+  the reference search's own noise makes it worthless (OB-152..OB-155).
 - `belief` does not import `sunholo/worlds`. Its `State` has the same
   constructor names; import one set of constructors and map by `stateIndex`.
 - `posterior`'s `movedMost` is an index into the list you gave (−1 if nothing
@@ -151,7 +305,8 @@ Validate inputs yourself. The cases that matter:
   lowest such index, so the index changes when you reorder the list, though
   the observation it names does not.
 - Any number of looks is safe: `posterior` sums log-odds per signal, so 250
-  looks at the cap neither underflow nor fall back to the prior.
+  looks at the cap neither underflow nor fall back to the prior; narrowband
+  log-ratios are clamped at +-700 (e^-700 is 1e-304).
 
 ## Example
 
@@ -192,10 +347,116 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   OB-1..OB-52 of stapledons-design `physics/observation.md`, each passing when
   the computed value rounded to the row's printed significant figures equals
   the printed value; and the band integral against Simpson's rule.
+- `ladder_test.ail`: rows OB-119..OB-150 (dwell, track, on-signal time, coded
+  reach, crossings, the scanning beacon).
+- `seti_test.ail`: rows OB-151..OB-167 (trials, false alarms, the interference
+  rate, the confirmation window, the likelihood ratios and the posteriors they
+  give), the normal tail against known values, order independence.
+- `lens_test.ail` (from 0.4.1): the dark lens against onAxisGain far out and
+  the second-order deflection near in, the fall against its Newtonian limits
+  and its inversion.
+- `encounter_test.ail`: every cell of the stapledons-design premise table's
+  tidal kicks (10 M☉, 5 to 100 AU, 45 to 300 km/s).
+- `lens_test.ail` (from 0.5.0): proposed rows OB-197..OB-201, the corona-limited
+  S/N and its scalings, another star's corona, the blur and point rates and
+  which applies, the image's size.
+- `techno_test.ail`: proposed rows OB-202..OB-206 (CF4 production and decay,
+  how long a remnant keeps it, the photon ratio, the gas-to-O2 times, Loeb &
+  Turner's unit, the reading times through the Sun's corona and a hole).
+- `survey_test.ail`: proposed rows OB-207..OB-213 (0.6.0 adds OB-210..213: hovering, circling, hops,
+  the long-tour estimate and blind pointing; the chord, the
+  nearest-neighbour order, the Sun's reflex, the image's drift, the hold).
 - `belief_test.ail`: the posterior sums to 1, no observations return the
   prior, the false-positive bound, quiet worlds, order independence, and
-  hundreds of looks without underflow.
+  hundreds of looks without underflow; from 0.8.0 the gas fade's check values
+  (OB-215..OB-217) and the faded row's mean over the time since the end.
+- `flash_test.ail` (from 0.9.0): OB-233..OB-235 (strike flash apparent magnitude
+  at 10 ly, +5 mag scaling at 10x distance, physical flux ratio over a Sun-like
+  host `3.428e-6`, and finite flux corners).
 
 `_smoke.ail` prints `OK: ...` in a clean workdir, and its `linkProbe`,
-`budgetProbe` and `beliefProbe` must print identical bytes on the strict VM
+`budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe`, `technoProbe`,
+`fadeProbe` and `flashProbe` must print identical bytes on the strict VM
 and the interpreter.
+
+
+## Imaging and altitude loads (0.10.0, OB-218–232)
+
+`imaging` is pure SI: lengths in metres, time in seconds, angles in radians.
+`discResolutionElements` uses Rayleigh diffraction. `deconvolutionPenalty`,
+`lensImageTimeS` and `snrPixels` implement the Toth & Turyshev 2021
+deconvolution model. `lensImagePixels` returns the continuous minimum of
+the sampling cap and S/N cap, including fractional and zero values. Supply
+the actual hold time (600 s for the short solar look) and S/N per root
+second from `lens.coronaLimitedSnrPerRootS` or `darkLensSnrPerRootS`.
+
+```ailang
+import pkg/sunholo/observe/imaging (imagingClass, Exposure, WholeDisc, Resolved)
+
+-- 5.423 m image within a 10 m sample gives WholeDisc.
+imagingClass({ seconds: 7776000.0, sPerRootS: 14455.0, snrR: 5.0 }, 5.423, 10.0)
+```
+
+Zero exposure also gives `WholeDisc`; at or above one sampling element a
+positive exposure gives `Resolved(n)`, even if the earned n is below one.
+Lengths, n for inversion, and target S/N must be positive; exposure time
+and S/N per root second are nonnegative (strictly positive S for time
+inversion).
+
+`lightCurve(Budget, targetSnr)` computes S/N in one hour, continuous turns
+to target, and complete turns with a minimum of three. A day corresponds
+to one turn in the 24-hour rotation fixtures. Use `photon.observable` to
+check the inner working angle independently. `kernelWeight` clips both
+visibility and illumination; `kernelFwhmRad` takes phase in [0, π].
+`groundResolution` returns Rayleigh diffraction and the root-sum-square
+with caller-supplied nonnegative seeing. Diffraction sets the processed
+limit. `pixelScaleM` divides a positive field by a positive pixel width.
+
+`survey` adds `floatDensityKgM3`, `floatAltitudeM`, `orbitDrag`,
+`holdAgainstWind`, `deorbitToFloat` and `climbFromFloat`. Density and force
+delegate to relativity 0.15.0's bubble module. Load fields are N, kg/s and W;
+burn fields are m/s, kg and J. Mass and radius are positive, density
+nonnegative, signed wind accepted. Float altitude uses log interpolation
+inside positive ordered 100/110 km anchors. U.S. Standard Atmosphere 1976,
+Table I geometric altitude, metric units supplies 5.604e-7, 9.708e-8,
+2.803e-12 and 3.561e-15 kg/m³ at 100, 110, 400 and 1000 km respectively.
+These are explicit inputs. The interpolation is a game definition. The
+transfer uses caller-supplied positive GM (Earth fixture 3.986004418e14
+m³/s²), radius, effective mass and nonnegative prograde air speed.
+The reference air co-rotates once per 86164 s; the unrounded float height
+is about 104867.4 m. Climb air speed cannot exceed local circular speed.
+
+Tests are `imaging_test.ail` and `imaging_surface_test.ail` (interpreter
+and `ailang test --strict-bytecode`). The independent stdlib oracle lives
+in the game workspace at `tools/view_bank_imaging_ref.py --check`.
+`_smoke.ail` exposes the pure `imagingProbe(n)` with 24 fixed values and
+four values per sample for byte-identical interpreter and strict VM output.
+Domain contracts are checked under `--verify-contracts`.
+
+**Astrometric microlensing (`microlens`, 0.11.0, OB-236..OB-242):** angles in mas,
+proper motions in mas/yr, distances in pc, masses in M_sun.
+
+```ailang
+import pkg/sunholo/observe/microlens (einsteinAngleMas, parallaxMas, properMotionMasYr,
+  astrometricPassages, passagesAt, passageDepthPc, expectedFindsWithin, gaiaBands, sharperBands, lensMassSun, shellNewShare)
+
+einsteinAngleMas(7.0, parallaxMas(15.0))                     -- 61.65 mas
+passagesAt(7.0, 50.0, 15.0, 5.0, 5.0, gaiaBands())          -- 0.2037 stars shifted past 5 sigma in 5 years
+passagesAt(7.0, 50.0, 15.0, 5.0, 5.0, sharperBands(gaiaBands(), 10.0))  -- 1.862
+expectedFindsWithin(1.6e-4, 30.66, 7.0, 50.0, 5.0, 5.0, gaiaBands(), 200)  -- 2.156 holes within 100 ly
+lensMassSun(31.53, 180.45)                                  -- 0.6765 (Stein 2051 B, Sahu et al. 2017: 0.675 +- 0.051)
+shellNewShare(300.0, 50.0)                                  -- 0.1247 of a second 300-ly sphere is new
+```
+
+`astrometricPassages` is a first estimate: a star counts when its shift, or the shift's
+change over the watch once the track is shorter than the static reach, exceeds kSigma
+times its band's precision; the lens's track sweeps pi r^2 + 2 r mu T of each band's sky.
+The star's own motion is not fitted jointly and the sky is uniform (use `denserBands`
+toward the plane). In the static limit it is Dominik & Sahu 2000's astrometric rate,
+the photometric one times theta_E / threshold (checked), and reproduces the per-lens rate
+of Cushing et al. 2014 (AJ 147, 113, Appendix: about 0.05 a year; 0.04886 here). The dynamic
+branch uses end-of-mission precision, which may flatter short watches (Belokurov & Evans 2002
+use single-epoch precision). `gaiaBands` are Gaia DR3's
+counts with Lindegren et al. 2021's end-of-mission precisions, rounded per band.
+Tests are `microlens_test.ail` (OB-236..OB-244; interpreter and `--strict-bytecode`);
+`_smoke.ail` exposes `microlensProbe(n)` (11 fixed values, 11 per sample) for byte parity.

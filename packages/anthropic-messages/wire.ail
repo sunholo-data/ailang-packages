@@ -1,0 +1,190 @@
+module sunholo/anthropic_messages/wire
+
+-- Claude's Messages API: builds the request and reads what comes back. Pure; client does the network.
+import std/ai (Message, ToolCall, ToolSchema)
+import std/json (Json, decode, encode, getString, getInt, getObject, jo, ja, kv, js, jb, jint)
+import std/list (map, foldl, filter, filterMap, flatMap, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, trim, length, substring, contains, startsWith)
+
+-- A step as Claude wrote it, with its signed reasoning. Keep `Finished.native` beside the id of the
+-- step's first tool call and send it back, so the model need not think it all through again.
+export type Native = { call: string, items: [Json] }
+
+type Turn = { role: string, blocks: [Json] }
+
+pure func clip(s: string, most: int) -> string = if length(s) <= most then s else "${substring(s, 0, most)} ..."
+
+pure func at(j: Json, key: string) -> Json = getOrElse(getObject(j, key), jo([]))
+
+pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+pure func count(j: Json, key: string) -> int = getOrElse(getInt(j, key), 0)
+
+-- Claude refuses blank text.
+pure func written(s: string) -> [Json] = if trim(s) == "" then [] else [jo([kv("type", js("text")), kv("text", js(s))])]
+
+-- Claude takes only an object back, and arguments can come out as broken JSON.
+pure func inputOf(arguments: string) -> Json {
+  let broken = jo([kv("INVALID_JSON", js(arguments))])
+  if startsWith(trim(arguments), "{") then (match decode(arguments) { Ok(j) => j, Err(_) => broken }) else broken
+}
+
+pure func called(c: ToolCall) -> Json = jo([kv("type", js("tool_use")), kv("id", js(c.id)), kv("name", js(c.name)), kv("input", inputOf(c.arguments))])
+
+pure func nativeFor(calls: [ToolCall], native: [Native]) -> Option[[Json]] = match calls {
+  [] => None,
+  c :: _ => match filter(\n. n.call == c.id, native) { n :: _ => Some(n.items), [] => None }
+}
+
+pure func turnOf(m: Message, native: [Native]) -> Turn = match m.role {
+  "tool" => { role: "user", blocks: [jo([kv("type", js("tool_result")), kv("tool_use_id", js(m.tool_call_id)), kv("content", js(m.content))])] },
+  "assistant" => { role: "assistant", blocks: match nativeFor(m.tool_calls, native) { Some(xs) => xs, None => written(m.content) ++ map(called, m.tool_calls) } },
+  _ => { role: "user", blocks: written(m.content) }
+}
+
+-- The answers to one step must share one message, so neighbours with the same role are joined.
+pure func joined(done: [Turn], t: Turn) -> [Turn] = match (t.blocks, done) {
+  ([], _) => done,
+  (_, last :: rest) => if last.role == t.role then { last | blocks: last.blocks ++ t.blocks } :: rest else t :: done,
+  _ => [t]
+}
+
+pure func tool(t: ToolSchema) -> Json = jo([
+  kv("name", js(t.name)), kv("description", js(t.description)), kv("eager_input_streaming", jb(true)),
+  kv("input_schema", match decode(t.parameters) { Ok(p) => p, Err(_) => jo([kv("type", js("object"))]) })
+])
+
+pure func cached() -> { key: string, value: Json } = kv("cache_control", jo([kv("type", js("ephemeral"))]))
+
+-- The longest reply, reasoning included. Claude needs a limit; every model from 4.6 on allows this one.
+pure func longest() -> int = 64000
+
+-- `effort` is "" for the model's own default. Reasoning is signed for the history before it; when a
+-- harness has since shortened that history, "drop_block" leaves the reasoning out where the API would refuse.
+export pure func request(model: string, effort: string, messages: [Message], native: [Native], tools: [ToolSchema]) -> string ! {}
+ensures { contains(result, "\"stream\":true") }
+{
+  let system = join("\n\n", filterMap(\m. if m.role == "system" then Some(m.content) else None, messages))
+  let turns = reverse(foldl(joined, [], map(\m. turnOf(m, native), filter(\m. m.role != "system", messages))))
+  encode(jo([
+    kv("model", js(model)), kv("max_tokens", jint(longest())), kv("stream", jb(true)), cached(),
+    kv("thinking", jo([kv("type", js("adaptive")), kv("block_binding", jo([kv("prefix_mismatch_behavior", js("drop_block"))]))])),
+    kv("messages", ja(map(\t. jo([kv("role", js(t.role)), kv("content", ja(t.blocks))]), turns)))
+  ] ++ (if trim(system) == "" then [] else [kv("system", ja([jo([kv("type", js("text")), kv("text", js(system)), cached()])]))])
+    ++ (match tools { [] => [], _ => [kv("tools", ja(map(tool, tools)))] })
+    ++ (if effort == "" then [] else [kv("output_config", jo([kv("effort", js(effort))]))])))
+}
+
+export type Finished = { content: string, calls: [ToolCall], finish: string, native: [Json], tokensIn: int, cached: int, thinking: int, tokensOut: int }
+
+-- What went wrong, and whether trying again could help.
+export type Trouble = { why: string, retryable: bool } deriving (Eq)
+
+export pure func isLast(kind: string) -> bool ! {}
+ensures { result == (kind == "message_stop" || kind == "error") }
+= kind == "message_stop" || kind == "error"
+
+pure func canRetry(kind: string) -> bool = kind == "overloaded_error" || kind == "api_error" || kind == "rate_limit_error" || kind == "timeout_error"
+
+-- A refused request: the server's reason, and whether waiting could help.
+export pure func refused(status: int, body: string) -> Trouble ! {}
+ensures { result.why != "" }
+tests [
+  ((401, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}"), { why: "anthropic: HTTP 401: bad key", retryable: false }),
+  ((429, "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}"), { why: "anthropic: HTTP 429: slow down", retryable: true }),
+  ((429, "{\"error\":{\"message\":\"spent\",\"details\":{\"error_code\":\"enforced_spend_limit_reached\"}}}"), { why: "anthropic: HTTP 429: spent", retryable: false }),
+  ((529, "<html>"), { why: "anthropic: HTTP 529: <html>", retryable: true })
+] {
+  let e = match decode(body) { Ok(j) => at(j, "error"), Err(_) => jo([]) }
+  { why: "anthropic: HTTP ${show(status)}: ${getOrElse(getString(e, "message"), clip(body, 300))}", retryable: (status == 0 || status == 408 || status == 429 || status >= 500) && text(at(e, "details"), "error_code") != "enforced_spend_limit_reached" }
+}
+
+-- ---- Putting a reply back together from its events ----
+
+-- `parts` is newest first.
+type Block = { start: Json, parts: [string], signature: string }
+
+-- `blocks` is newest first. `counts` holds the last usage seen, which covers the whole reply.
+type Reply = { blocks: [Block], stop: string, details: Json, counts: Json, trouble: Option[Trouble] }
+
+pure func added(b: Block, delta: Json) -> Block = match getString(delta, "type") {
+  Some("text_delta") => { b | parts: text(delta, "text") :: b.parts },
+  Some("input_json_delta") => { b | parts: text(delta, "partial_json") :: b.parts },
+  Some("thinking_delta") => { b | parts: text(delta, "thinking") :: b.parts },
+  Some("signature_delta") => { b | signature: "${b.signature}${text(delta, "signature")}" },
+  _ => b
+}
+
+pure func heard(r: Reply, event: string) -> Reply = match decode(event) {
+  Err(e) => { r | trouble: Some({ why: "anthropic: unreadable event: ${e}", retryable: true }) },
+  Ok(j) => match getString(j, "type") {
+    Some("message_start") => { r | counts: at(at(j, "message"), "usage") },
+    Some("content_block_start") => { r | blocks: { start: at(j, "content_block"), parts: [], signature: "" } :: r.blocks },
+    Some("content_block_delta") => match r.blocks { b :: rest => { r | blocks: added(b, at(j, "delta")) :: rest }, [] => r },
+    Some("message_delta") => { r | stop: text(at(j, "delta"), "stop_reason"), details: at(at(j, "delta"), "stop_details"), counts: getOrElse(getObject(j, "usage"), r.counts) },
+    Some("error") => { r | trouble: Some({ why: "anthropic: ${text(at(j, "error"), "message")}", retryable: canRetry(text(at(j, "error"), "type")) }) },
+    _ => r
+  }
+}
+
+pure func body(b: Block) -> string = join("", reverse(b.parts))
+
+pure func arguments(b: Block) -> string = if trim(body(b)) == "" then "{}" else body(b)
+
+pure func callOf(b: Block) -> Option[ToolCall] = if text(b.start, "type") == "tool_use" then Some({ id: text(b.start, "id"), name: text(b.start, "name"), arguments: arguments(b) }) else None
+
+-- The block as it goes back to Claude. Reasoning goes back even when its text is empty: the signature carries it.
+pure func item(b: Block) -> [Json] = match getString(b.start, "type") {
+  Some("text") => written(body(b)),
+  Some("thinking") => [jo([kv("type", js("thinking")), kv("thinking", js(body(b))), kv("signature", js(b.signature))])],
+  Some("tool_use") => [called({ id: text(b.start, "id"), name: text(b.start, "name"), arguments: arguments(b) })],
+  _ => [b.start]
+}
+
+-- The whole reply, from the data of all its events in order. Calls in a reply that was cut off may be
+-- incomplete, so they are left out.
+export pure func finished(events: [string]) -> Result[Finished, Trouble] ! {}
+ensures { match result { Ok(f) => f.finish != "", Err(t) => t.why != "" } }
+{
+  let r = foldl(heard, { blocks: [], stop: "", details: jo([]), counts: jo([]), trouble: None }, events)
+  let blocks = reverse(r.blocks)
+  let thinking = count(at(r.counts, "output_tokens_details"), "thinking_tokens")
+  let read = count(r.counts, "cache_read_input_tokens")
+  let whole = {
+    content: join("", map(body, filter(\b. text(b.start, "type") == "text", blocks))), calls: [], finish: "stop", native: flatMap(item, blocks),
+    tokensIn: count(r.counts, "input_tokens") + count(r.counts, "cache_creation_input_tokens") + read, cached: read,
+    thinking: thinking, tokensOut: count(r.counts, "output_tokens") - thinking
+  }
+  match r.trouble {
+    Some(t) => Err(t),
+    None => match r.stop {
+      "end_turn" => Ok(whole),
+      "stop_sequence" => Ok(whole),
+      "tool_use" => Ok({ whole | finish: "tool_calls", calls: filterMap(callOf, blocks) }),
+      "max_tokens" => Ok({ whole | finish: "length" }),
+      "model_context_window_exceeded" => Ok({ whole | finish: "length" }),
+      "refusal" => Err({ why: "anthropic: Claude declined this request (${getOrElse(getString(r.details, "category"), "no category")}). ${text(r.details, "explanation")}", retryable: false }),
+      "" => Err({ why: "anthropic: the reply stopped early", retryable: true }),
+      other => Err({ why: "anthropic: stopped for a reason this package does not know: ${other}", retryable: false })
+    }
+  }
+}
+
+-- Part of a reply, as it is written. `at` tells the reply's tool calls apart.
+export type Piece = Text(string) | ToolNamed(int, string) | ToolArguments(int, string) deriving (Eq)
+
+export pure func pieceOf(j: Json) -> Option[Piece] ! {}
+ensures { result == None || getString(j, "type") != None }
+= {
+  let n = count(j, "index")
+  let block = at(j, "content_block")
+  let delta = at(j, "delta")
+  match (getString(j, "type"), text(block, "type"), text(delta, "type")) {
+    (Some("content_block_start"), "tool_use", _) => Some(ToolNamed(n, text(block, "name"))),
+    (Some("content_block_delta"), _, "text_delta") => Some(Text(text(delta, "text"))),
+    (Some("content_block_delta"), _, "input_json_delta") => Some(ToolArguments(n, text(delta, "partial_json"))),
+    _ => None
+  }
+}

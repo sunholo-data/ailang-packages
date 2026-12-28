@@ -1,0 +1,493 @@
+module sunholo/csv/parser
+
+import std/list (length as listLen, reverse, foldl, map as listMap, nth as listNth)
+import std/map (fromList)
+import std/math (isNaN)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import std/string (chars, concat, contains, endsWith, join, length as strLen, replace, startsWith, stringToFloat, stringToInt, toLower, trim)
+import ./types (
+  CsvOptions, CsvError, ColumnType,
+  UnclosedQuote, UnexpectedQuote, InvalidOption,
+  InferEmpty, InferInt, InferFloat, InferBool, InferString,
+  defaultOptions, isValidOption, validateOptions, mergeColumnType
+)
+
+-- Parser automaton states.
+type ParseState =
+  | FieldStart
+  | InUnquoted
+  | InQuoted
+  | AfterQuote
+
+-- Accumulator carried across the tail-recursive character scan.
+type ScanCtx = {
+  state: ParseState,
+  fieldAcc: [string],
+  fieldQuoted: bool,
+  rowAcc: [string],
+  rowHasQuoted: bool,
+  rowsAcc: [[string]],
+  line: int,
+  col: int,
+  quoteLine: int,
+  quoteCol: int
+}
+
+func initCtx() -> ScanCtx ! {} {
+  {
+    state: FieldStart,
+    fieldAcc: [],
+    fieldQuoted: false,
+    rowAcc: [],
+    rowHasQuoted: false,
+    rowsAcc: [],
+    line: 1,
+    col: 1,
+    quoteLine: 1,
+    quoteCol: 1
+  }
+}
+
+func finishField(opts: CsvOptions, acc: [string], quoted: bool) -> string ! {} {
+  let raw = concat(reverse(acc));
+  if opts.trimFields && !quoted then trim(raw) else raw
+}
+
+func isBlankRow(fields: [string], hasQuoted: bool) -> bool ! {} {
+  if hasQuoted then false
+  else match fields {
+    [] => true,
+    [single] => strLen(single) == 0,
+    _ => false
+  }
+}
+
+func pushRow(opts: CsvOptions, ctx: ScanCtx, lastField: string) -> [[string]] ! {} {
+  let row = reverse(lastField :: ctx.rowAcc);
+  if opts.skipEmptyLines && isBlankRow(row, ctx.rowHasQuoted || ctx.fieldQuoted)
+  then ctx.rowsAcc
+  else row :: ctx.rowsAcc
+}
+
+func stepFieldStart(opts: CsvOptions, c: string, rest: [string], ctx: ScanCtx) -> Result[[[string]], CsvError] ! {} {
+  let delim = opts.delimiter;
+  let q = opts.quote;
+  if c == q then
+    scanChars(opts, rest, {
+      ctx |
+      state: InQuoted,
+      fieldAcc: [],
+      fieldQuoted: true,
+      rowHasQuoted: true,
+      col: ctx.col + 1,
+      quoteLine: ctx.line,
+      quoteCol: ctx.col
+    })
+  else if c == delim then
+    scanChars(opts, rest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: "" :: ctx.rowAcc,
+      col: ctx.col + 1
+    })
+  else if c == "\r" then
+    let nextRest = match rest { "\n" :: tail => tail, _ => rest };
+    let rows = pushRow(opts, ctx, "");
+    scanChars(opts, nextRest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: [],
+      rowHasQuoted: false,
+      rowsAcc: rows,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else if c == "\n" then
+    let rows = pushRow(opts, ctx, "");
+    scanChars(opts, rest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: [],
+      rowHasQuoted: false,
+      rowsAcc: rows,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else if opts.trimFields && (c == " " || (c == "\t" && delim != "\t")) then
+    scanChars(opts, rest, { ctx | col: ctx.col + 1 })
+  else
+    scanChars(opts, rest, {
+      ctx |
+      state: InUnquoted,
+      fieldAcc: [c],
+      fieldQuoted: false,
+      col: ctx.col + 1
+    })
+}
+
+func stepUnquoted(opts: CsvOptions, c: string, rest: [string], ctx: ScanCtx) -> Result[[[string]], CsvError] ! {} {
+  let delim = opts.delimiter;
+  let q = opts.quote;
+  if c == q then
+    Err(UnexpectedQuote(ctx.line, ctx.col))
+  else if c == delim then
+    let f = finishField(opts, ctx.fieldAcc, false);
+    scanChars(opts, rest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: f :: ctx.rowAcc,
+      col: ctx.col + 1
+    })
+  else if c == "\r" then
+    let nextRest = match rest { "\n" :: tail => tail, _ => rest };
+    let f = finishField(opts, ctx.fieldAcc, false);
+    let rows = pushRow(opts, ctx, f);
+    scanChars(opts, nextRest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: [],
+      rowHasQuoted: false,
+      rowsAcc: rows,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else if c == "\n" then
+    let f = finishField(opts, ctx.fieldAcc, false);
+    let rows = pushRow(opts, ctx, f);
+    scanChars(opts, rest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: [],
+      rowHasQuoted: false,
+      rowsAcc: rows,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else
+    scanChars(opts, rest, {
+      ctx |
+      fieldAcc: c :: ctx.fieldAcc,
+      col: ctx.col + 1
+    })
+}
+
+func stepQuoted(opts: CsvOptions, c: string, rest: [string], ctx: ScanCtx) -> Result[[[string]], CsvError] ! {} {
+  let q = opts.quote;
+  if c == q then
+    match rest {
+      next :: tail =>
+        if next == q then
+          scanChars(opts, tail, {
+            ctx |
+            fieldAcc: q :: ctx.fieldAcc,
+            col: ctx.col + 2
+          })
+        else
+          scanChars(opts, rest, {
+            ctx |
+            state: AfterQuote,
+            col: ctx.col + 1
+          }),
+      [] =>
+        scanChars(opts, [], {
+          ctx |
+          state: AfterQuote,
+          col: ctx.col + 1
+        })
+    }
+  else if c == "\r" then
+    match rest {
+      "\n" :: tail =>
+        scanChars(opts, tail, {
+          ctx |
+          fieldAcc: "\n" :: "\r" :: ctx.fieldAcc,
+          line: ctx.line + 1,
+          col: 1
+        }),
+      _ =>
+        scanChars(opts, rest, {
+          ctx |
+          fieldAcc: "\r" :: ctx.fieldAcc,
+          line: ctx.line + 1,
+          col: 1
+        })
+    }
+  else if c == "\n" then
+    scanChars(opts, rest, {
+      ctx |
+      fieldAcc: "\n" :: ctx.fieldAcc,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else
+    scanChars(opts, rest, {
+      ctx |
+      fieldAcc: c :: ctx.fieldAcc,
+      col: ctx.col + 1
+    })
+}
+
+func stepAfterQuote(opts: CsvOptions, c: string, rest: [string], ctx: ScanCtx) -> Result[[[string]], CsvError] ! {} {
+  let delim = opts.delimiter;
+  if c == delim then
+    let f = finishField(opts, ctx.fieldAcc, true);
+    scanChars(opts, rest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: f :: ctx.rowAcc,
+      col: ctx.col + 1
+    })
+  else if c == "\r" then
+    let nextRest = match rest { "\n" :: tail => tail, _ => rest };
+    let f = finishField(opts, ctx.fieldAcc, true);
+    let rows = pushRow(opts, ctx, f);
+    scanChars(opts, nextRest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: [],
+      rowHasQuoted: false,
+      rowsAcc: rows,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else if c == "\n" then
+    let f = finishField(opts, ctx.fieldAcc, true);
+    let rows = pushRow(opts, ctx, f);
+    scanChars(opts, rest, {
+      ctx |
+      state: FieldStart,
+      fieldAcc: [],
+      fieldQuoted: false,
+      rowAcc: [],
+      rowHasQuoted: false,
+      rowsAcc: rows,
+      line: ctx.line + 1,
+      col: 1
+    })
+  else if opts.trimFields && (c == " " || (c == "\t" && delim != "\t")) then
+    scanChars(opts, rest, { ctx | col: ctx.col + 1 })
+  else
+    Err(UnexpectedQuote(ctx.line, ctx.col))
+}
+
+func scanChars(opts: CsvOptions, input: [string], ctx: ScanCtx) -> Result[[[string]], CsvError] ! {} {
+  match input {
+    [] =>
+      match ctx.state {
+        InQuoted => Err(UnclosedQuote(ctx.quoteLine, ctx.quoteCol)),
+        FieldStart =>
+          match ctx.rowAcc {
+            [] => Ok(reverse(ctx.rowsAcc)),
+            _ => Ok(reverse(pushRow(opts, ctx, "")))
+          },
+        InUnquoted =>
+          let f = finishField(opts, ctx.fieldAcc, false);
+          Ok(reverse(pushRow(opts, ctx, f))),
+        AfterQuote =>
+          let f = finishField(opts, ctx.fieldAcc, true);
+          Ok(reverse(pushRow(opts, ctx, f)))
+      },
+    c :: rest =>
+      match ctx.state {
+        FieldStart => stepFieldStart(opts, c, rest, ctx),
+        InUnquoted => stepUnquoted(opts, c, rest, ctx),
+        InQuoted => stepQuoted(opts, c, rest, ctx),
+        AfterQuote => stepAfterQuote(opts, c, rest, ctx)
+      }
+  }
+}
+
+-- Parse RFC 4180 CSV text using custom options.
+-- Note: hasHeader is used by parseRecordsWith / inferSchema; parseWith returns all rows.
+@allow_empty_ok("empty CSV input legitimately produces zero rows")
+export pure func parseWith(opts: CsvOptions, text: string) -> Result[[[string]], CsvError] ! {}
+ensures {
+  (isValidOption(opts) || match result { Err(_) => true, Ok(_) => false }) &&
+  (!(isValidOption(opts) && strLen(text) == 0) || result == Ok([]))
+}
+{
+  match validateOptions(opts) {
+    Err(e) => Err(e),
+    Ok(valid) =>
+      if strLen(text) == 0 then Ok([])
+      else scanChars(valid, chars(text), initCtx())
+  }
+}
+
+-- Parse RFC 4180 CSV text using defaultOptions().
+export pure func parse(text: string) -> Result[[[string]], CsvError] ! {}
+ensures { strLen(text) != 0 || result == Ok([]) }
+{
+  parseWith(defaultOptions(), text)
+}
+
+func zipHeaderRow(headers: [string], values: [string], acc: [(string, string)]) -> [(string, string)] ! {} {
+  match (headers, values) {
+    ([], _) => reverse(acc),
+    (h :: hs, []) => zipHeaderRow(hs, [], (h, "") :: acc),
+    (h :: hs, v :: vs) => zipHeaderRow(hs, vs, (h, v) :: acc)
+  }
+}
+
+-- Parse CSV text with the first row as column headers, returning a list of Maps.
+-- Missing trailing values in shorter data rows default to "".
+-- Extra values beyond the header length are ignored.
+@allow_empty_ok("empty CSV input or header-only CSV legitimately produces zero records")
+export pure func parseRecordsWith(opts: CsvOptions, text: string) -> Result[[Map[string, string]], CsvError] ! {}
+ensures {
+  (isValidOption(opts) || match result { Err(_) => true, Ok(_) => false }) &&
+  (!(isValidOption(opts) && strLen(text) == 0) || match result { Ok(_) => true, Err(_) => false })
+}
+{
+  match parseWith(opts, text) {
+    Err(e) => Err(e),
+    Ok([]) => Ok([]),
+    Ok([_]) => Ok([]),
+    Ok(headers :: dataRows) =>
+      Ok(listMap(\row. fromList(zipHeaderRow(headers, row, [])), dataRows))
+  }
+}
+
+-- Parse CSV text into header-keyed Maps using defaultOptions().
+export pure func parseRecords(text: string) -> Result[[Map[string, string]], CsvError] ! {}
+ensures { strLen(text) != 0 || match result { Ok(_) => true, Err(_) => false } }
+{
+  parseRecordsWith(defaultOptions(), text)
+}
+
+-- True iff a field must be wrapped in quotes under RFC 4180 minimal quoting.
+export pure func needsQuoting(opts: CsvOptions, field: string) -> bool ! {}
+ensures {
+  result == (
+    contains(field, opts.delimiter) ||
+    contains(field, opts.quote) ||
+    contains(field, "\n") ||
+    contains(field, "\r")
+  )
+}
+{
+  contains(field, opts.delimiter) ||
+  contains(field, opts.quote) ||
+  contains(field, "\n") ||
+  contains(field, "\r")
+}
+
+-- Escape a single CSV field according to opts using RFC 4180 minimal quoting.
+export pure func escapeField(opts: CsvOptions, field: string) -> string ! {}
+ensures {
+  (needsQuoting(opts, field) || result == field) &&
+  (!needsQuoting(opts, field) || (startsWith(result, opts.quote) && endsWith(result, opts.quote)))
+}
+{
+  if needsQuoting(opts, field) then
+    let doubled = replace(field, opts.quote, concat([opts.quote, opts.quote]));
+    concat([opts.quote, doubled, opts.quote])
+  else
+    field
+}
+
+-- Serialize rows to RFC 4180 CSV/TSV text using CRLF ("\r\n") line terminators.
+-- Matches Python csv.writer(..., lineterminator="\r\n", quoting=QUOTE_MINIMAL).
+export pure func stringifyWith(opts: CsvOptions, rows: [[string]]) -> string ! {}
+ensures { (listLen(rows) == 0) == (strLen(result) == 0) }
+{
+  match rows {
+    [] => "",
+    _ =>
+      let lines = listMap(\row. concat([join(opts.delimiter, listMap(\f. escapeField(opts, f), row)), "\r\n"]), rows);
+      concat(lines)
+  }
+}
+
+-- Serialize rows using defaultOptions() (RFC 4180 comma-delimited CRLF).
+export pure func stringify(rows: [[string]]) -> string ! {}
+ensures { (listLen(rows) == 0) == (strLen(result) == 0) }
+{
+  stringifyWith(defaultOptions(), rows)
+}
+
+func isFiniteFloat(x: float) -> bool ! {} {
+  !(isNaN(x)) && !(isNaN(x - x))
+}
+
+-- Infer the tightest ColumnType for a single cell value.
+-- Empty/whitespace-only cells are InferEmpty; non-finite float tokens ("NaN", "Inf")
+-- remain InferString to avoid misclassifying text values.
+export pure func inferCellType(cell: string) -> ColumnType ! {}
+ensures { strLen(cell) != 0 || result == InferEmpty }
+{
+  let s = trim(cell);
+  if strLen(s) == 0 then
+    InferEmpty
+  else
+    let lo = toLower(s);
+    if lo == "true" || lo == "false" then
+      InferBool
+    else match stringToInt(s) {
+      Some(_) => InferInt,
+      None => match stringToFloat(s) {
+        Some(f) => if isFiniteFloat(f) then InferFloat else InferString,
+        None => InferString
+      }
+    }
+}
+
+-- Infer the unified ColumnType across a column's cell values.
+export pure func inferColumnType(cells: [string]) -> ColumnType ! {}
+ensures { listLen(cells) != 0 || result == InferEmpty }
+{
+  foldl(\acc cell. mergeColumnType(acc, inferCellType(cell)), InferEmpty, cells)
+}
+
+func maxRowWidth(rows: [[string]]) -> int ! {} {
+  foldl(\acc row. let n = listLen(row) in if n > acc then n else acc, 0, rows)
+}
+
+func inferColumnAt(rows: [[string]], idx: int) -> ColumnType ! {} {
+  foldl(\acc row.
+    match listNth(row, idx) {
+      Some(cell) => mergeColumnType(acc, inferCellType(cell)),
+      None => acc
+    },
+    InferEmpty,
+    rows
+  )
+}
+
+func inferColumnsLoop(rows: [[string]], idx: int, width: int, acc: [ColumnType]) -> [ColumnType] ! {} {
+  if idx >= width then reverse(acc)
+  else inferColumnsLoop(rows, idx + 1, width, inferColumnAt(rows, idx) :: acc)
+}
+
+-- Infer the schema (list of ColumnType, one per column) across parsed rows.
+-- When hasHeader is true, the first row is skipped for inference (its width still counts).
+export pure func inferSchema(rows: [[string]], hasHeader: bool) -> [ColumnType] ! {}
+ensures { listLen(rows) != 0 || listLen(result) == 0 }
+{
+  match rows {
+    [] => [],
+    header :: dataRows =>
+      let target = if hasHeader then dataRows else rows;
+      let hw = listLen(header);
+      let dw = maxRowWidth(dataRows);
+      let width = if hasHeader && hw > dw then hw else maxRowWidth(target);
+      inferColumnsLoop(target, 0, width, [])
+  }
+}

@@ -12,11 +12,12 @@ module sunholo/specstore/qa
 
 import std/result (Result, Ok, Err)
 import std/option (Option, Some, None)
-import std/json (Json, JString, JBool, JNull, JArray, encode, decode, get, js, ja, jo, kv, asNumber)
+import std/json (Json, JString, JBool, JNull, JArray, JObject, encode, keys, decode, get, js, ja, jo, kv, asNumber)
 import std/fs (readFile, writeFile)
 import std/io (println)
 import std/list (map, filter, length, any, flatMap, foldl, concat, sortBy, last)
-import std/string (split, join, trim, endsWith, startsWith, substring, find, stringToFloat, length as strLength)
+import std/string (split, join, trim, endsWith, startsWith, substring, find, stringToFloat, toLower, length as strLength)
+import std/regex (compile, findFirst)
 import ./rules (worstOutcome, visitOutcome)
 import ./model (Std, Event, Param, Spec, Round, ParamRes, VisitRes, str, arr, strs, obj, matches, dup, keyOf)
 
@@ -31,6 +32,10 @@ export func visitsOf(sp: Spec) -> [Visit] =
             expects: strs(v, "expects"), forbids: strs(v, "forbids"), j: v }, arr(sp.j, "visits"))
 
 export func has(j: Json, k: string) -> bool = match get(j, k) { Some(_) => true, None => false }
+
+-- What a visit expects the event's parameters to carry: its `expect` block for that event, a map from
+-- parameter key to value (JNull when it has none). Test inputs live in the visit, so their results do too.
+export func expectOf(v: Visit, eventId: string) -> Json = obj(obj(v.j, "expect"), eventId)
 
 -- ── check: the visits cover the spec ─────────────────────────────────────────
 
@@ -57,6 +62,9 @@ export func visitChecks(sp: Spec) -> [(string, string)] {
       ]), vs),
     flatMap(\e. ok(e.priority != "high" || any(\c. c == e.id, covered),
                    "${e.id}: high priority, but no visit expects it, so scheduled QA never checks it"), sp.events)
+,
+    expectChecks(sp, vs),
+    fromUrlChecks(sp)
   ])
 }
 
@@ -97,6 +105,34 @@ func stampOf(j: Json) -> float = match get(j, "t") { Some(v) => match asNumber(v
 export func squeeze(xs: [string]) -> [string] =
   foldl(\acc. \x. match last(acc) { Some(y) => if y == x then acc else concat(acc, [x]), None => [x] }, [], xs)
 
+-- Expected values (check: expected-values). A visit's `expect` names events it expects, and in each a
+-- {{variable}} parameter of that event: a fixed value is already exact, and an expectation the run would
+-- never look at is a typo that passes silently.
+export func val(cond: bool, msg: string) -> [(string, string)] = if cond then [] else [("expected-values", msg)]
+
+export func expectChecks(sp: Spec, vs: [Visit]) -> [(string, string)] =
+  flatMap(\v. flatMap(\eid. {
+      let ex = obj(obj(v.j, "expect"), eid);
+      match filter(\e. e.id == eid, sp.events) {
+        [] => val(false, "${v.id}: expect names ${eid}, which is not in the spec"),
+        [e, ..._] => concat(
+          val(any(\i. i == eid, v.expects), "${v.id}: expect names ${eid}, but the visit does not expect it"),
+          flatMap(\k. match filter(\p. p.key == k, e.params) {
+              [] => val(false, "${v.id}: expect ${eid} ${k}: ${eid} has no such parameter"),
+              [p, ..._] => val(p.variable != "", "${v.id}: expect ${eid} ${k}: the spec fixes it as \"${p.value}\" already; expect only {{variable}} parameters")
+            }, keys(ex)))
+      }
+    }, keys(obj(v.j, "expect"))), vs)
+
+-- A parameter's from_url: on a {{variable}}, a valid RE2 pattern with a group to capture.
+export func fromUrlChecks(sp: Spec) -> [(string, string)] =
+  flatMap(\e. flatMap(\p. if p.fromUrl == "" then [] else concat(
+      val(p.variable != "", "${e.id}: ${p.key} has from_url, but its value is fixed (\"${p.value}\"); from_url is for {{variable}} parameters"),
+      match compile(p.fromUrl) {
+        Err(m) => val(false, "${e.id}: ${p.key} from_url is not a valid pattern: ${m}"),
+        Ok(_) => val(find(p.fromUrl, "(") >= 0, "${e.id}: ${p.key} from_url has no group: put the part of the URL to compare in ( )")
+      }), e.params), sp.events)
+
 -- The pages a visit went through, in time order: where it started, every page a push or a hit came
 -- from, where it ended.
 export func pagesOf(v: Json) -> [string] {
@@ -105,9 +141,14 @@ export func pagesOf(v: Json) -> [string] {
   squeeze(filter(\x. x != "", map(pathOf, concat([str(v, "url")], concat(map(\x. match x { (_, u) => u }, ordered), [str(v, "final_url")])))))
 }
 
+-- The page a push came from, kept on the push under a reserved key, so a value can be derived from its URL.
+export func pageKey() -> string = "__specstore_page"
+export func withPage(item: Json, url: string) -> Json =
+  match item { JObject(kvs) => JObject(concat(kvs, [{ key: pageKey(), value: JString(url) }])), other => other }
+
 export func seenOf(o: Json) -> [Seen] =
   map(\v. { id: str(v, "id"), status: str(v, "status"), reason: str(v, "reason"),
-            pushes: map(\r. obj(r, "item"), arr(v, "datalayer")),
+            pushes: map(\r. withPage(obj(r, "item"), str(r, "url")), arr(v, "datalayer")),
             hits: map(\h. str(h, "en"), arr(v, "hits")), pages: pagesOf(v),
             skipped: filter(\d. find(d, "skipped") >= 0, strs(v, "steps_done")) }, arr(o, "visits"))
 
@@ -149,20 +190,27 @@ export func sameValue(typ: string, a: string, b: string) -> bool =
 
 export func isNumber(t: string) -> bool = match stringToFloat(trim(t)) { Some(_) => true, None => false }
 
-func valueProblem(std: Std, label: string, expected: string, allowed: [string], typ: string, v: Json) -> [string] {
+-- want: the value this push must carry, and where that expectation came from (the visit, the URL), when
+-- the tagging plan gives one; the value then also has to be that one. Without it a {{variable}} is checked
+-- for presence, type and allowed values only, as before 0.5.0.
+func valueProblem(std: Std, label: string, expected: string, allowed: [string], typ: string, want: Option[(string, string, bool)], v: Json) -> [string] {
   let t = valueText(v);
   if matches(std.pVar, expected) then (
     if trim(t) == "" then ["${label} empty"]
     else if typ == "number" && !isNumber(t) then ["${label} is \"${t}\", not a number"]
     else if length(allowed) > 0 && !any(\a. sameValue(typ, a, t), allowed) then ["${label} is \"${t}\", not one of the allowed values of ${expected}"]
-    else [])
+    else match want {
+      Some((w, from, ic)) => if sameValue(typ, if ic then toLower(w) else w, if ic then toLower(t) else t) then []
+                             else ["${label} is \"${t}\"; ${from} \"${w}\""],
+      None => []
+    })
   else if t == expected then []
   else ["${label} is \"${t}\", the spec says \"${expected}\""]
 }
 
 -- A key with [] names every element of an array: ecommerce.items[].item_id is item_id in each
 -- item. An empty array fails, since the spec expects at least one; the first bad element is named.
-func arrayProblems(std: Std, key: string, expected: string, allowed: [string], typ: string, push: Json, at: int) -> [string] {
+func arrayProblems(std: Std, key: string, expected: string, allowed: [string], typ: string, want: Option[(string, string, bool)], push: Json, at: int) -> [string] {
   let before = substring(key, 0, at);
   let rest = substring(key, at + 2, strLength(key));
   let inner = if strLength(rest) > 0 && substring(rest, 0, 1) == "." then substring(rest, 1, strLength(rest)) else rest;
@@ -173,7 +221,7 @@ func arrayProblems(std: Std, key: string, expected: string, allowed: [string], t
         let probs = foldl(\acc. \it. match acc {
             (i, []) => (i + 1, match (if inner == "" then Some(it) else pathGet(it, inner)) {
                 None => ["${before}[${show(i)}].${inner} missing"],
-                Some(v) => valueProblem(std, "${before}[${show(i)}].${inner}", expected, allowed, typ, v)
+                Some(v) => valueProblem(std, "${before}[${show(i)}].${inner}", expected, allowed, typ, want, v)
               }),
             done => done
           }, (0, []), items);
@@ -184,49 +232,77 @@ func arrayProblems(std: Std, key: string, expected: string, allowed: [string], t
   }
 }
 
--- One parameter against one push: its problems, none when it is as the spec says.
-func oneParam(std: Std, p: Param, push: Json) -> [string] {
+-- The value a {{variable}} parameter must carry in this push, and where that came from: the visit's
+-- `expect` block first (a test input's result), else the parameter's `from_url` (its first group, on the
+-- URL of the page that pushed; the path only is named, as a query string can carry personal data).
+-- None when neither applies, or the URL does not match: a page the pattern is not about is not judged.
+export func expectedFor(exp: Json, p: Param, push: Json) -> Option[(string, string, bool)] =
+  if p.variable == "" then None
+  else match get(exp, p.key) {
+    Some(w) => Some((valueText(w), "the visit expects", p.ignoreCase)),
+    None => if p.fromUrl == "" then None else {
+      let url = str(push, pageKey());
+      match compile(p.fromUrl) {
+        Ok(re) => match findFirst(re, url) {
+          -- groups[0] is the whole match; the value is the first group in ( ).
+          Some(m) => match m.groups {
+            [_, g, ..._] => if g.text == "" then None else Some((g.text, "from the URL ${pathOf(url)} it should be", p.ignoreCase)),
+            _ => None
+          },
+          None => None
+        },
+        Err(_) => None
+      }
+    }
+  }
+
+-- One parameter against one push: its problems, none when it is as the spec says. exp: the visit's
+-- expectations for this event (JNull: none).
+func oneParam(std: Std, exp: Json, p: Param, push: Json) -> [string] {
   let at = find(p.key, "[]");
-  if at >= 0 then arrayProblems(std, p.key, p.value, p.allowed, p.typ, push, at)
+  let want = expectedFor(exp, p, push);
+  if at >= 0 then arrayProblems(std, p.key, p.value, p.allowed, p.typ, want, push, at)
   else match pathGet(push, p.key) {
     None => ["${p.key} missing"],
-    Some(v) => valueProblem(std, p.key, p.value, p.allowed, p.typ, v)
+    Some(v) => valueProblem(std, p.key, p.value, p.allowed, p.typ, want, v)
   }
 }
 
-export func paramProblems(std: Std, e: Event, push: Json) -> [string] = flatMap(\p. oneParam(std, p, push), e.params)
+export func paramProblems(std: Std, exp: Json, e: Event, push: Json) -> [string] = flatMap(\p. oneParam(std, exp, p, push), e.params)
 
 -- How many of the event's parameters are as the spec says in this push.
-export func paramsMatched(std: Std, e: Event, push: Json) -> int =
-  length(filter(\p. length(oneParam(std, p, push)) == 0, e.params))
+export func paramsMatched(std: Std, exp: Json, e: Event, push: Json) -> int =
+  length(filter(\p. length(oneParam(std, exp, p, push)) == 0, e.params))
 
 -- The push a visit is judged on, when the page pushed the event more than once: the first that matches
 -- the spec in full, else the one that matches most parameters (the first, on a tie). The verdict, the
 -- counts, the comment and every parameter's status all come from this one push, so they agree.
-export func bestPush(std: Std, e: Event, pushes: [Json]) -> Option[Json] =
-  match filter(\x. length(paramProblems(std, e, x)) == 0, pushes) {
+export func bestPush(std: Std, e: Event, pushes: [Json]) -> Option[Json] = bestPushFor(std, JNull, e, pushes)
+
+export func bestPushFor(std: Std, exp: Json, e: Event, pushes: [Json]) -> Option[Json] =
+  match filter(\x. length(paramProblems(std, exp, e, x)) == 0, pushes) {
     [x, ..._] => Some(x),
     [] => foldl(\acc. \x. match acc {
         None => Some(x),
-        Some(b) => if paramsMatched(std, e, x) > paramsMatched(std, e, b) then Some(x) else acc
+        Some(b) => if paramsMatched(std, exp, e, x) > paramsMatched(std, exp, e, b) then Some(x) else acc
       }, None, pushes)
   }
 
 -- One event in one visit: (severity, note). Severity as in rules.visitOutcome.
-export func inVisit(std: Std, e: Event, s: Seen) -> (int, string) = inVisitWith(std, true, e, s)
+export func inVisit(std: Std, e: Event, s: Seen) -> (int, string) = inVisitWith(std, true, JNull, e, s)
 
 -- ga4 false: the spec's site block checks the data layer only (checks: [datalayer]), so a missing
 -- GA4 hit is not a failure and a match says so.
-export func inVisitWith(std: Std, ga4: bool, e: Event, s: Seen) -> (int, string) {
+export func inVisitWith(std: Std, ga4: bool, exp: Json, e: Event, s: Seen) -> (int, string) {
   let blocked = s.status != "ok";
   let gaOnly = e.dlEvent == "none";
   let pushes = filter(\x. str(x, "event") == e.dlEvent, s.pushes);
-  let best = bestPush(std, e, pushes);
-  let firstProbs = match best { Some(b) => paramProblems(std, e, b), None => [] };
+  let best = bestPushFor(std, exp, e, pushes);
+  let firstProbs = match best { Some(b) => paramProblems(std, exp, e, b), None => [] };
   let paramFail = length(firstProbs) > 0;
   let ga = any(\en. en == e.eventName, s.hits);
   let counted = match best {
-      Some(x) => if gaOnly || length(e.params) == 0 then "" else "${show(paramsMatched(std, e, x))} of ${show(length(e.params))} parameters match",
+      Some(x) => if gaOnly || length(e.params) == 0 then "" else "${show(paramsMatched(std, exp, e, x))} of ${show(length(e.params))} parameters match",
       None => ""
     };
   let lead = if counted == "" then "" else "${counted}; ";
@@ -268,7 +344,7 @@ export func outcomeWith(std: Std, ga4: bool, vs: [Visit], seen: [Seen], e: Event
       [] => (visitOutcome(false, false, false), "${v.id}: did not run")
     };
   let each = flatMap(\xs. xs, [
-    map(\v. run(v, \s. inVisitWith(std, ga4, e, s)), filter(\v. any(\i. i == e.id, v.expects), vs)),
+    map(\v. run(v, \s. inVisitWith(std, ga4, expectOf(v, e.id), e, s)), filter(\v. any(\i. i == e.id, v.expects), vs)),
     map(\v. run(v, \s. absentIn(e, s)), filter(\v. any(\i. i == e.id, v.forbids), vs))
   ]);
   if length(each) == 0 then (-1, "no visit covers this event")
@@ -290,12 +366,12 @@ export func checksGa4(spec: Json) -> bool = match strs(obj(spec, "site"), "check
 -- (-1, -1) when no such visit ran, or the event has no dataLayer push or no parameters to count.
 export func eventCounts(std: Std, vs: [Visit], seen: [Seen], e: Event) -> (int, int) {
   let n = length(e.params);
-  let ran = flatMap(\v. filter(\s. s.id == v.id && s.status == "ok", seen), filter(\v. any(\i. i == e.id, v.expects), vs));
+  let ran = flatMap(\v. map(\s. (v, s), filter(\s. s.id == v.id && s.status == "ok", seen)), filter(\v. any(\i. i == e.id, v.expects), vs));
   if e.dlEvent == "none" || n == 0 then (-1, -1)
   else match ran {
     [] => (-1, -1),
-    [s, ..._] => match bestPush(std, e, filter(\x. str(x, "event") == e.dlEvent, s.pushes)) {
-      Some(x) => (paramsMatched(std, e, x), n),
+    [(v, s), ..._] => match bestPushFor(std, expectOf(v, e.id), e, filter(\x. str(x, "event") == e.dlEvent, s.pushes)) {
+      Some(x) => (paramsMatched(std, expectOf(v, e.id), e, x), n),
       None => if length(s.skipped) > 0 then (-1, -1) else (0, n)
     }
   }
@@ -312,15 +388,16 @@ export func statusOf(problems: [string]) -> string = match problems {
 
 -- What a parameter without problems confirms: the value itself (a fixed one, or one of a variable's
 -- allowed values), or only that it is set (a variable the dictionary gives no allowed values for).
-export func paramStatus(p: Param, problems: [string]) -> string =
-  match problems { [] => if p.variable != "" && length(p.allowed) == 0 then "present" else "as the spec says", _ => statusOf(problems) }
+-- expected: the value was checked against an expectation (the visit, the URL), so a match confirms it.
+export func paramStatus(p: Param, expected: bool, problems: [string]) -> string =
+  match problems { [] => if p.variable != "" && length(p.allowed) == 0 && !expected then "present" else "as the spec says", _ => statusOf(problems) }
 
 -- Every parameter of an event on one visit that ran: from the push the visit is judged on (bestPush),
 -- or "not pushed".
-export func paramResults(std: Std, e: Event, s: Seen) -> [ParamRes] =
+export func paramResults(std: Std, exp: Json, e: Event, s: Seen) -> [ParamRes] =
   if e.dlEvent == "none" then []
-  else match bestPush(std, e, filter(\x. str(x, "event") == e.dlEvent, s.pushes)) {
-    Some(x) => map(\p. { key: p.key, status: paramStatus(p, oneParam(std, p, x)) }, e.params),
+  else match bestPushFor(std, exp, e, filter(\x. str(x, "event") == e.dlEvent, s.pushes)) {
+    Some(x) => map(\p. { key: p.key, status: paramStatus(p, match expectedFor(exp, p, x) { Some(_) => true, None => false }, oneParam(std, exp, p, x)) }, e.params),
     None => map(\p. { key: p.key, status: "not pushed" }, e.params)
   }
 
@@ -335,10 +412,10 @@ export func visitResults(std: Std, ga4: bool, vs: [Visit], seen: [Seen], e: Even
   let expecting = map(\v. match filter(\s. s.id == v.id, seen) {
       [] => noCounts(v.id, "did not run", "did not run", []),
       [s, ..._] => if s.status != "ok" then noCounts(v.id, "could not check", "could not check (${s.status}: ${s.reason})", s.pages) else {
-        let res = inVisitWith(std, ga4, e, s);
+        let res = inVisitWith(std, ga4, expectOf(v, e.id), e, s);
         let sev = match res { (x, _) => x };
         let note = match res { (_, n) => ownNote(v.id, n) };
-        let ps = paramResults(std, e, s);
+        let ps = paramResults(std, expectOf(v, e.id), e, s);
         let ok = length(filter(\p. p.status == "as the spec says" || p.status == "present", ps));
         if sev == 1 then noCounts(v.id, "could not check", note, s.pages) else
         { visit: v.id, check: if sev == 0 then "matched" else "gaps found",

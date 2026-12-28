@@ -1,0 +1,647 @@
+module sunholo/table_core/table
+
+import std/array as Array
+import std/list as List
+import std/map as Map
+import std/math (clampInt)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import ./types (
+  ColType, TInt, TFloat, TStr, TBool,
+  CellValue, VInt, VFloat, VStr, VBool, VNull,
+  Column, ColInt, ColFloat, ColStr, ColBool,
+  NamedColumn, Table,
+  TableError, DuplicateColumn, LengthMismatch, ColumnNotFound,
+  RowOutOfBounds, RowWidthMismatch, TypeMismatch, SchemaMismatch,
+  colType, colTypeName, colLength, colCellAt, formatCellWith
+)
+
+-- Build a Map[string, int] from column names in order (0-based indices).
+pure func buildIndex(names: [string]) -> Map[string, int] ! {} {
+  Map.fromList(List.map(\pair. match pair { (i, name) => (name, i) }, List.enumerate(names)))
+}
+
+-- Assemble a Table from already-validated names, columns, and nrows.
+pure func makeTable(names: [string], cols: [Column], nrows: int) -> Table ! {} {
+  {
+    names: names,
+    columns: Array.fromList(cols),
+    nameIndex: buildIndex(names),
+    nrows: nrows
+  }
+}
+
+-- Create an empty 0-row, 0-column table.
+export pure func empty() -> Table ! {}
+ensures { rowCount(result) == 0 && colCount(result) == 0 }
+{
+  {
+    names: [],
+    columns: Array.empty(),
+    nameIndex: Map.empty(),
+    nrows: 0
+  }
+}
+
+-- Number of rows in the table.
+export pure func rowCount(t: Table) -> int ! {}
+ensures { result >= 0 }
+{
+  t.nrows
+}
+
+-- Number of columns in the table.
+export pure func colCount(t: Table) -> int ! {}
+ensures { result >= 0 }
+{
+  List.length(t.names)
+}
+
+-- Column names in table order.
+export pure func colNames(t: Table) -> [string] ! {}
+ensures { List.length(result) == colCount(t) }
+{
+  t.names
+}
+
+-- Ordered (name, ColType) schema pairs.
+export pure func schema(t: Table) -> [(string, ColType)] ! {}
+ensures { List.length(result) == colCount(t) }
+{
+  let cols = Array.toList(t.columns);
+  List.zipWith(\name col. (name, colType(col)), t.names, cols)
+}
+
+-- Check whether a column with the given name exists (O(1) expected).
+export pure func hasColumn(t: Table, name: string) -> bool ! {}
+ensures { result == (match columnIndex(t, name) { Some(_) => true, None => false }) }
+{
+  Map.member(t.nameIndex, name)
+}
+
+-- Look up the 0-based position of a column by name (O(1) expected).
+export pure func columnIndex(t: Table, name: string) -> Option[int] ! {}
+ensures {
+  match result {
+    None => true,
+    Some(idx) => idx >= 0 && idx < colCount(t)
+  }
+}
+{
+  Map.lookup(t.nameIndex, name)
+}
+
+-- Verify all internal table invariants: uniform column lengths, unique consistent nameIndex.
+export pure func isValidTable(t: Table) -> bool ! {}
+ensures {
+  result == false || (
+    t.nrows >= 0 &&
+    List.length(t.names) == Array.length(t.columns) &&
+    Map.size(t.nameIndex) == List.length(t.names)
+  )
+}
+{
+  let n = List.length(t.names);
+  let cols = Array.toList(t.columns);
+  if t.nrows < 0 || List.length(cols) != n || Map.size(t.nameIndex) != n then
+    false
+  else
+    let lengthsOk = List.all(\col. colLength(col) == t.nrows, cols);
+    let indexOk = List.all(
+      \pair. match pair {
+        (idx, name) => match Map.lookup(t.nameIndex, name) {
+          Some(i) => i == idx,
+          None => false
+        }
+      },
+      List.enumerate(t.names)
+    );
+    lengthsOk && indexOk
+}
+
+-- Validate a list of NamedColumns for unique names and equal lengths, tracking seen names.
+pure func validateNamedCols(
+  cols: [NamedColumn],
+  expectedLen: int,
+  seen: Map[string, bool]
+) -> Option[TableError] ! {} {
+  match cols {
+    [] => None,
+    nc :: rest =>
+      if Map.member(seen, nc.name) then
+        Some(DuplicateColumn(nc.name))
+      else
+        let len = colLength(nc.col);
+        if len != expectedLen then
+          Some(LengthMismatch(nc.name, expectedLen, len))
+        else
+          validateNamedCols(rest, expectedLen, Map.insert(seen, nc.name, true))
+  }
+}
+
+-- Construct a Table from named columns, validating equal column lengths and unique names.
+export pure func fromColumns(cols: [NamedColumn]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(t) => colCount(t) == List.length(cols) && isValidTable(t)
+  }
+}
+{
+  match cols {
+    [] => Ok(empty()),
+    first :: _ =>
+      let nrows = colLength(first.col);
+      match validateNamedCols(cols, nrows, Map.empty()) {
+        Some(e) => Err(e),
+        None =>
+          let names = List.map(\nc. nc.name, cols);
+          let colArr = List.map(\nc. nc.col, cols);
+          Ok(makeTable(names, colArr, nrows))
+      }
+  }
+}
+
+-- Validate that schema column names are unique.
+pure func validateSchemaNames(
+  sch: [(string, ColType)],
+  seen: Map[string, bool]
+) -> Option[TableError] ! {} {
+  match sch {
+    [] => None,
+    pair :: rest =>
+      match pair {
+        (name, _) =>
+          if Map.member(seen, name) then
+            Some(DuplicateColumn(name))
+          else
+            validateSchemaNames(rest, Map.insert(seen, name, true))
+      }
+  }
+}
+
+-- Validate row widths and cell types against the declared schema.
+pure func validateRows(
+  sch: [(string, ColType)],
+  ncols: int,
+  rows: [[CellValue]],
+  rowIdx: int
+) -> Option[TableError] ! {} {
+  match rows {
+    [] => None,
+    row :: rest =>
+      let width = List.length(row);
+      if width != ncols then
+        Some(RowWidthMismatch(rowIdx, ncols, width))
+      else
+        match validateRowCells(sch, row, rowIdx) {
+          Some(e) => Some(e),
+          None => validateRows(sch, ncols, rest, rowIdx + 1)
+        }
+  }
+}
+
+pure func validateRowCells(
+  sch: [(string, ColType)],
+  row: [CellValue],
+  rowIdx: int
+) -> Option[TableError] ! {} {
+  match sch {
+    [] => None,
+    spec :: restSch =>
+      match row {
+        [] => Some(RowWidthMismatch(rowIdx, List.length(sch), 0)),
+        cell :: restRow =>
+          match spec {
+            (colName, expected) =>
+              let ok = match (expected, cell) {
+                (_, VNull) => true,
+                (TInt, VInt(_)) => true,
+                (TFloat, VFloat(_)) => true,
+                (TStr, VStr(_)) => true,
+                (TBool, VBool(_)) => true,
+                _ => false
+              };
+              if ok then validateRowCells(restSch, restRow, rowIdx)
+              else Some(TypeMismatch(colName, rowIdx, expected, cell))
+          }
+      }
+  }
+}
+
+pure func extractIntCol(cells: [CellValue]) -> Column ! {} {
+  ColInt(Array.fromList(List.map(\c. match c { VInt(v) => Some(v), _ => None }, cells)))
+}
+
+pure func extractFloatCol(cells: [CellValue]) -> Column ! {} {
+  ColFloat(Array.fromList(List.map(\c. match c { VFloat(v) => Some(v), _ => None }, cells)))
+}
+
+pure func extractStrCol(cells: [CellValue]) -> Column ! {} {
+  ColStr(Array.fromList(List.map(\c. match c { VStr(v) => Some(v), _ => None }, cells)))
+}
+
+pure func extractBoolCol(cells: [CellValue]) -> Column ! {} {
+  ColBool(Array.fromList(List.map(\c. match c { VBool(v) => Some(v), _ => None }, cells)))
+}
+
+pure func buildColFromCells(t: ColType, cells: [CellValue]) -> Column ! {} {
+  match t {
+    TInt => extractIntCol(cells),
+    TFloat => extractFloatCol(cells),
+    TStr => extractStrCol(cells),
+    TBool => extractBoolCol(cells)
+  }
+}
+
+-- Construct a Table from an explicit schema and row-major cell matrix.
+export pure func fromRows(
+  sch: [(string, ColType)],
+  rows: [[CellValue]]
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(t) => colCount(t) == List.length(sch) && rowCount(t) == List.length(rows) && isValidTable(t)
+  }
+}
+{
+  match validateSchemaNames(sch, Map.empty()) {
+    Some(e) => Err(e),
+    None =>
+      let ncols = List.length(sch);
+      match validateRows(sch, ncols, rows, 0) {
+        Some(e) => Err(e),
+        None =>
+          let rowArrs = List.map(\r. Array.fromList(r), rows);
+          let names = List.map(\pair. match pair { (name, _) => name }, sch);
+          let cols = List.map(
+            \pair. match pair {
+              (ci, (_, ct)) =>
+                let colCells = List.map(\ra. Array.get(ra, ci), rowArrs) in
+                buildColFromCells(ct, colCells)
+            },
+            List.enumerate(sch)
+          );
+          Ok(makeTable(names, cols, List.length(rows)))
+      }
+  }
+}
+
+-- Fetch a column by name.
+export pure func getColumn(t: Table, name: string) -> Result[Column, TableError] ! {}
+ensures {
+  match result {
+    Ok(col) => hasColumn(t, name) && colLength(col) == rowCount(t),
+    Err(_) => !hasColumn(t, name)
+  }
+}
+{
+  match Map.lookup(t.nameIndex, name) {
+    None => Err(ColumnNotFound(name)),
+    Some(idx) => Ok(Array.get(t.columns, idx))
+  }
+}
+
+-- Fetch a single cell by 0-based row index and column name.
+export pure func getCell(t: Table, row: int, colName: string) -> Result[CellValue, TableError] ! {}
+ensures {
+  match result {
+    Ok(_) => hasColumn(t, colName) && row >= 0 && row < rowCount(t),
+    Err(_) => !hasColumn(t, colName) || row < 0 || row >= rowCount(t)
+  }
+}
+{
+  match Map.lookup(t.nameIndex, colName) {
+    None => Err(ColumnNotFound(colName)),
+    Some(ci) =>
+      if row < 0 || row >= t.nrows then
+        Err(RowOutOfBounds(row, t.nrows))
+      else
+        match colCellAt(Array.get(t.columns, ci), row) {
+          Some(v) => Ok(v),
+          None => Err(RowOutOfBounds(row, t.nrows))
+        }
+  }
+}
+
+pure func readRowUnchecked(cols: [Column], row: int) -> [CellValue] ! {} {
+  List.map(\col. match colCellAt(col, row) { Some(v) => v, None => VNull }, cols)
+}
+
+-- Fetch an entire row as a list of CellValues in column order.
+export pure func getRow(t: Table, row: int) -> Result[list[CellValue], TableError] ! {}
+ensures {
+  match result {
+    Ok(cells) => row >= 0 && row < rowCount(t) && List.length(cells) == colCount(t),
+    Err(_) => row < 0 || row >= rowCount(t)
+  }
+}
+{
+  if row < 0 || row >= t.nrows then
+    Err(RowOutOfBounds(row, t.nrows))
+  else
+    Ok(readRowUnchecked(Array.toList(t.columns), row))
+}
+
+-- Gather elements at validated indices from a typed array.
+pure func gatherArray[a](arr: Array[a], indices: [int]) -> Array[a] ! {} {
+  Array.fromList(List.map(\i. Array.get(arr, i), indices))
+}
+
+-- Take elements at validated indices from a Column.
+pure func takeColIndices(col: Column, indices: [int]) -> Column ! {} {
+  match col {
+    ColInt(a) => ColInt(gatherArray(a, indices)),
+    ColFloat(a) => ColFloat(gatherArray(a, indices)),
+    ColStr(a) => ColStr(gatherArray(a, indices)),
+    ColBool(a) => ColBool(gatherArray(a, indices))
+  }
+}
+
+-- Validate that every index is in 0 <= i < nrows.
+pure func validateIndices(indices: [int], nrows: int) -> Option[TableError] ! {} {
+  match indices {
+    [] => None,
+    i :: rest =>
+      if i < 0 || i >= nrows then Some(RowOutOfBounds(i, nrows))
+      else validateIndices(rest, nrows)
+  }
+}
+
+-- Select rows by arbitrary 0-based indices (allows reordering and duplication).
+export pure func takeRows(t: Table, indices: [int]) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) == List.length(indices) && colCount(out) == colCount(t) && isValidTable(out)
+  }
+}
+{
+  match validateIndices(indices, t.nrows) {
+    Some(e) => Err(e),
+    None =>
+      let cols = List.map(\col. takeColIndices(col, indices), Array.toList(t.columns));
+      Ok(makeTable(t.names, cols, List.length(indices)))
+  }
+}
+
+-- Slice rows in half-open range [start, stop), clamped to [0, rowCount(t)].
+export pure func sliceRows(t: Table, start: int, stop: int) -> Table ! {}
+ensures { colCount(result) == colCount(t) && rowCount(result) <= rowCount(t) && isValidTable(result) }
+{
+  let lo = clampInt(start, 0, t.nrows);
+  let hi = clampInt(stop, lo, t.nrows);
+  let indices = List.range(lo, hi);
+  let cols = List.map(\col. takeColIndices(col, indices), Array.toList(t.columns));
+  makeTable(t.names, cols, hi - lo)
+}
+
+-- Return the first n rows of the table (clamped to [0, rowCount(t)]).
+export pure func head(t: Table, n: int) -> Table ! {}
+ensures { colCount(result) == colCount(t) && rowCount(result) <= rowCount(t) && isValidTable(result) }
+{
+  sliceRows(t, 0, n)
+}
+
+-- Return the last n rows of the table (clamped to [0, rowCount(t)]).
+export pure func tail(t: Table, n: int) -> Table ! {}
+ensures { colCount(result) == colCount(t) && rowCount(result) <= rowCount(t) && isValidTable(result) }
+{
+  let keep = clampInt(n, 0, t.nrows);
+  sliceRows(t, t.nrows - keep, t.nrows)
+}
+
+-- Append a new named column. Fails on duplicate name or length mismatch (unless table has 0 columns).
+export pure func addColumn(t: Table, nc: NamedColumn) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(t) + 1 && hasColumn(out, nc.name) && isValidTable(out)
+  }
+}
+{
+  if Map.member(t.nameIndex, nc.name) then
+    Err(DuplicateColumn(nc.name))
+  else if colCount(t) == 0 then
+    Ok(makeTable([nc.name], [nc.col], colLength(nc.col)))
+  else if colLength(nc.col) != t.nrows then
+    Err(LengthMismatch(nc.name, t.nrows, colLength(nc.col)))
+  else
+    let newNames = List.concat(t.names, [nc.name]);
+    let newCols = List.concat(Array.toList(t.columns), [nc.col]);
+    Ok(makeTable(newNames, newCols, t.nrows))
+}
+
+-- Replace an existing column's data while preserving its position and name.
+export pure func replaceColumn(t: Table, name: string, col: Column) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(t) && rowCount(out) == rowCount(t) && isValidTable(out)
+  }
+}
+{
+  match Map.lookup(t.nameIndex, name) {
+    None => Err(ColumnNotFound(name)),
+    Some(idx) =>
+      if colLength(col) != t.nrows then
+        Err(LengthMismatch(name, t.nrows, colLength(col)))
+      else
+        Ok({ t | columns: Array.set(t.columns, idx, col) })
+  }
+}
+
+-- Remove a column by name. Dropping the final column returns empty().
+export pure func dropColumn(t: Table, name: string) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => !hasColumn(t, name),
+    Ok(out) => colCount(out) == colCount(t) - 1 && !hasColumn(out, name) && isValidTable(out)
+  }
+}
+{
+  match Map.lookup(t.nameIndex, name) {
+    None => Err(ColumnNotFound(name)),
+    Some(dropIdx) =>
+      let remaining = List.filter(\pair. match pair { (i, _) => i != dropIdx }, List.enumerate(t.names));
+      if List.length(remaining) == 0 then
+        Ok(empty())
+      else
+        let newNames = List.map(\pair. match pair { (_, nm) => nm }, remaining);
+        let newCols = List.map(\pair. match pair { (i, _) => Array.get(t.columns, i) }, remaining);
+        Ok(makeTable(newNames, newCols, t.nrows))
+  }
+}
+
+-- Rename an existing column, preserving column order and data.
+export pure func renameColumn(
+  t: Table,
+  oldName: string,
+  newName: string
+) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(t) && rowCount(out) == rowCount(t) && hasColumn(out, newName) && isValidTable(out)
+  }
+}
+{
+  match Map.lookup(t.nameIndex, oldName) {
+    None => Err(ColumnNotFound(oldName)),
+    Some(_) =>
+      if oldName == newName then
+        Ok(t)
+      else if Map.member(t.nameIndex, newName) then
+        Err(DuplicateColumn(newName))
+      else
+        let newNames = List.map(\n. if n == oldName then newName else n, t.names);
+        Ok(makeTable(newNames, Array.toList(t.columns), t.nrows))
+  }
+}
+
+-- Vertically concatenate two columns of matching ColType.
+pure func concatColumns(name: string, a: Column, b: Column) -> Result[Column, TableError] ! {} {
+  match (a, b) {
+    (ColInt(x), ColInt(y)) => Ok(ColInt(Array.fromList(List.concat(Array.toList(x), Array.toList(y))))),
+    (ColFloat(x), ColFloat(y)) => Ok(ColFloat(Array.fromList(List.concat(Array.toList(x), Array.toList(y))))),
+    (ColStr(x), ColStr(y)) => Ok(ColStr(Array.fromList(List.concat(Array.toList(x), Array.toList(y))))),
+    (ColBool(x), ColBool(y)) => Ok(ColBool(Array.fromList(List.concat(Array.toList(x), Array.toList(y))))),
+    _ => Err(SchemaMismatch("column '${name}' type mismatch: ${colTypeName(colType(a))} vs ${colTypeName(colType(b))}"))
+  }
+}
+
+pure func bindColPairsAcc(
+  names: [string],
+  colsA: [Column],
+  colsB: [Column],
+  acc: [Column]
+) -> Result[list[Column], TableError] ! {} {
+  match (names, colsA, colsB) {
+    ([], [], []) => Ok(List.reverse(acc)),
+    (n :: rn, ca :: rca, cb :: rcb) =>
+      match concatColumns(n, ca, cb) {
+        Err(e) => Err(e),
+        Ok(merged) => bindColPairsAcc(rn, rca, rcb, merged :: acc)
+      },
+    _ => Err(SchemaMismatch("column counts differ"))
+  }
+}
+
+pure func bindColPairs(
+  names: [string],
+  colsA: [Column],
+  colsB: [Column]
+) -> Result[list[Column], TableError] ! {} {
+  bindColPairsAcc(names, colsA, colsB, [])
+}
+
+-- Vertically concatenate two tables with identical column names, order, and types.
+-- An empty 0-column table acts as the identity element.
+export pure func bindRows(a: Table, b: Table) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => rowCount(out) == rowCount(a) + rowCount(b) && isValidTable(out)
+  }
+}
+{
+  if colCount(a) == 0 then
+    Ok(b)
+  else if colCount(b) == 0 then
+    Ok(a)
+  else if a.names != b.names then
+    Err(SchemaMismatch("column names or order differ"))
+  else
+    match bindColPairs(a.names, Array.toList(a.columns), Array.toList(b.columns)) {
+      Err(e) => Err(e),
+      Ok(mergedCols) => Ok(makeTable(a.names, mergedCols, a.nrows + b.nrows))
+    }
+}
+
+pure func findDuplicateName(names: [string], seen: Map[string, int]) -> Option[string] ! {} {
+  match names {
+    [] => None,
+    n :: rest =>
+      if Map.member(seen, n) then Some(n)
+      else findDuplicateName(rest, seen)
+  }
+}
+
+-- Horizontally concatenate two tables with equal row counts and disjoint column names.
+-- An empty 0-column table acts as the identity element.
+export pure func bindCols(a: Table, b: Table) -> Result[Table, TableError] ! {}
+ensures {
+  match result {
+    Err(_) => true,
+    Ok(out) => colCount(out) == colCount(a) + colCount(b) && isValidTable(out)
+  }
+}
+{
+  if colCount(a) == 0 then
+    Ok(b)
+  else if colCount(b) == 0 then
+    Ok(a)
+  else if a.nrows != b.nrows then
+    Err(LengthMismatch("bindCols", a.nrows, b.nrows))
+  else
+    match findDuplicateName(b.names, a.nameIndex) {
+      Some(dup) => Err(DuplicateColumn(dup)),
+      None =>
+        let newNames = List.concat(a.names, b.names);
+        let newCols = List.concat(Array.toList(a.columns), Array.toList(b.columns));
+        Ok(makeTable(newNames, newCols, a.nrows))
+    }
+}
+
+-- Export the table as a list of NamedColumns in column order.
+export pure func toNamedColumns(t: Table) -> [NamedColumn] ! {}
+ensures { List.length(result) == colCount(t) }
+{
+  let cols = Array.toList(t.columns);
+  List.zipWith(\name col. { name: name, col: col }, t.names, cols)
+}
+
+-- Export the table body as row-major lists of CellValues.
+export pure func toRows(t: Table) -> [[CellValue]] ! {}
+ensures { List.length(result) == rowCount(t) }
+{
+  let cols = Array.toList(t.columns);
+  List.map(\ri. readRowUnchecked(cols, ri), List.range(0, t.nrows))
+}
+
+-- Format all data rows as strings, using naStr for missing (VNull) cells.
+export pure func toStringRowsWith(naStr: string, t: Table) -> [[string]] ! {}
+ensures { List.length(result) == rowCount(t) }
+{
+  List.map(\row. List.map(\cell. formatCellWith(naStr, cell), row), toRows(t))
+}
+
+-- Format all data rows as strings, rendering missing (VNull) cells as "NA".
+export pure func toStringRows(t: Table) -> [[string]] ! {}
+ensures { List.length(result) == rowCount(t) }
+{
+  toStringRowsWith("NA", t)
+}
+
+-- Export headers followed by formatted data rows (using naStr for VNull).
+-- Returns [] for a 0-column table.
+export pure func toStringGridWith(naStr: string, t: Table) -> [[string]] ! {}
+ensures {
+  if colCount(t) == 0 then List.length(result) == 0
+  else List.length(result) == rowCount(t) + 1
+}
+{
+  if colCount(t) == 0 then []
+  else t.names :: toStringRowsWith(naStr, t)
+}
+
+-- Export headers followed by formatted data rows (rendering VNull as "NA").
+export pure func toStringGrid(t: Table) -> [[string]] ! {}
+ensures {
+  if colCount(t) == 0 then List.length(result) == 0
+  else List.length(result) == rowCount(t) + 1
+}
+{
+  toStringGridWith("NA", t)
+}
