@@ -46,3 +46,9 @@ ailang check --strict-bytecode iter.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Sequence combinators (`windows`, `scan`, `cartesianProduct`, `combinations`, `permutations`, `zipLongest`, `interleave`, etc.) and pull-iterator stepping are inspired by **Python `itertools`**, **more-itertools**, and **R purrr**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

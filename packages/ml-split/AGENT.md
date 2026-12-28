@@ -28,3 +28,9 @@ HOME=/tmp ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ```
+
+## Credits & Inspiration
+
+Deterministic train/test, k-fold, stratified k-fold, expanding-window time-series CV, and bootstrap splitters inspired by `scikit-learn` (`sklearn.model_selection`) and R `rsample`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

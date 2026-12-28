@@ -61,3 +61,9 @@ ailang check --strict-bytecode ops.ail
 ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Image APIs inspired by Python `Pillow`, `pypng`, and R `png`, implementing the W3C PNG specification (filters 0–4 including Paeth reconstruction), Netpbm P6 binary PPM, and IEEE 802.3 CRC-32 (`0xedb88320`).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

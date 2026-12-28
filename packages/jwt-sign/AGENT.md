@@ -43,3 +43,9 @@ ailang test --package .
 ailang run --entry main _smoke.ail
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+JWT signing and verification APIs inspired by `PyJWT`, `python-jose`, and R `jose`, implementing RFC 7515 (JWS), RFC 7519 (JWT), RFC 8037 (EdDSA/Ed25519), and RFC 4648 §5 canonical unpadded base64url.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

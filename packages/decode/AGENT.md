@@ -47,3 +47,9 @@ ailang check --strict-bytecode decode.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Composable validation and error-accumulating JSON decoding are inspired by **Pydantic**, **R checkmate**, and **Elm `Json.Decode`** combinators, with exact integer guards aligned to the **IEEE 754** float64 safe integer range.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

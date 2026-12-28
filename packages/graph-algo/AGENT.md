@@ -42,3 +42,9 @@ ailang check --strict-bytecode algo.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+API inspired by Python `NetworkX` and R `igraph`, implementing textbook graph algorithms from Cormen, Leiserson, Rivest, and Stein (*CLRS*), including Dijkstra (1959), Kruskal MST (1956), Tarjan's strongly connected components (1972), Bellman-Ford, and Brin & Page's PageRank (1998).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

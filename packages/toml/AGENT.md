@@ -56,3 +56,9 @@ ailang check --strict-bytecode format.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Parsing, JSON conversion, and serialization follow the **TOML v1.0.0 Specification** and are inspired by **Python `tomllib`** and **tomli-w**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

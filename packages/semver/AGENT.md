@@ -41,3 +41,9 @@ ailang check --strict-bytecode semver.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Version parsing, prerelease precedence, bumping, and range matching follow **Semantic Versioning 2.0.0 (`semver.org`)** and are inspired by **Python `packaging.version`** and **node-semver**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

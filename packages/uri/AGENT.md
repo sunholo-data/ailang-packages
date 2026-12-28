@@ -44,3 +44,9 @@ ailang check --strict-bytecode uri.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+URI parsing, normalization, relative resolution, and template expansion follow **RFC 3986** (including §5.2.2 and §5.2.4) and **RFC 6570** (Level 1–3 URI Templates), inspired by **Python `urllib.parse`**, **yarl**, and **R urltools**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

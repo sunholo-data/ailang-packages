@@ -39,3 +39,9 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ailang disasm survival.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by Python `lifelines` and R `survival`, implementing the Kaplan-Meier (1958) product-limit estimator, Greenwood (1926) variance formula, two-group log-rank test, and Cox (1972) proportional hazards with Breslow (1974) tie handling.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

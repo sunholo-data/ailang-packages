@@ -131,3 +131,9 @@ The effectful adapter/demo therefore uses the evaluator; this is an explicit bac
 diagnostic, not a fallback. Pure named widget/codec/adapter-decision tests run under
 strict VM with zero evaluator fallback; core unbudgeted native API parity is tested
 separately. Do not remove budgets merely to suppress the backend limitation.
+
+## Credits & Inspiration
+
+Safe terminal rendering, tables, boxes, progress bars, styled spans, and interactive widgets are inspired by **Python rich**, **R cli**, and **R progress**, with display column widths based on **Unicode Standard Annex #11 (East Asian Width)**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

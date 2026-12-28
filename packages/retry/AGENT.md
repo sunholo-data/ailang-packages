@@ -57,3 +57,9 @@ ailang check --strict-bytecode retry.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Pure backoff curves, deterministic jitter, and retry predicates are inspired by **Python tenacity** and **backoff**, with `Retry-After` parsing following **RFC 9110** (delta-seconds and IMF-fixdate) and a Closed/Open/HalfOpen state machine inspired by **Michael Nygard's Circuit Breaker pattern** (*Release It!*).
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

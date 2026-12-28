@@ -36,3 +36,9 @@ ailang test --package .
 ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 ```
+
+## Credits & Inspiration
+
+Client ergonomics inspired by Python `google-cloud-bigquery` and R `bigrquery`, targeting the Google BigQuery REST API v2.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

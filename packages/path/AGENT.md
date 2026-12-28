@@ -56,3 +56,9 @@ ailang check --strict-bytecode glob.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Pure POSIX path manipulation and glob matching are inspired by **Python `posixpath`**, **`pathlib.PurePosixPath`**, **R fs**, and **POSIX** path/glob conventions.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

@@ -32,3 +32,9 @@ ailang check --strict-bytecode diff.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Diff operations, patch round-tripping, and unified output formatting are inspired by **Python `difflib`**, **R waldo**, and the **POSIX unified diff** format, using prefix/suffix trimming and bottom-up **LCS dynamic programming** for exact minimal edit scripts.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

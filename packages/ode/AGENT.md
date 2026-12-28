@@ -41,3 +41,9 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ailang disasm ivp.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by `scipy.integrate` (`quad`, `solve_ivp`) and R `deSolve`, implementing Dormand-Prince adaptive RK45 (1980), classical RK4, Euler stepping, adaptive Simpson quadrature, and 5-point Gauss-Legendre quadrature.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

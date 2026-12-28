@@ -40,3 +40,9 @@ ailang test --package .
 ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+API inspired by Python `botocore.auth` and `minio` signing helpers, implementing the AWS Signature Version 4 (SigV4) specification and RFC 3986 UTF-8 URI encoding.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

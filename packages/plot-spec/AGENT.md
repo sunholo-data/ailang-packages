@@ -36,3 +36,9 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 ```
 
 > Note: `HOME=/tmp ailang pkg quality --no-run --strict .` is used during local dev while path dependencies (`sunholo/color`, `sunholo/scales`) are unpublished (see swarm policy #77). `_smoke.ail` is verified directly via `ailang run --entry main _smoke.ail`.
+
+## Credits & Inspiration
+
+Declarative Grammar-of-Graphics chart specification inspired by R `ggplot2`, Python `Altair`, and the Vega-Lite v5 JSON specification.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

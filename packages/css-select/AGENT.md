@@ -39,3 +39,9 @@ ailang check --strict-bytecode css_select.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Selector matching ergonomics inspired by Python `cssselect`, `soupsieve`, and R `rvest`, following W3C Selectors Level 3 semantics.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

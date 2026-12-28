@@ -23,3 +23,9 @@ ailang check --strict-bytecode render.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Block/inline AST parser and renderer inspired by `markdown-it-py`, R `commonmark`, and the CommonMark specification, extended with XSS-safe HTML escaping and URL scheme sanitization.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

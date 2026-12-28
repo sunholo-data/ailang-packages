@@ -78,3 +78,9 @@ match execute(req) {
 | `parseJsonResponse` | `HttpResponse -> Result[Json, HttpError]` | Require 2xx and parse JSON |
 | `requireField` | `(Json, string) -> Result[string, string]` | Extract required string field |
 | `extractNextLink` | `[Header] -> Option[string]` | Parse RFC 8288 `Link: <url>; rel="next"` |
+
+## Credits & Inspiration
+
+Request builders, typed HTTP error classification, auth headers, and pagination helpers are inspired by **Python requests**, **HTTPX**, and **R httr2**, following **RFC 8288** (`Link` header pagination), **RFC 9110** (HTTP status semantics), and **RFC 6750** (`Bearer` authorization headers).
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

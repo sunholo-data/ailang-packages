@@ -54,3 +54,9 @@ ailang check --strict-bytecode codec.ail
 ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Codec ergonomics inspired by `msgpack-python`, implementing the MessagePack binary serialization specification with IEEE 754 float64 encoding (and float32 decoding).
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

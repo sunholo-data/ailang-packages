@@ -35,3 +35,9 @@ ailang test --package .
 ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 ```
+
+## Credits & Inspiration
+
+Query and transaction helpers inspired by Python `sqlite3` and R `RSQLite`, layered over the SQLite CLI JSON-mode protocol and `sunholo/worker_rpc`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

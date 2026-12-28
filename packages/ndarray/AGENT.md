@@ -38,3 +38,9 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ailang disasm matrix.ail
 ```
+
+## Credits & Inspiration
+
+Dense 1D/2D row-major matrix API and reduction conventions inspired by `NumPy` (`ndarray`) and R `matrix`, with overflow-safe scaled Frobenius norm.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

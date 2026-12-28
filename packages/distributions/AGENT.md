@@ -40,3 +40,9 @@ HOME=/tmp ailang pkg tree
 ailang disasm continuous.ail
 ailang disasm discrete.ail
 ```
+
+## Credits & Inspiration
+
+Probability distribution family APIs (`pdf`/`pmf`, `logPdf`/`logPmf`, `cdf`, `sf`, `quantile`, `mean`, `variance`) inspired by `scipy.stats` and R `stats` `d/p/q` families.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

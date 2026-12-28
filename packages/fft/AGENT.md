@@ -57,3 +57,9 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ailang disasm fft.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by `numpy.fft` and `scipy.signal.windows`, implementing the Cooley-Tukey (1965) radix-2 FFT/IFFT with exact DFT fallback plus Hann, Hamming, and Blackman window functions.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

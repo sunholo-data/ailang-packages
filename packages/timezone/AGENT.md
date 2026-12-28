@@ -32,3 +32,9 @@ ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 HOME=/tmp ailang pkg tree
 ```
+
+## Credits & Inspiration
+
+Timezone and calendar APIs inspired by R `lubridate`, Python `zoneinfo`, `python-dateutil`, and `pendulum`, backed by the IANA Time Zone Database (tzdb) and ISO 8601 week/date conventions.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

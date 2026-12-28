@@ -40,3 +40,9 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ```
+
+## Credits & Inspiration
+
+Table-cleaning helpers (`cleanName`/`cleanNames`, `removeEmptyRows`, `removeEmptyCols`, `dedupRows`, `tabyl`, `crosstab`, and `compareSchemas`) inspired by R `janitor` and `pyjanitor`.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

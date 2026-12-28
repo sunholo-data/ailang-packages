@@ -29,3 +29,9 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ailang disasm cluster.ail
 ```
+
+## Credits & Inspiration
+
+API inspired by `scikit-learn` (`sklearn.cluster`) and R `stats::kmeans`, implementing Arthur & Vassilvitskii (2007) k-means++ with Lloyd's algorithm, Ester et al. (1996) DBSCAN, Rousseeuw (1987) silhouette score, and single-linkage agglomerative clustering.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).

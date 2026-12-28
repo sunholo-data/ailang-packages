@@ -80,3 +80,9 @@ ailang check --strict-bytecode lists.ail
 ailang test --package .
 ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Descriptive statistics, correlation, ranking, and histogram APIs are inspired by **Python `statistics`**, **`scipy.stats`**, **NumPy**, and **R `stats`**, using **Hyndman & Fan (1996)** Type 7 quantile interpolation, adjusted **Fisher-Pearson** sample skewness, and tie-adjusted **Kendall tau-b (1945)**.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

@@ -29,3 +29,9 @@ ailang check --strict-bytecode graph.ail
 ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
+
+## Credits & Inspiration
+
+Directed and undirected weighted graph representations are inspired by **Python NetworkX**, with exporters targeting **Graphviz DOT** and **Mermaid.js** syntax.
+
+This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).

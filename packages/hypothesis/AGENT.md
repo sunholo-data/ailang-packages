@@ -34,3 +34,9 @@ ailang disasm parametric.ail
 ailang disasm nonparam.ail
 ailang disasm adjust.ail
 ```
+
+## Credits & Inspiration
+
+Test interfaces inspired by `scipy.stats`, `statsmodels.stats.multitest`, and R `stats` (`htest`), implementing Student/Welch (1947) t-tests, one-way ANOVA, Mann-Whitney U (1947), Wilcoxon signed-rank (1945), chi-squared, Fisher's exact test, Kolmogorov-Smirnov, Bonferroni and Benjamini-Hochberg (1995) FDR corrections, and deterministic bootstrap CIs.
+
+This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
