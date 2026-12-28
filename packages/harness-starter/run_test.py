@@ -348,3 +348,20 @@ def test_hooks_refuse_a_call_and_change_a_result(run, tmp_path):
     no, yes = held(seen[1], "result")
     assert no == "error: refused by extension g: read only" and not (tmp_path / "a.txt").exists() and yes.startswith("seen: hi")
     assert "does not run on_stream" in text(lines)
+
+
+def test_undo_takes_back_the_last_message_with_what_helpers_did(run, tmp_path):
+    (tmp_path / "a").write_text("a0")
+
+    def model(messages, tools):
+        said, done = [t for k, t in messages if k == "user"], messages[-1][0] == "result"
+        if "helper" in said[0]:
+            return {"say": "did it"} if done else {"tools": [("write", {"path": "b", "content": "b1"})]}
+        if len(said) > 1:
+            return {"say": "seen: " + said[-2]}
+        return {"say": "ok"} if done else {"tools": [("write", {"path": "a", "content": "a1"}), ("task", {"tasks": [{"name": "h", "task": "write b"}]})]}
+    _, lines = run(model, stdin="go\n/undo\nand now?\n")
+    assert "put back a" in text(lines) and "removed b" in text(lines) and "seen: <harness>The person took back" in text(lines)
+    assert (tmp_path / "a").read_text() == "a0" and not (tmp_path / "b").exists()
+    run([], "--resume", "/redo")
+    assert (tmp_path / "a").read_text() == "a1" and (tmp_path / "b").read_text() == "b1"

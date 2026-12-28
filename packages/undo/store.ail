@@ -1,0 +1,123 @@
+module sunholo/undo/store
+
+-- Keeps files as they were before each change, in a folder of its own, and swaps them back.
+-- Nothing is lost by undoing: what it replaces is kept first, so redo brings it back.
+import std/crypto (sha256Bytes)
+import std/fs (appendFileResult, fileExists, listDir, isDir, mkdirAllResult, readFileRaw, readFileResult, removeFileResult, writeFileBytesResult)
+import std/list (filter, length as listLength, map, reverse, take)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join, split, startsWith)
+import ./journal (After, Begin, Did, Journal, Keep, Line, Redo, Report, Same, Saved, Turn, Undo, absolute, holds, labelOf, parse, top, write)
+
+-- `dir` belongs to one conversation. `cwd` is where relative paths start. `by` tells apart runs that share `dir`
+-- at the same time, such as helpers: the process id does. With an empty `dir` nothing is kept.
+export type Place = { dir: string, cwd: string, by: string }
+
+-- `problem` is empty, or why this change can't be undone.
+export type Done = { result: string, problem: string }
+
+pure func journalAt(at: Place) -> string = "${at.dir}/journal.jsonl"
+
+func add(at: Place, l: Line) -> Result[(), string] ! {FS} = match mkdirAllResult(at.dir) {
+  Ok(_) => appendFileResult(journalAt(at), "${write(l)}\n"),
+  Err(e) => Err(e)
+}
+
+func load(at: Place) -> Journal ! {FS} = match readFileResult(journalAt(at)) { Ok(t) => parse(t), Err(_) => parse("") }
+
+func contentOf(path: string) -> Result[Option[bytes], string] ! {FS} = if not fileExists(path) then Ok(None) else match readFileRaw(path) { Ok(b) => Ok(Some(b)), Err(e) => Err(e) }
+
+pure func markOf(c: Option[bytes]) -> string = match c { Some(b) => sha256Bytes(b), None => "none" }
+
+-- Copies a file as it is now.
+func copy(at: Place, path: string) -> Result[(Saved, string), string] ! {FS} = match contentOf(path) {
+  Err(e) => Err(e),
+  Ok(None) => Ok(({ path: path, copy: "", there: false, after: "" }, "none")),
+  Ok(Some(b)) => match mkdirAllResult(at.dir) {
+    Err(e) => Err(e),
+    Ok(_) => {
+      let id = "${at.by}-${show(listLength(filter(\f. startsWith(f, "${at.by}-"), listDir(at.dir))))}"
+      match writeFileBytesResult("${at.dir}/${id}", b) { Ok(_) => Ok(({ path: path, copy: id, there: true, after: "" }, sha256Bytes(b))), Err(e) => Err(e) }
+    }
+  }
+}
+
+-- Call it with each message from the person, before the model is asked. What follows is undone together.
+export func begin(at: Place, message: string) -> Result[(), string] ! {FS}
+ensures { match result { Err(e) => at.dir != "" && e != "", Ok(_) => true } }
+= if at.dir == "" then Ok(()) else add(at, Begin(labelOf(message)))
+
+-- Runs `act`, which may change the file at `path`, and keeps the file as it was. `act` runs even if that fails.
+export func saving[e](at: Place, path: string, act: () -> string ! {e}) -> Done ! {FS, e}
+ensures { result.problem == "" || (at.dir != "" && path != "") }
+{ if at.dir == "" || path == "" then { result: act(), problem: "" } else {
+  let file = absolute(at.cwd, path)
+  let known = match load(at).turns { t :: _ => holds(t.files, file), [] => false }
+  let kept = if known then Ok("") else match copy(at, file) {
+    Err(e) => Err(e),
+    -- Written before the change, so a run that is stopped half-way can be undone too.
+    Ok((s, mark)) => match add(at, Keep(s)) { Ok(_) => Ok(mark), Err(e) => Err(e) }
+  }
+  let result = act()
+  match kept {
+    Err(e) => { result: result, problem: "can't undo changes to ${path}: ${e}" },
+    Ok(was) => {
+      let now = match contentOf(file) { Ok(c) => markOf(c), Err(_) => "" }
+      let _ = add(at, if was == now then Same(file) else After(file, now))
+      { result: result, problem: "" }
+    }
+  }
+}
+}
+
+pure func parentOf(path: string) -> string tests [("/a/b", "/a"), ("/a", "/")] {
+  let up = split(path, "/")
+  let p = join("/", take(listLength(up) - 1, up))
+  if p == "" then "/" else p
+}
+
+func put(at: Place, s: Saved) -> Result[(), string] ! {FS} = if not s.there then (if fileExists(s.path) then removeFileResult(s.path) else Ok(())) else match readFileRaw("${at.dir}/${s.copy}") {
+  Err(e) => Err(e),
+  Ok(b) => match mkdirAllResult(parentOf(s.path)) { Ok(_) => writeFileBytesResult(s.path, b), Err(e) => Err(e) }
+}
+
+-- Copies of all of them, or an error before anything has changed.
+func copies(at: Place, files: [Saved]) -> Result[[(Saved, string)], string] ! {FS} = match files {
+  [] => Ok([]),
+  f :: rest => match copy(at, f.path) {
+    Err(e) => Err("could not keep ${f.path} as it is now, so nothing was changed: ${e}"),
+    Ok(c) => match copies(at, rest) { Ok(cs) => Ok(c :: cs), Err(e) => Err(e) }
+  }
+}
+
+func swap(at: Place, files: [Saved], now: [(Saved, string)]) -> [(Saved, Did)] ! {FS} = match (files, now) {
+  (f :: more, (c, mark) :: rest) => {
+    let failed = match put(at, f) { Ok(_) => "", Err(e) => e }
+    let left = match contentOf(f.path) { Ok(x) => markOf(x), Err(_) => "" }
+    ({ c | after: left }, { path: f.path, removed: not f.there, since: f.after != "" && f.after != mark, failed: failed }) :: swap(at, more, rest)
+  },
+  _ => []
+}
+
+func turnBack(at: Place, t: Turn, redo: bool) -> Result[Report, string] ! {FS} = match copies(at, t.files) {
+  Err(e) => Err(e),
+  Ok(now) => {
+    let all = swap(at, t.files, now)
+    let kept = map(\x. match x { (s, _) => s }, all)
+    match add(at, if redo then Redo(kept) else Undo(kept)) {
+      Err(e) => Err("the files were changed, but that could not be noted: ${e}"),
+      Ok(_) => Ok({ label: t.label, files: map(\x. match x { (_, d) => d }, all), redo: redo })
+    }
+  }
+}
+
+-- Takes back what was changed for the last message that changed anything. Again goes one further back.
+export func undo(at: Place) -> Result[Report, string] ! {FS}
+ensures { match result { Ok(r) => not r.redo, Err(e) => e != "" } }
+= match top(load(at).turns) { Some(t) => turnBack(at, t, false), None => Err("there is no change to undo") }
+
+-- Brings back what the last undo took away. A new change ends that.
+export func redo(at: Place) -> Result[Report, string] ! {FS}
+ensures { match result { Ok(r) => r.redo, Err(e) => e != "" } }
+= match top(load(at).undone) { Some(t) => turnBack(at, t, true), None => Err("there is no undo to take back") }
