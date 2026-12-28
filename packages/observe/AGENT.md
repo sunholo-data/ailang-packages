@@ -158,6 +158,21 @@ Bayes over the eight planet states. `likelihood(signal, host, state)` is the
 chance a world in that state shows a signal. Every number in this module is a
 design value awaiting review; none comes from the physics registry.
 
+**A long-lived gas fades after its makers end (`belief`, 0.8.0, OB-215..OB-217).**
+`likelihoodRow`'s IndustrialGas row gives Remnant, Transcended and Ecocide one
+chance however long ago they ended. CF4 is readable (>= 1 PAL) for
+`industrialGasLastsYr(L)` = `techno.cf4LastsYr(L, 1)` years after L years of
+industry (40,498 for a century, 515,276 at the steady state), then not at all.
+`industrialGasAt(host, state, L, t)` is the chance at a known time t since the
+end. When t is unknown, build a `GasFade` from the prior on it: `gasFadeOf(GasEpoch)`
+does that under sunholo/worlds' epoch model (t uniform on [0, W/2 - L], a
+collapse's traces log-uniform), and then use `likelihoodRowFaded`,
+`likelihoodFaded`, `posteriorFaded` or `evidenceFaded` (the eight states'
+likelihoods to a factor common to every state and fade, so vectors from
+different universes' fades can be mixed). `noGasFade()` is 0.7.0's row, bit for
+bit. Weighing many absences of the gas with the constant row rules out
+universes with many ended civilisations far too hard.
+
 It is pure: no effects, deterministic, and the same bits on the bytecode VM
 (`--strict-bytecode`) and the interpreter.
 
@@ -335,7 +350,8 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   nearest-neighbour order, the Sun's reflex, the image's drift, the hold).
 - `belief_test.ail`: the posterior sums to 1, no observations return the
   prior, the false-positive bound, quiet worlds, order independence, and
-  hundreds of looks without underflow.
+  hundreds of looks without underflow; from 0.8.0 the gas fade's check values
+  (OB-215..OB-217) and the faded row's mean over the time since the end.
 
 `_smoke.ail` prints `OK: ...` in a clean workdir, and its `linkProbe`,
 `budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe` and `technoProbe` must print identical bytes on the strict VM

@@ -57,7 +57,9 @@ ailang pkg-docs sunholo/observe   # AGENT.md: usage, units, pitfalls
   re-observation (OB-151..OB-166).
 - `belief`: `likelihood`, `confidence`, `posterior`, `pLifeCeiling`. A game
   model: every number in it is a design value, not a measurement, except the
-  narrowband path, which reads `seti`.
+  narrowband path, which reads `seti`. From 0.8.0 the long-lived gas row of an
+  ended world fades with the time since the end, at CF4's half-life
+  (`gasFadeOf`, `likelihoodRowFaded`, `posteriorFaded`, `evidenceFaded`; OB-215..OB-217).
 
 Units: `lightcone` uses light-years, years, the galaxy frame, home at the
 origin. `photon`, `link` and `wasteheat` use SI, with the unit in every
