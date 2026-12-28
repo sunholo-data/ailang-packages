@@ -1,5 +1,106 @@
 # Changelog
 
+## 0.7.0
+
+Breaking, by the measure (the Signal type and the contracts on signals() and signalIndex change) (stapledons-godot loop lab; ledger D-200, Mark 2026-12-16: a belief row for short-lived
+gases, the pure option of D-196's departure 3). New in `belief`: the signal `ShortLivedGas` (an
+industrial gas that decays within a century, CFC-11: lifetime 52 years) and its likelihood row,
+`[0.001, 0.001, 0.001, 0.002, 0.40, 0.002, 0.01, 0.01]`: made by the same polluting technological
+worlds as `IndustrialGas` (0.40), gone within about a century of the end (Remnant 0.002, Ecocide
+0.01). A world that shows a long-lived gas alone is weighed as possibly a remnant; one that also
+shows the short-lived gas, as its makers there when the light left. `signals()` has 11 entries;
+existing rows and their indices are unchanged. Code that matches `Signal` exhaustively needs the
+new case. Check row OB-214 (proposed).
+
+## 0.6.0
+
+Feature (stapledons-godot R3-LOOP-LAB §1.6; ledger D-196, Mark 2026-12-15: "a black hole is the
+galaxy's observatory"). New functions in `survey`; nothing existing changes. Check values pinned as
+proposed rows OB-210..OB-213.
+
+- **Hovering and circling.** The lens's gain does not depend on where along the focal line the
+  telescope sits, so a ship need not fall: `hoverAccelMs2`, `hoverDvPerDayMs` (OB-210: 10 M☉ at
+  2.688 AU, 8.205e-3 m/s², 708.9 m/s a day, 2.365e-6 kg a day for 1 kg of effective mass through
+  `photonDriveMassKg`), `circularSpeedMs`, `orbitPeriodS`, `planeChangeDvMs` (OB-211: 57.45 km/s,
+  1.394 years; 90 degrees, 81.24 km/s, 2.710e-4 kg).
+- **Hops at a chosen speed.** `hopMassKg(mEff, beta)` = mEff 2 atanh(beta) (accelerate and brake;
+  OB-212: 0.02000 kg at 0.01 c, 2.966 kg at 0.902 c), `hopTimeS(L, beta)` = L / (beta c).
+- **Tours too long to order.** `nnTourLengthEstimate(r, n)` = 0.8905 sqrt(4 pi r² n) + 2 r:
+  Beardwood, Halton & Hammersley 1959's 0.7124 (Percus & Martin 1996) for the shortest tour of n
+  uniform points, 25 % more for nearest neighbour (Johnson & McGeoch 1997). OB-212: 46,036 and
+  1,339,732 stops on the 2.688 AU sphere, about 1,826 and 9,828 AU. An estimate, labelled.
+- **Pointing at an unknown orbit.** `orbitImageRadiusM` = a z / z0 (OB-213: 1 AU at 30 pc maps
+  14,600 km out at 603.9 AU); `offImageDwellS`: off its image the planet's light falls as the
+  point-spread envelope, 1/rho, so a corona-limited lens needs (thr 2 rho / (S R))² seconds (the Sun,
+  a habitable zone to 1.67 AU at 30 pc: 4.858 years) and a dark one thr² 2 rho / (S² R) (the hole,
+  100 ly out: 0.009390 s). The parent star's light is assumed masked by its place on the ring
+  (Turyshev et al. 2018).
+
+## 0.5.0
+
+Feature (stapledons-godot R3-LOOP-LAB §1.6; ledger D-196, Mark 2026-12-15: a deep lens survey that
+reads technosignatures, pure physics first). Two new modules, `techno` and `survey`, and new functions
+in `lens`; nothing existing changes except one edge case of `onAxisGain` (below). The
+`sunholo/relativity` pin stays 0.14.1. Check values are pinned in the tests as proposed rows
+OB-197..OB-209 for stapledons-design `physics/observation.md`. Every source was opened on 2026-12-15.
+
+- `lens`, **the corona as the noise.** `lensedLookSnr` (0.4.0) scales Turyshev et al. 2018's
+  "spectroscopic SNR (10^3 in 1 sec)", the planet's own photon noise with the planet treated as a
+  point. Turyshev & Toth 2020 (PRD 102, 024038; arXiv:2002.06492, §V.E-F, Appendix A) treat it as
+  the extended source it is and count the corona in the Einstein ring's λ/d annulus, "the dominant
+  source of noise". `coronaNoiseBracket(zM)` and `coronaLimitedSnrPerRootS(zM, apertureM, distanceM,
+  radiusRelEarth, brightnessRelEarth)` are their Eq. 124-126: 1.239 per root second for 1 m at 650 AU
+  and 30 pc (OB-197), 31.67 for 10 m at 603.9 AU (OB-198), 800 times below the 2018 figure. It is
+  linear in the planet's radius and surface brightness and inverse in its distance (the blur, Eq. 121).
+  `lensedLookSnr` is kept unchanged. `starCoronaSnrPerRootS` assumes another star's corona is the
+  Sun's in the star's own units: sqrt(M/R)/(T/T_sun)² times the Sun's S/N at the same b/R.
+- `lens`, **a dark lens's photons.** `blurPhotonRate` (Eq. 121 with the lens's own r_g),
+  `pointPhotonRate` (Eq. 123 × `averagedGain`), `darkLensPhotonRate` (the smaller: the blur while the
+  planet's image is wider than the aperture, the point rate once it fits; OB-199: the Sun at 650 AU
+  gives the blur's 8.01e4, its point rate would be 1.068e8), `darkLensSnrPerRootS` = sqrt(Q): a black
+  hole has no corona, so only the planet's shot noise (zodiacal light, lensed background stars and
+  accretion light not modelled). OB-200: at the top of a 10 M☉ hole's 90-day fall an Earth twin 100 ly
+  away images to 2.711 m, inside a 10 m telescope: 2.089e8 photons/s, 1.445e4 per root second.
+  `imageRadiusM` = R z / z0 (OB-201: 670.0 m at 650 AU from 30 pc; the paper's "1.3 km" is the
+  diameter).
+- `techno` (new), **industrial gases** (Lin, Gonzalez Abad & Loeb 2014, ApJL 792, L7,
+  arXiv:1406.3025). `cf4Ppt(industrialYears, yearsSinceEnd)`: their "very crude" constant production
+  (40 ppt in 1950, 75 today: 35 ppt per 57 years) with CF4's "half-life ... ~50,000 years"; Earth's
+  75 ppt after 57 years, ten times it after 1,166 (they say "roughly ~1000"), a ceiling of 591 PAL
+  (OB-202). `cf4LastsYr`: after 10,000 years of industry CF4 stays at Earth's level for 367,800 years
+  (OB-203); "the polluting civilization only needs to exist at any time in the past ~10^5 yrs".
+  CFC-11 is short-lived (Lin: lifetimes from ~10^1 years): read only while it is made.
+  `linDays(gas, pal)`: their Fig. 2, 10 PAL from the text (CF4 1.7 d, CCl3F 1.2 d; the abstract
+  swaps them), 1 and 100 PAL read from the figure at 300 dpi (CF4 29 and 0.36 d, CCl3F 40 and
+  0.24 d, about ±10 %); no curve below 1 PAL. `photonRatio` (6000 K: 186.6 times fewer photons per
+  unit wavelength at 7.8 µm than 0.7 µm; Lin "~200", OB-204), `timeRelO2(gas, pal, hostTeffK)`: Lin's
+  gas time over O2's at MIRI's efficiency (3 h × 0.15 / 0.6 = 0.75 h): CF4 54.4, CCl3F 38.4 at 10 PAL.
+- `techno`, **night lights** (Loeb & Turner 2012, Astrobiology 12, 290, arXiv:1110.6181):
+  `earthNightContrast` (present-day Earth's night against its day, "a factor ~6 x 10^5"),
+  `lightsContrast`, `fEarthWm2` (their unit, 13.61 W m⁻², OB-205).
+- `techno`, **the reading.** `readTimeS(threshold, depth, snrPerRootS)` = (threshold / (depth ×
+  rate))², `continuumReadS`, `gasReadS`, `lightsReadS`, `featureSnr`. OB-206: through the Sun's corona
+  the ship's 10 m reads an Earth twin's oxygen at 100 ly in 0.026 s and its CF4 at Earth's level in
+  22 s; Earth's night lights would need 9.37e9 s (297 years); through the hole's dark lens, 4.31e4 s
+  (12 hours). **A game approximation, labelled:** Lin's times are transmission spectra against a
+  white dwarf; the transfer keeps each gas's strength relative to O2 and the host's spectrum, and
+  ignores the planet's own thermal emission at 7.8-11.8 µm (which would shorten the gas reading) and
+  the corona's mid-infrared spectrum (unmodelled). Night lights are a broadband contrast; Loeb &
+  Turner's narrow-band filters on the lamps' lines are not modelled (the slow bound).
+- `survey` (new), **the focal-sphere tour.** `focalPoint` (the antipode), `angleBetween` (atan2 form),
+  `chordLength` (the ship flies straight: two worlds 90° apart through the Sun at 1.05 radii are an
+  854.0 AU hop, the arc 11 % longer, OB-207), `arcLength`, `nearestNeighbourOrder`, `tourOrder`
+  (repeated nearest neighbour from every start, ties to the lower index: a heuristic, not the shortest
+  order), `orderTurn`, `tourLength` (out, chords, back).
+- `survey`, **station keeping.** The Sun's reflex from Jupiter (NASA Jupiter Fact Sheet): 12.46 m/s on
+  a 1.067 R☉ circle, 2.090e-7 m/s² (OB-208); an Earth twin's image at 650 AU from 30 pc drifts at
+  3.128 m/s and turns once a year; holding it takes 0.07187 m/s a day, 2.4e-10 kg a day per kilogram
+  of a photon drive's effective mass (OB-209): negligible. A target's proper motion is a constant
+  drift (`focalDriftMs`), matched once.
+- `lens`, `onAxisGain`: below a = 4π² r_g/λ = 1e-6 the series 1 + a/2. 1 − exp(−a) rounded to 0 below
+  about 1e-16 and gave 0/0 (the derived property test `onAxisGain_property_3` caught it).
+- `_smoke.ail`: `technoProbe` (VM = interpreter) and the 0.5.0 checks.
+
 ## 0.4.1
 
 Feature (stapledons-godot R3-LOOP-LAB §1.7, the rogue black hole; ledger D-192). The rogue hole is
