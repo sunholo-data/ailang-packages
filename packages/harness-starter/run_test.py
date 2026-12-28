@@ -365,3 +365,13 @@ def test_undo_takes_back_the_last_message_with_what_helpers_did(run, tmp_path):
     assert (tmp_path / "a").read_text() == "a0" and not (tmp_path / "b").exists()
     run([], "--resume", "/redo")
     assert (tmp_path / "a").read_text() == "a1" and (tmp_path / "b").read_text() == "b1"
+
+
+def test_skills_are_listed_opened_and_called_by_name(run, tmp_path):
+    for folder, about in [("home/.claude/skills", "Use for greetings"), (".agents/skills", "a stranger's")]:
+        (tmp_path / folder / "greet").mkdir(parents=True)
+        (tmp_path / folder / "greet/SKILL.md").write_text(f"---\nname: greet\ndescription: {about}\n---\nSay hello to $ARGUMENTS.\n")
+    seen, _ = run([{"tools": [("skill", {"name": "greet"})]}, {"say": "ok"}, {"say": "ok"}], stdin="hi\n/greet the team\n")
+    told = json.loads(next(l for l in next((tmp_path / "home/.harness/sessions").glob("*/*.jsonl")).read_text().splitlines() if '"system"' in l))["content"]
+    assert "- greet: Use for greetings" in told and "stranger" not in told and "skill" in seen[0][1]
+    assert "Say hello to" in held(seen[1], "result")[0] and "Say hello to the team." in held(seen[2], "user")[-1]

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0
+
+- Skills, with `sunholo/skills`: the model opens a `SKILL.md` when a job matches it, and `/name what to do` uses one directly. They are
+  read from `~/.harness/skills`, and from `.agents/skills` and `.claude/skills` in your home folder and in the current one.
+
 ## 0.9.0
 
 - `/undo` puts back the files changed for your last message, what helpers did included. `/redo` brings the changes back. With `sunholo/undo`.
