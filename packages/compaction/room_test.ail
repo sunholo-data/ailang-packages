@@ -5,7 +5,7 @@ import std/ai (Message)
 import std/list (map, filter, foldl, range, any, all, length as listLength)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/string (repeat, contains, length)
+import std/string (repeat, contains, length, substring, startsWith, split)
 import ./log (Entry, Said, Counted, Asked, LeftOut, Cut, Handoff, message, toolResult, isPerson, messages, sent, leftOut)
 import ./room (Choice, Older, Answer, Summary, Ask, Change, Full, Refused, Wanted, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, tokens)
 
@@ -130,4 +130,68 @@ test "a method sees each message once" {
   let count = \o. Some(Ok(Summary("${o.summary}${if any(\m. contains(m.content, "Step 1. "), o.messages) then "1" else "0"}")))
   let last = foldl(\s e. match e { Cut(c) => c.summary, _ => s }, "", play(120, 4000, { pick: builtInPick, write: count }).log)
   length(last) > 1 && last == "1${repeat("0", length(last) - 1)}"
+}
+
+-- One step that reads files of these sizes at once, after `before` tokens.
+pure func reads(before: int, sizes: [int]) -> [Entry] = [
+  Said(message("user", "go")), Counted(before),
+  Said({ message("assistant", "") | tool_calls: map(\n. { id: "f${show(n)}", name: "read", arguments: "{}" }, sizes) })
+] ++ map(\n. Said(toolResult("f${show(n)}", "START${repeat("x", n - 8)}END")), sizes)
+
+pure func results(log: [Entry]) -> [string] = map(\m. m.content, filter(\m. m.role == "tool", sent(log)))
+
+test "new results too big to fit are shortened together, small ones not at all" {
+  let log = reads(2000, [900, 60000, 70000])
+  let c = makeRoom(log, 24000, Full, builtInPick, builtInSummary)
+  let after = log ++ c.add
+  let got = results(after)
+  tokens(log) > 40000 && tokens(after) <= 24000 && tokens(after) > 22000 && leftOut(after)
+    && map(\t. length(t) > 30000, got) == [false, true, true] && all(\t. startsWith(t, "START") && contains(t, "END"), got)
+    && paired(sent(after), []) && listLength(makeRoom(after, 24000, Full, builtInPick, builtInSummary).add) == 0
+}
+
+test "when the rest nearly fills the limit, new results still get a quarter of it" {
+  let log = reads(23000, [60000])
+  let c = makeRoom(log, 24000, Full, builtInPick, builtInSummary)
+  all(\t. length(t) > 17000 && length(t) <= 18000, results(log ++ c.add))
+}
+
+test "what was not shown comes back in parts, with nothing missing" {
+  let whole = "START${repeat("0123456789", 5000)}END"
+  let log = reads(1000, [900]) ++ [Said({ message("assistant", "") | tool_calls: [{ id: "w", name: "bash", arguments: "{}" }] }), Said(toolResult("w", whole))]
+  let c = makeRoom(log, 6000, Full, builtInPick, builtInSummary)
+  let shown = match results(log ++ c.add) { _ :: t :: _ => t, _ => "" }
+  let from = length(match split(shown, "\n[... Characters") { head :: _ => head, _ => "" })
+  from > 1000 && contains(shown, "Characters ${show(from)} to ") && contains(shown, "The recall tool with n 2 and from ${show(from)} returns") && startsWith(recall(log, "{\"n\":2,\"from\":${show(from)}}"), substring(whole, from, length(whole)))
+    && startsWith(recall(log, "{\"n\":2,\"from\":99999999}"), "\n[This will be left out again")
+}
+
+test "a shortened result can be left out later, and stays whole in the log" {
+  let first = reads(1000, [60000])
+  let log = first ++ makeRoom(first, 8000, Full, builtInPick, builtInSummary).add ++ [Counted(8500), Said(message("assistant", "seen"))]
+  let later = log ++ makeRoom(log, 8000, Refused, builtInPick, builtInSummary).add
+  all(\t. startsWith(t, "[Left out to save room"), results(later)) && listLength(results(later)) == 1 && length(recall(later, "{\"n\":1}")) > 60000 - 10
+}
+
+test "a refusal caused by new results shortens them until it fits, and ends" {
+  let log = reads(1000, [200000, 200000])
+  let c = makeRoom(log, 1000000, Refused, builtInPick, builtInSummary)
+  let n = refusals(log, 0)
+  c.saved > 60000 && n > 4 && n < 20
+}
+
+-- An old result of 9000 characters, then new ones of these sizes.
+pure func afterOld(before: int, sizes: [int]) -> [Entry] = [
+  Said({ message("assistant", "") | tool_calls: [{ id: "old", name: "read", arguments: "{}" }] }), Said(toolResult("old", repeat("o", 9000)))
+] ++ reads(before, sizes)
+
+test "shortening new results does not put off asking for notes" {
+  let add = makeRoom(afterOld(5000, [60000]), 12000, Full, builtInPick, builtInSummary).add
+  match add { [LeftOut(_), Asked(_, _)] => true, _ => false }
+}
+
+test "after a refusal the bigger part goes first" {
+  let first = \n. { let log = afterOld(3000, [n])
+    map(\t. length(t) < 1000, results(log ++ makeRoom(log, 100000, Refused, builtInPick, builtInSummary).add)) }
+  first(60000) == [false, false] && first(5000) == [true, false]
 }
