@@ -1,0 +1,110 @@
+-- Runs toml / markdown / semver / csv / csv_stream / msgpack on a JSON array of cases.
+module sunholo/reference_checks/drivers/suites
+
+import std/bytes (fromHex, fromInts, toHex, toString)
+import std/env (getArgs)
+import std/fs (readFile, writeFile)
+import std/iter (Continue)
+import std/json (Json, JNull, JBool, JInt, JString, JArray, JObject, decode, encode, getString, getArray, getBool, ja, jo, js, jb, jint, jn, kv, asArray, asString)
+import std/list (map, reverse)
+import std/math (isNaN)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/toml/types (TomlValue, TString, TInt, TFloat, TBool, TArray, TTable, formatError as tomlError)
+import pkg/sunholo/toml/parser (parse as tomlParse)
+import pkg/sunholo/toml/format (stringify as tomlStringify)
+import pkg/sunholo/markdown/render (renderHtml)
+import pkg/sunholo/semver/semver (parse as semParse, format as semFormat, compare as semCompare, satisfies)
+import pkg/sunholo/csv/types (CsvOptions, defaultOptions, formatError as csvError)
+import pkg/sunholo/csv/parser (parseWith, stringify)
+import pkg/sunholo/csv_stream/stream (foldCsvLines, formatStreamError)
+import pkg/sunholo/msgpack/types (MsgPackValue, MpNil, MpBool, MpInt, MpFloat, MpStr, MpBin, MpArray, MpMap, errorMessage)
+import pkg/sunholo/msgpack/codec (encode as mpEncode, decode as mpDecode)
+
+pure func s(c: Json, k: string) -> string =
+  match getString(c, k) { Some(v) => v, None => "" }
+
+pure func raw(c: Json, k: string) -> bytes =
+  match fromHex(s(c, k)) { Ok(b) => b, Err(_) => fromInts([]) }
+
+pure func good(j: Json) -> Json = jo([kv("ok", j)])
+pure func bad(v: string) -> Json = jo([kv("err", js(v))])
+
+pure func tag(t: string, v: string) -> Json = jo([kv("type", js(t)), kv("value", js(v))])
+
+pure func tagged(v: TomlValue) -> Json =
+  match v {
+    TString(x) => tag("string", x),
+    TInt(x) => tag("integer", show(x)),
+    TFloat(x) => tag("float", show(x)),
+    TBool(x) => tag("bool", if x then "true" else "false"),
+    TArray(xs) => ja(map(tagged, xs)),
+    TTable(es) => jo(map(\e. kv(e.key, tagged(e.value)), es))
+  }
+
+pure func rowsJson(rows: [[string]]) -> Json = ja(map(\r. ja(map(js, r)), rows))
+
+pure func strings(j: Json) -> [string] =
+  match asArray(j) {
+    None => [],
+    Some(xs) => map(\x. match asString(x) { Some(t) => t, None => "" }, xs)
+  }
+
+pure func rowsOf(c: Json) -> [[string]] =
+  match getArray(c, "rows") { None => [], Some(xs) => map(strings, xs) }
+
+pure func opts(c: Json) -> CsvOptions =
+  match getBool(c, "keepEmpty") {
+    Some(true) => { defaultOptions() | skipEmptyLines: false },
+    _ => defaultOptions()
+  }
+
+-- MessagePack values cross the JSON bridge as [type, payload] pairs.
+pure func mpJson(v: MsgPackValue) -> Json =
+  match v {
+    MpNil => ja([js("nil")]),
+    MpBool(b) => ja([js("bool"), jb(b)]),
+    MpInt(i) => ja([js("int"), js(show(i))]),
+    MpFloat(f) => ja([js("float"), js(show(f))]),
+    MpStr(t) => ja([js("str"), js(t)]),
+    MpBin(b) => ja([js("bin"), js(toHex(b))]),
+    MpArray(xs) => ja([js("array"), ja(map(mpJson, xs))]),
+    MpMap(ps) => ja([js("map"), ja(map(\(k, w). ja([mpJson(k), mpJson(w)]), ps))])
+  }
+
+func runCase(c: Json) -> Json ! {FS} =
+  match s(c, "op") {
+    "toml" => match tomlParse(toString(raw(c, "hex"))) { Ok(v) => good(tagged(v)), Err(e) => bad(tomlError(e)) },
+    "toml_round" => match tomlParse(toString(raw(c, "hex"))) {
+      Err(e) => bad(tomlError(e)),
+      Ok(v) => good(js(tomlStringify(v))) },
+    "md" => good(js(renderHtml(s(c, "text")))),
+    "semver" => match semParse(s(c, "a")) { Ok(v) => good(js(semFormat(v))), Err(_) => bad("invalid") },
+    "semver_cmp" => match (semParse(s(c, "a")), semParse(s(c, "b"))) {
+      (Ok(a), Ok(b)) => good(jint(semCompare(a, b))),
+      _ => bad("invalid") },
+    "semver_range" => match semParse(s(c, "a")) { Ok(v) => good(jb(satisfies(v, s(c, "b")))), Err(_) => bad("invalid") },
+    "csv" => match parseWith(opts(c), s(c, "text")) { Ok(r) => good(rowsJson(r)), Err(e) => bad(csvError(e)) },
+    "csv_write" => good(js(stringify(rowsOf(c)))),
+    "csv_stream" => match foldCsvLines(s(c, "path"), opts(c), [], \acc row. Continue(row :: acc)) {
+      Ok(rs) => good(rowsJson(reverse(rs))), Err(e) => bad(formatStreamError(e)) },
+    "mp_decode" => match mpDecode(raw(c, "hex")) { Ok(v) => good(mpJson(v)), Err(e) => bad(errorMessage(e)) },
+    "mp_round" => match mpDecode(raw(c, "hex")) { Ok(v) => good(js(toHex(mpEncode(v)))), Err(e) => bad(errorMessage(e)) },
+    other => bad("unknown op ${other}")
+  }
+
+func runAll(cs: [Json]) -> [Json] ! {FS} =
+  match cs { [] => [], c :: rest => runCase(c) :: runAll(rest) }
+
+export func main() -> () ! {FS, Env} =
+  match getArgs() {
+    [input, output] =>
+      match decode(readFile(input)) {
+        Ok(j) => match asArray(j) {
+          Some(cs) => writeFile(output, encode(ja(runAll(cs)))),
+          None => writeFile(output, "[]")
+        },
+        Err(e) => writeFile(output, encode(bad(e)))
+      },
+    _ => ()
+  }
