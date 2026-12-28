@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0
+
+- A to-do list, with `sunholo/todo`: the model keeps it on longer jobs, and `/todo` shows it.
+- Questions, with `sunholo/questions`: the model can ask you to choose, and you type a number or your own words. Only where you type line
+  by line; a single command and helpers never stop to ask.
+
 ## 0.10.0
 
 - Skills, with `sunholo/skills`: the model opens a `SKILL.md` when a job matches it, and `/name what to do` uses one directly. They are

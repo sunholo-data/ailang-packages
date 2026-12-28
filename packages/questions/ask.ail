@@ -1,0 +1,123 @@
+module sunholo/questions/ask
+
+-- The model asks the person to choose. A question ends the turn, and the person's next message is the answer. So
+-- nothing waits while they think, and a question is still there after a restart. Pure.
+import std/ai (Message, ToolCall, ToolSchema)
+import std/json (Json, decode, encode, getArray, getBool, getString, ja, jint, jo, js, kv)
+import std/list (any, concat, filter, filterMap, flatMap, length as listLength, map, nth, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, replace, split, startsWith, stringToInt, trim)
+
+-- No options means the person answers in their own words. `several`: they may choose more than one.
+export type Question = { text: string, options: [string], several: bool } deriving (Eq)
+
+export pure func tool() -> ToolSchema ! {}
+ensures { result.name == "ask" }
+{
+  let words = \about. jo([kv("type", js("string")), kv("description", js(about))])
+  let question = jo([
+    kv("type", js("object")),
+    kv("properties", jo([
+      kv("question", words("One question, with what the person needs to know to decide")),
+      kv("options", jo([kv("type", js("array")), kv("items", jo([kv("type", js("string"))])), kv("maxItems", jint(9)), kv("description", js("Two or more choices, the one you recommend first, and marked so. Leave out for a question with an open answer. The person can always answer in their own words, so don't add an option for that"))])),
+      kv("several", jo([kv("type", js("boolean")), kv("description", js("The person may choose more than one"))]))
+    ])),
+    kv("required", ja([js("question")]))
+  ])
+  {
+    name: "ask",
+    description: "Ask the person to decide something. Only for a choice that is theirs and changes what you do next. Look first for what you can find out yourself; where there is a usual way, take it and say so. This ends your turn: their next message is the answer. Call it alone.",
+    parameters: encode(jo([kv("type", js("object")), kv("properties", jo([kv("questions", jo([kv("type", js("array")), kv("items", question), kv("minItems", jint(1)), kv("maxItems", jint(4))]))])), kv("required", ja([js("questions")]))]))
+  }
+}
+
+pure func line(s: string) -> string = trim(join(" ", split(s, "\n")))
+
+pure func one(j: Json, n: int) -> Result[Question, string] {
+  let text = trim(getOrElse(getString(j, "question"), ""))
+  let options = filter(\o. o != "", filterMap(\o. match o { JString(s) => Some(line(s)), _ => None }, getOrElse(getArray(j, "options"), [])))
+  if text == "" then Err("question ${show(n)} has no `question` text") else if listLength(options) == 1 || listLength(options) > 9 then Err("question ${show(n)} needs from two to nine options, or none")
+  else Ok({ text: text, options: options, several: getOrElse(getBool(j, "several"), false) })
+}
+
+pure func each(js: [Json], n: int, before: [Question]) -> Result[[Question], string] = match js {
+  [] => Ok(reverse(before)),
+  j :: rest => match one(j, n) { Err(e) => Err(e), Ok(q) => each(rest, n + 1, q :: before) }
+}
+
+-- The questions in a call's arguments, or what the model should be told is wrong with them.
+export pure func parse(arguments: string) -> Result[[Question], string] ! {}
+ensures { match result { Ok(qs) => listLength(qs) > 0 && listLength(qs) <= 4, Err(why) => why != "" } }
+= match decode(arguments) {
+  Err(_) => Err("the arguments are not valid JSON"),
+  Ok(j) => match getArray(j, "questions") {
+    None => Err("`questions` must be a list"),
+    Some(js) => if listLength(js) < 1 || listLength(js) > 4 then Err("ask from one to four questions") else each(js, 1, [])
+  }
+}
+
+pure func put() -> string = "The person sees this now. Their next message is the answer."
+
+-- What the ask tool answers. End the turn after it if `waiting` finds questions.
+export pure func take(arguments: string) -> string ! {}
+ensures { result != "" }
+= match parse(arguments) { Err(e) => "error: ${e}. Nothing was asked.", Ok(_) => put() }
+
+-- The questions that have no answer yet. Leave messages your harness wrote as the person's out of `messages`.
+-- A call that was refused or had a mistake in it asked nothing.
+export pure func waiting(messages: [Message]) -> [Question] ! {}
+ensures { listLength(messages) > 0 || listLength(result) == 0 }
+= back(reverse(messages), [])
+
+pure func back(ms: [Message], shownTo: [string]) -> [Question] = match ms {
+  [] => [],
+  m :: rest => match m.role {
+    "tool" => back(rest, if startsWith(m.content, put()) then m.tool_call_id :: shownTo else shownTo),
+    "assistant" => flatMap(\c. if c.name == "ask" && any(\id. id == c.id, shownTo) then (match parse(c.arguments) { Ok(qs) => qs, Err(_) => [] }) else [], m.tool_calls),
+    _ => []
+  }
+}
+
+pure func numbered(options: [string], n: int) -> [string] = match options { [] => [], o :: rest => "${show(n)}. ${o}" :: numbered(rest, n + 1) }
+
+-- What typed numbers can mean: one choice for each question, or some of the options of a single one.
+pure func byNumber(qs: [Question]) -> bool = listLength(qs) > 0 && not any(\q. listLength(q.options) == 0 || (q.several && listLength(qs) > 1), qs)
+
+pure func how(qs: [Question]) -> string = if not byNumber(qs) then "Answer in your own words." else match qs {
+  q :: [] => if q.several then "Type the numbers of your choices, such as 1 3, or answer in your own words." else "Type a number, or answer in your own words.",
+  _ => "Type one number for each question, such as ${join(" ", map(\_. "1", qs))}, or answer in your own words."
+}
+
+-- The questions as Markdown. The text is the model's, so clean it before it goes to a terminal.
+export pure func shown(qs: [Question]) -> string ! {}
+ensures { listLength(qs) > 0 || result == "" }
+= if listLength(qs) == 0 then "" else "${join("\n\n", map(\q. "**${line(q.text)}**${if listLength(q.options) == 0 then "" else "\n\n${join("\n", numbered(q.options, 1))}"}", qs))}\n\n*${how(qs)}*"
+
+-- Every number typed, or none if there is anything else in the line.
+pure func numbers(typed: string) -> [int] tests [("1, 3", [1, 3]), ("2", [2]), ("2 of them", []), ("", []), ("2.", [2])] {
+  let parts = filter(\w. w != "", split(replace(replace(trim(typed), ",", " "), ".", " "), " "))
+  let ns = filterMap(stringToInt, parts)
+  if listLength(ns) == listLength(parts) then ns else []
+}
+
+pure func chosen(q: Question, n: int) -> Option[string] = if n < 1 then None else nth(q.options, n - 1)
+
+pure func pairs(qs: [Question], ns: [int]) -> [string] = match (qs, ns) {
+  (q :: more, n :: rest) => match chosen(q, n) { Some(o) => "${line(q.text)} ${o}" :: pairs(more, rest), None => [] },
+  _ => []
+}
+
+-- What the person typed, as the model should read it: numbers become the options they stand for. Anything else stays as it is.
+export pure func answer(qs: [Question], typed: string) -> string ! {}
+ensures { listLength(qs) > 0 || result == typed }
+{
+  let ns = numbers(typed)
+  if not byNumber(qs) || listLength(ns) == 0 then typed else match qs {
+    q :: [] => {
+      let picks = filterMap(\n. chosen(q, n), ns)
+      if listLength(picks) == listLength(ns) && (q.several || listLength(ns) == 1) then join("\n", picks) else typed
+    },
+    _ => if listLength(ns) == listLength(qs) && listLength(pairs(qs, ns)) == listLength(qs) then join("\n", pairs(qs, ns)) else typed
+  }
+}

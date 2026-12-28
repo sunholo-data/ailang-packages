@@ -9,7 +9,7 @@ import std/env (getArgs, getEnvOr, getPid)
 import std/fs (readFileResult, writeFileResult)
 import std/io (println, print, flush, readLineOpt, exit)
 import std/json (Json, decode, getString)
-import std/list (map, forEachE, foldlE, drop, dropWhile, last, length as listLength)
+import std/list (map, forEachE, foldlE, drop, dropWhile, filter, last, length as listLength)
 import std/option (Option, Some, None, getOrElse)
 import std/process (exec)
 import std/result (Result, Ok, Err)
@@ -19,7 +19,7 @@ import pkg/sunholo/coding_tools/calls (Action, Write, Edit, EditLines, decodeAct
 import pkg/sunholo/coding_tools/check (noCheck)
 import pkg/sunholo/coding_tools/run (modelKeys, run)
 import pkg/sunholo/coding_tools/text (clip)
-import pkg/sunholo/compaction/log (Entry, Said, Counted, fromHarness, message, toolResult, sent, leftOut)
+import pkg/sunholo/compaction/log (Entry, Said, Counted, fromHarness, isPerson, message, messages, toolResult, sent, leftOut)
 import pkg/sunholo/compaction/room (Why, Full, Refused, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, recallTool, tooLong)
 import pkg/sunholo/anthropic_messages/client as Claude
 import pkg/sunholo/anthropic_messages/wire (Text as ClaudeText)
@@ -35,6 +35,8 @@ import pkg/sunholo/openai_responses/client as OpenAI
 import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
 import pkg/sunholo/sessions/file (Session, stepsBy)
 import pkg/sunholo/sessions/store as Store (add, folder, keepStep, latest, useModel)
+import pkg/sunholo/questions/ask as Ask (Question, shown, take, tool, waiting)
+import pkg/sunholo/todo/list as Todo (current, take, tool)
 import pkg/sunholo/skills/file as Skills (Skill, catalog)
 import pkg/sunholo/skills/folder as SkillFolder (asked, find)
 import pkg/sunholo/subagents/pool (runAll)
@@ -45,7 +47,7 @@ import pkg/sunholo/undo/journal (Report, news as undoNews, rows as undoRows)
 import pkg/sunholo/undo/store as Undo (Place, saving, undo, redo)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill] }
+type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool }
 type Chat = { log: [Entry], native: [Native], saved: int, exts: [Extension] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -90,6 +92,8 @@ ensures { listLength(result) > 0 }
 func use(s: Setup, c: ToolCall, log: [Entry]) -> string ! {IO, FS, Process} = match c.name {
   "recall" => recall(log, c.arguments),
   "skill" => SkillFolder.open(s.skills, c.arguments),
+  "todo" => Todo.take(c.arguments),
+  "ask" => Ask.take(c.arguments),
   _ => {
     let action = decodeAction(c.name, c.arguments)
     let done = saving(s.undo, fileOf(action), \_. run(action, { edit: "text", seen: "", hidden: modelKeys() }, noCheck))
@@ -184,7 +188,7 @@ func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Strea
   let (made, _) = room(s, chat0, Full)
   let chat = save(s, made)
   Memory.delete("reply")
-  let offered = withBuiltIns(tools() ++ (if s.command == "" then [] else [helperTool(rules())]) ++ (if s.skills == [] then [] else [Skills.tool()]) ++ (if leftOut(chat.log) then [recallTool()] else []), chat.exts)
+  let offered = withBuiltIns(tools() ++ (if s.command == "" then [] else [helperTool(rules()), Todo.tool()]) ++ (if s.asks then [Ask.tool()] else []) ++ (if s.skills == [] then [] else [Skills.tool()]) ++ (if leftOut(chat.log) then [recallTool()] else []), chat.exts)
   match think(s, sent(chat.log), chat.native, offered) {
     Err(t) => {
       println(t.why)
@@ -196,28 +200,45 @@ func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Strea
       let heard = say(say(chat, Counted(r.tokensIn + r.tokensOut)), Said({ message("assistant", r.content) | tool_calls: r.calls }))
       match r.calls {
         [] => if onlyNotes(heard.log) then answer(s, say(heard, goOn()), steps - 1) else save(s, heard),
-        first :: _ => { keep(s, { call: first.id, items: r.native }); answer(s, foldlE(\c call. called(s, c, call), { heard | native: { call: first.id, items: r.native } :: chat.native }, r.calls), steps - 1) }
+        first :: _ => { keep(s, { call: first.id, items: r.native }); goOnOrAsk(s, foldlE(\c call. called(s, c, call), { heard | native: { call: first.id, items: r.native } :: chat.native }, r.calls), steps - 1) }
       }
     }
   }
 }
 
+-- A question ends the turn: the next line answers it.
+func goOnOrAsk(s: Setup, chat: Chat, steps: int) -> Chat ! {IO, FS, Process, Stream, SharedMem} = match unanswered(chat) {
+  [] => answer(s, chat, steps),
+  qs => {
+    showQuestions(qs)
+    save(s, chat)
+  }
+}
+
+pure func unanswered(chat: Chat) -> [Question] = waiting(filter(\m. m.role != "user" || isPerson(m), messages(chat.log)))
+
+func showQuestions(qs: [Question]) -> () ! {IO} = forEachE(println, whole(standard(), Ask.shown(qs), columns()))
+
 pure func lastWords(c: Chat) -> string = match last(sent(c.log)) { Some(m) => if m.role == "assistant" then m.content else "It ended without an answer.", None => "" }
 
--- One line from the person: /undo, /redo, a /skill with what to do, or a message for the model.
+-- One line from the person: /undo, /redo, /todo, a /skill with what to do, or a message for the model.
 func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Process, Stream, SharedMem} = match trim(line) {
   "/undo" => turnedBack(s, chat, undo(s.undo)),
   "/redo" => turnedBack(s, chat, redo(s.undo)),
+  "/todo" => {
+    forEachE(\r. println(plain(r)), Todo.rows(current(messages(chat.log))))
+    chat
+  },
   _ => {
     let _ = Undo.begin(s.undo, line)
-    let meant = match commandOf(line) { Some((name, words)) => SkillFolder.asked(s.skills, name, words), None => None }
-    match meant {
+    let called = match commandOf(line) { Some((name, words)) => SkillFolder.asked(s.skills, name, words), None => None }
+    match called {
       Some(Err(e)) => {
         println(e)
         chat
       },
       Some(Ok(prompt)) => answer(s, say(chat, Said(message("user", prompt))), 50),
-      None => answer(s, say(chat, Said(message("user", line))), 50)
+      None => answer(s, say(chat, Said(message("user", Ask.answer(unanswered(chat), line)))), 50)
     }
   }
 }
@@ -269,7 +290,7 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
   Err(e) => Err(e),
   Ok(key) => if stringToInt(getEnvOr("HARNESS_CONTEXT", "1")) == None || startsWith(getEnvOr("HARNESS_CONTEXT", "1"), "-") then Err("HARNESS_CONTEXT must be a number of tokens") else Ok({
     url: if isClaude(c.model) then "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1" else getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-    key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "",
+    key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "", asks: false,
     host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", hidden: modelKeys(), hooks: [onCall(), onResult()] },
     undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },
     -- Your own first, so a project can't put another in place of one of them.
@@ -299,7 +320,7 @@ func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, 
     Ok((chat0, path)) => {
       let s = { s0 | session: path, undo: { s0.undo | dir: "${path}.undo" } }
       let (chat, _) = renew(s, chat0)
-      if o.words == [] then talk(s, chat) else { let _ = respond(s, chat, asked); () }
+      if o.words == [] then { showQuestions(unanswered(chat)); talk({ s | asks: true }, chat) } else { let _ = respond(s, chat, asked); () }
     }
   }
 }
