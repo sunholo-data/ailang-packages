@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.3.2
+
+Fix (stapledons-godot R3-LOOP-LAB §1.3).
+
+- `seti.leakagePresenceRow`: Remnant, Transcended and Ecocide are 0 (were 0.001, 0.005, 0.0005,
+  carried from `likelihoodRow`). Leakage is technology in use; the game's truth draws it only for
+  a Technological world. With a prior rich in Transcended worlds (the stapledon dial: 0.018
+  Transcended against 1.3e-5 Technological) 0.3.1 read a confirmed signal as 77 % Transcended and
+  11 % Technological; 0.3.2 reads it as Technological. `beaconPresenceRow` is unchanged (a beacon
+  may outlive its builders).
+
+## 0.3.1
+
+Fix (stapledons-godot R3-LOOP-LAB §1.3, the loop kernel's confirmation looks).
+
+- `belief`: a narrowband miss is weighed against the reference search's own threshold, S/N 10
+  (new `seti.searchThresholdSnr`, Price et al. 2020), not the hint (SNR 5). With 2.5e11 trials a
+  hint is inside the search's noise (OB-152), so a search cannot use it as its threshold, and a
+  caller that records hits at 10 must weigh misses at 10. A candidate not seen again where the
+  re-look would have reached SNR 10 now halves (OB-165: 0.05454 from a 1 in 24,000 prior; 0.3.0
+  gave 3.307e-8); where it would have reached 20 it falls to 8.792e-25 (new OB-167). OB-166 is
+  now a miss at reachable SNR 5 against 10 (0.9999997). Detections are weighed as in 0.3.0.
+- `belief.observationLikelihood`: a narrowband miss's P(look | there) was Q(thr - y), the chance
+  of a detection; it is now Q(y - thr), the chance of a miss. `posterior` was not affected (it
+  reads `seti.lookTerm`, which had it right).
+
+## 0.3.0
+
+Breaking (minor bump on 0.x; stapledons-godot R3-LOOP-LAB, "hearing and believing", ledger
+D-187: the loop's physics follows the literature). Two new modules, and `posterior` weighs the
+two narrowband radio signals differently: the same observations of `Beacon` or `Leakage` now give
+different beliefs. Nothing is removed; every other signal is weighed exactly as before.
+
+- `ladder` (new): stapledons-design `physics/observation.md` §2.12, rows OB-119..OB-150. How long
+  a transmitter's beam stays on a receiver and how often it returns: `gainFromDb`,
+  `apertureGain`, `eirpOfW`, `beamFraction` (f_b = P/EIRP), `rotationRadS`, `dwellUntrackedS`,
+  `dwellTrackedS`, `longestTrackS`, `onSignalS` (t_on = eta_tx min(dwell, track)), `codedReachM`
+  (a coded transmission's reach), `bandSkyShare`, `litShare` (f_tx f_b / f_sky),
+  `expectedCrossings` (p T / t_on), `meanWaitS`, `beaconDwellOverRevisit` and `beaconRevisitS`
+  (Benford et al. 2010, Eq. 6); and the registry's reference radar (Arecibo 1997-2020):
+  `typicalRadarOnS()` (217.6 s on signal for a tracked asteroid, OB-127) and
+  `areciboRandomLitShare()` (OB-150 per 30 days: 6.795e-6 crossings).
+- `seti` (new): what a narrowband detection is worth. `gaussTail` and `logGaussTail` (the unit
+  normal's tail, log form, Numerical Recipes erfcc); `searchTrials` (channels x drift steps);
+  `thermalFalseAlarm` (1 - exp(-N Q(x))); `falseAlarm` (noise or a false signal of interest);
+  `detectionProb`; the reference search, Breakthrough Listen's GBT L band (`referenceTrials`,
+  2.469e11); `soiRatePerLook` = 1 / 2,769, the one false signal of interest (blc1, Sheikh et
+  al. 2021) in Breakthrough Listen's nearby-star target observations (Enriquez et al. 2017,
+  Price et al. 2020, Smith et al. 2021); `referenceWindowFraction` = 4 kHz / 800 MHz, the blc1
+  re-observation window; `leakagePresenceRow` and `beaconPresenceRow` (0 for every world without
+  technology: nothing natural is that narrow, Tarter 2001); `narrowbandLogLr` and `presenceMix`.
+  Check values: proposed rows OB-151..OB-166 (stapledons-design PR).
+- `belief`: `posterior`, `observationLikelihood` and `pLifeCeiling` read `Beacon` and `Leakage`
+  through `seti` and the new `presence(signal, host, state)` instead of `confidence` and its 0.999
+  cap. A first detection at SNR 10 is worth a likelihood ratio of 2,769 (the interference rate);
+  a hint (SNR 5) is worth nothing (noise crosses SNR 5 somewhere in the search); a confirmation in
+  the first one's window is worth 1.5e12, so minds go from 1 in 24,000 to 0.10 on a candidate and
+  to 1 - 1.6e-8 on a confirmed signal; a candidate not seen again where it would have been falls
+  below its prior. New exports `isNarrowband` and `presence`. `likelihood` and `likelihoodRow`
+  keep their 0.2 values for both signals (the contract holds), and `lifeOddsGainBound` still
+  reports the table's ratio for them, which `posterior` no longer obeys (no sterile world shows a
+  narrowband signal, so there is no finite bound).
+- Tests: `ladder_test.ail` (OB-119..OB-150), `seti_test.ail` (OB-151..OB-166, the tail against
+  its known values, order independence, no underflow, a prior with no technology stays without);
+  `belief_test.ail`'s cap and underflow cases moved from Leakage and Beacon to NightLights and
+  IndustrialGas.
+
 ## 0.2.2
 
 Fix: builds on AILANG 1.0. 0.2.1 depended on `sunholo/relativity` 0.14.0, which

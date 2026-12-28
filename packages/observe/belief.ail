@@ -28,11 +28,21 @@
 --
 -- The states and their order are sunholo/worlds history.PlanetState's. This
 -- package does not depend on sunholo/worlds: map by stateIndex.
+--
+-- From 0.3.0 the two narrowband radio signals, Beacon and Leakage, are not
+-- weighed by the confidence curve and its cap. Nothing natural makes a
+-- narrowband signal, so their looks are weighed by what makes a false one:
+-- noise over the search's trials and interference that passes the ON-OFF
+-- cadence, at the rates Breakthrough Listen measured, and a second detection
+-- must also fall in the first one's frequency window (seti.ail). A world
+-- without technology shows neither (presence 0). See seti.ail for the sources.
 
 module sunholo/observe/belief
 
 import std/math (pow, exp, log)
 import std/list (length)
+import ./seti (Look, lookTerm, presenceMix, leakagePresenceRow, beaconPresenceRow, referenceTrials, soiRatePerLook,
+  referenceWindowFraction, falseAlarm, gaussTail, searchThresholdSnr)
 
 pure func nthFloat(xs: [float], idx: int, fallback: float) -> float =
   match xs {
@@ -183,6 +193,8 @@ export pure func likelihoodRow(signal: Signal, host: HostClass) -> [float]
     -- beacon running (0.01). Natural worlds: 1e-4, for interference and
     -- unexplained narrowband events.
     Beacon => [0.0001, 0.0001, 0.0001, 0.0001, 0.05, 0.01, 0.02, 0.0005],
+    -- Beacon and Leakage: from 0.3.0 `posterior` reads these two through
+    -- `presence` (seti.ail), not this table; the rows stay for `likelihood`.
     -- S&I §4.3 row 2 and observation.md "what the rows say": the link budget
     -- does not hide a radar, "its narrow, brief beam does, and the likelihood
     -- model carries that chance". 0.10 is the chance a technological world's
@@ -219,9 +231,37 @@ export pure func likelihood(signal: Signal, host: HostClass, state: State) -> fl
   if p > 0.0 && p < 1.0 then p else 0.5
 }
 
+-- ---------- narrowband radio (from 0.3.0; seti.ail) ----------
+
+-- Beacon and Leakage: narrower than anything natural makes.
+export pure func isNarrowband(signal: Signal) -> bool = signal == Beacon || signal == Leakage
+
+-- The chance that a world in `state` has a narrowband transmitter of this
+-- kind on and towards the observer: seti's presence rows. 0 for a world
+-- without technology (Tarter 2001); 1 for leakage on a technological world.
+-- For any other signal, `likelihood`.
+export pure func presence(signal: Signal, host: HostClass, state: State) -> float =
+  if signal == Leakage then nthFloat(leakagePresenceRow(), stateIndex(state), 0.0)
+  else if signal == Beacon then nthFloat(beaconPresenceRow(), stateIndex(state), 0.0)
+  else likelihood(signal, host, state)
+
+-- The row a posterior reads for a signal: the presence row for a narrowband
+-- signal, likelihoodRow otherwise.
+pure func rowFor(signal: Signal, host: HostClass) -> [float] =
+  if signal == Leakage then leakagePresenceRow() else if signal == Beacon then beaconPresenceRow() else likelihoodRow(signal, host)
+
+-- What one narrowband look adds to the log-likelihood ratio (seti.lookTerm with
+-- the reference search, the measured interference rate, the blc1 window and
+-- the search's own threshold, SNR 10, seti.searchThresholdSnr; 0.3.0 used the
+-- hint, SNR 5, which the search's trials put inside the noise). A group adds
+-- back one ln w (see `group`).
+pure func narrowTerm(o: Observation) -> float =
+  lookTerm({ detected: o.detected, snr: o.snr }, referenceTrials(), soiRatePerLook(), referenceWindowFraction(), searchThresholdSnr())
+
 -- ---------- how far an observation is trusted (design values) ----------
 
--- No single observation is trusted beyond this weight. It keeps every
+-- No single observation is trusted beyond this weight (every signal but
+-- Beacon and Leakage; see seti.ail for those). It keeps every
 -- likelihood above 0, so contradicting observations cannot rule out every
 -- state at once.
 export pure func confidenceCap() -> float = 0.999
@@ -251,12 +291,26 @@ pure func givenAbsent(o: Observation) -> float {
 }
 
 -- The likelihood of one observation on its own, for a world in `state`:
--- p x P(look | there) + (1 - p) x P(look | not there).
+-- p x P(look | there) + (1 - p) x P(look | not there). For a narrowband
+-- signal p is `presence`, a detection is certain if a transmitter is there
+-- and has the false-alarm chance if not, and a miss has the chance that a
+-- look at that SNR misses, against the same with no signal (clamped into
+-- (0, 1) for the contract).
 export pure func observationLikelihood(o: Observation, host: HostClass, state: State) -> float
   ensures { result > 0.0, result < 1.0 }
 {
-  let p = likelihood(o.signal, host, state);
-  p * givenThere(o) + (1.0 - p) * givenAbsent(o)
+  if isNarrowband(o.signal) then {
+    let p = presence(o.signal, host, state);
+    let thr = searchThresholdSnr();
+    let there = if o.detected then 1.0 else gaussTail((if o.snr > 0.0 then o.snr else 0.0) - thr);
+    let absent = if o.detected then falseAlarm(o.snr, referenceTrials(), soiRatePerLook()) else gaussTail(0.0 - thr);
+    let l = p * there + (1.0 - p) * absent;
+    if l <= 0.0 then 0.000000000000001 else if l >= 1.0 then 0.999999999999999 else l
+  }
+  else {
+    let p = likelihood(o.signal, host, state);
+    p * givenThere(o) + (1.0 - p) * givenAbsent(o)
+  }
 }
 
 -- ---------- canonical order ----------
@@ -291,7 +345,10 @@ pure func sortObs(obs: [Observation], acc: [Observation]) -> [Observation] =
 -- What one look adds to the log-odds that the signal is there:
 -- +ln((1 + c)/(1 - c)) for a detection, the negative for a non-detection,
 -- 0 at SNR 0. At the cap it is ln 1999 = 7.6.
-pure func logOdds(o: Observation) -> float {
+pure func logOdds(o: Observation) -> float =
+  if isNarrowband(o.signal) then narrowTerm(o) else capLogOdds(o)
+
+pure func capLogOdds(o: Observation) -> float {
   let c = confidence(o.snr);
   let l = log((1.0 + c) / (1.0 - c));
   if o.detected then l else 0.0 - l
@@ -311,22 +368,31 @@ pure func logOdds(o: Observation) -> float {
 pure func evidence(sorted: [Observation], host: HostClass, state: State) -> float =
   match sorted {
     [] => 1.0,
-    o :: rest => group(rest, host, state, o.signal, logOdds(o), 1.0)
+    o :: rest => group(rest, host, state, o.signal, logOdds(o), dets(o), 1.0)
   }
 
-pure func group(obs: [Observation], host: HostClass, state: State, cur: Signal, lr: float, acc: float) -> float =
+pure func dets(o: Observation) -> int = if o.detected then 1 else 0
+
+-- dn counts the group's detections: a narrowband group's first detection
+-- pays no window (seti.narrowbandLogLr), so one ln w is added back.
+pure func group(obs: [Observation], host: HostClass, state: State, cur: Signal, lr: float, dn: int, acc: float) -> float =
   match obs {
-    [] => acc * mix(cur, host, state, lr),
+    [] => acc * mix(cur, host, state, closeGroup(cur, lr, dn)),
     o :: rest =>
-      if o.signal == cur then group(rest, host, state, cur, lr + logOdds(o), acc)
-      else group(rest, host, state, o.signal, logOdds(o), acc * mix(cur, host, state, lr))
+      if o.signal == cur then group(rest, host, state, cur, lr + logOdds(o), dn + dets(o), acc)
+      else group(rest, host, state, o.signal, logOdds(o), dets(o), acc * mix(cur, host, state, closeGroup(cur, lr, dn)))
   }
+
+pure func closeGroup(signal: Signal, lr: float, dn: int) -> float =
+  if isNarrowband(signal) && dn >= 1 then lr + log(referenceWindowFraction()) else lr
 
 -- p x there + (1 - p) x absent, with the larger of the two scaled to 1.
-pure func mix(signal: Signal, host: HostClass, state: State, lr: float) -> float {
-  let p = likelihood(signal, host, state);
-  if lr >= 0.0 then p + (1.0 - p) * exp(0.0 - lr) else p * exp(lr) + (1.0 - p)
-}
+pure func mix(signal: Signal, host: HostClass, state: State, lr: float) -> float =
+  if isNarrowband(signal) then presenceMix(presence(signal, host, state), lr)
+  else {
+    let p = likelihood(signal, host, state);
+    if lr >= 0.0 then p + (1.0 - p) * exp(0.0 - lr) else p * exp(lr) + (1.0 - p)
+  }
 
 -- ---------- beliefs ----------
 
@@ -437,6 +503,11 @@ pure func maxLiving(row: [float], i: int, best: float) -> float =
     p :: rest => maxLiving(rest, i + 1, if i >= 1 && i <= 6 && p > best then p else best)
   }
 
+-- For the table's signals other than Beacon and Leakage. A narrowband
+-- signal has no such bound from 0.3.0: no sterile world shows one (presence
+-- 0), so repeated, confirmed detections raise the odds without limit; for
+-- them this function still reports the 0.2 table's ratio.
+--
 -- The most that looks at one signal can multiply the odds of life against a
 -- sterile world, at any SNR and for any number of looks: the largest
 -- likelihood among the living states over the sterile one (at least 1). It
@@ -463,12 +534,14 @@ pure func weighCertain(prior: [float], row: [float], there: bool) -> [float] =
   }
 
 pure func pLifeCertain(prior: [float], signal: Signal, host: HostClass, there: bool) -> float {
-  let w = weighCertain(prior, likelihoodRow(signal, host), there);
-  pLife(scale(w, sumOf(w)))
+  let w = weighCertain(prior, rowFor(signal, host), there);
+  let t = sumOf(w);
+  if t > 0.0 then pLife(scale(w, t)) else 0.0
 }
 
 -- The ceiling on P(life) after any looks at one signal alone, for this
--- prior: the largest of P(life) under the prior, with the signal known to be
+-- prior (for a narrowband signal, from its presence row; a certainty the
+-- prior cannot hold counts as 0): the largest of P(life) under the prior, with the signal known to be
 -- there, and with it known not to be. Every posterior from looks at that one
 -- signal lies between the prior and one of those two, whatever the SNR and
 -- however many looks. For O2 alone around an M dwarf this is the stated
