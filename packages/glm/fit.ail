@@ -3,12 +3,10 @@
 module sunholo/glm/fit
 
 import std/array (axpy, dot, fromList, get as arrGet, length as arrLen, make as arrMake, matmul as bulkMatmul, matvec as bulkMatvec, mul, set as arrSet, slice, sub)
-import std/math (absFloat, exp, intToFloat, isFinite, lgamma, log, sqrt, PI)
+import std/math (absFloat, erfc, exp, floor, hypot, intToFloat, isFinite, lgamma, log, log1p, pow, sqrt, PI)
 import std/result (Err, Ok, Result)
 import pkg/sunholo/ndarray/matrix (Matrix, isValidMatrix, matmul, matvec, transpose)
 import pkg/sunholo/linalg/decomp (inv, leastSquares, solve)
-import pkg/sunholo/special_math/gamma (incBeta)
-import pkg/sunholo/special_math/normal (normalCdf)
 import ./types (
   Binomial, Gaussian, GlmError, GlmFamily, GlmSummary, InvalidHyperparam, NotConverged,
   Poisson, ShapeError, SingularDesign,
@@ -57,16 +55,116 @@ pure func sumSqDiffLoop(a: Array[float], c: float, i: int, n: int, acc: float) -
     sumSqDiffLoop(a, c, i + 1, n, acc + d * d)
   }
 
+-- ---------------------------------------------------------------------------
+-- Two-sided p-values
+--
+-- With a = df/2 and x = df / (df + t^2), P(|T| >= |t|) = I_x(a, 1/2)
+-- (Abramowitz & Stegun 26.7.1). Nothing below subtracts from 1, so small
+-- p-values keep their digits. Equation numbers are from the NIST DLMF.
+--
+-- 1. I_x(a, b) = I_x(a+1, b) + x^a (1-x)^b / (a B(a, b))   (8.17.20)
+--    repeated: a sum of positive terms with ratio x (a+1/2) / (a+1). It ends
+--    when the terms stop counting, or when step 2 can supply what is left.
+-- 2. For a >= 20 and xi = -ln x <= 1/2, the large-a expansion. Put u = e^(-s) in
+--    B_x(a, 1/2) (8.17.1), let w = a - 1/4 and expand (s / (2 sinh(s/2)))^(1/2)
+--    in powers of s (24.16.1, order 1/2 at 1/4). Integrating term by term (8.2.2)
+--    leaves incomplete gamma functions; at x = 1 the same series is 5.11.14, so
+--      I_x(a, 1/2) ~ sum_j H_j w^(-2j) Q(2j+1/2, w xi) / sum_j H_j w^(-2j)
+--    with H_j = H_j(0, 1/2) of 5.11.18. 8.18.3 is the general form of this
+--    expansion. Q(1/2, y) = erfc(sqrt y) (8.4.6), and
+--    Q(s+1, y) = Q(s, y) + y^s e^(-y) / Gamma(s+1) (8.8.6).
+-- ---------------------------------------------------------------------------
+
+-- H_j(0, 1/2) for j = 1..7: exact fractions from 5.11.18; j = 1, 2 are 5.11.16.
+pure func ratioCoefs() -> [float] =
+  [0.0 - 1.0 / 64.0,
+   21.0 / 8192.0,
+   0.0 - 671.0 / 524288.0,
+   180323.0 / 134217728.0,
+   0.0 - 20898423.0 / 8589934592.0,
+   7426362705.0 / 1099511627776.0,
+   0.0 - 1874409467055.0 / 70368744177664.0]
+
+-- sum over j >= 0 of H_j w^(-2j); `wp` is w^(-2j) for the head of `hs`.
+pure func ratioSumLoop(hs: [float], iw2: float, wp: float, acc: float) -> float =
+  match hs {
+    [] => acc,
+    h :: rest => ratioSumLoop(rest, iw2, wp * iw2, acc + h * wp)
+  }
+
+pure func ratioSum(w: float) -> float = {
+  let iw2 = 1.0 / (w * w)
+  ratioSumLoop(ratioCoefs(), iw2, iw2, 1.0)
+}
+
+-- sum over j >= 1 of H_j w^(-2j) (Q(2j+1/2, y) - Q(1/2, y)). `term` is
+-- y^s e^(-y) / Gamma(s+1) and `gap` the sum of such terms below s.
+pure func tailCorrectionLoop(hs: [float], y: float, iw2: float, wp: float, s: float, term: float, gap: float, acc: float) -> float =
+  match hs {
+    [] => acc,
+    h :: rest => {
+      let term2 = term * y / (s + 1.0)
+      let gap2 = gap + term + term2
+      tailCorrectionLoop(rest, y, iw2, wp * iw2, s + 2.0, term2 * y / (s + 2.0), gap2, acc + h * wp * gap2)
+    }
+  }
+
+-- I_x(a, 1/2) for a >= 20 and xi = -ln x <= 1/2.
+pure func largeDfTail(a: float, xi: float) -> float = {
+  let w = a - 0.25
+  let y = w * xi
+  let iw2 = 1.0 / (w * w)
+  let term = 2.0 * sqrt(y / PI()) * exp(0.0 - y)
+  erfc(sqrt(y)) + tailCorrectionLoop(ratioCoefs(), y, iw2, iw2, 0.5, term, 0.0, 0.0) / ratioSum(w)
+}
+
+-- 1 / (a B(a, 1/2)) for a < 20, up from 2/pi at a = 1/2 or 1/2 at a = 1 (8.17.3, 5.5.1).
+pure func invABetaLoop(k: float, a: float, c: float) -> float =
+  if k >= a then c
+  else invABetaLoop(k + 1.0, a, c * (k + 0.5) / (k + 1.0))
+
+pure func invABeta(a: float, oddDf: bool) -> float =
+  if a >= 20.0 then sqrt((a - 0.25) / PI()) / (a * ratioSum(a - 0.25))
+  else if oddDf then invABetaLoop(0.5, a, 2.0 / PI())
+  else invABetaLoop(1.0, a, 0.5)
+
+-- What is left of the sum in step 1 from `a` on, divided by its first term. The
+-- caller multiplies by that term last: near the smallest floats a running
+-- product would round back up to itself and the loop would never end.
+pure func tailSeriesLoop(a: float, x: float, term: float, acc: float) -> float =
+  if term <= 1e-17 * acc then acc
+  else tailSeriesLoop(a + 1.0, x, term * x * (a + 0.5) / (a + 1.0), acc + term)
+
+-- Step 1 from `a` up to 20, then step 2 (xi <= 1/2).
+pure func climbLoop(a: float, x: float, xi: float, term: float, acc: float) -> float =
+  if a >= 20.0 then acc + largeDfTail(a, xi)
+  else climbLoop(a + 1.0, x, xi, term * x * (a + 0.5) / (a + 1.0), acc + term)
+
+-- P(|T| >= |tStat|) for a whole number of degrees of freedom.
 pure func studentTwoSidedP(tStat: float, df: float) -> float =
   if df <= 0.0 || !isFinite(tStat) then 1.0
-  else incBeta(df * 0.5, 0.5, df / (df + tStat * tStat))
+  else {
+    let t = absFloat(tStat)
+    let a = df * 0.5
+    let q = t * t / df
+    let xi = log1p(q)
+    let p =
+      if xi <= 0.5 && a >= 20.0 then largeDfTail(a, xi)
+      else {
+        -- sqrt(x) and sqrt(1-x) this way survive an overflow of t^2.
+        let root = sqrt(df)
+        let r = hypot(root, t)
+        let term = invABeta(a, floor(a) != a) * pow(root / r, df) * (t / r)
+        let x = 1.0 / (1.0 + q)
+        if xi > 0.5 then term * tailSeriesLoop(a, x, 1.0, 0.0) else climbLoop(a, x, xi, term, 0.0)
+      }
+    if p > 1.0 then 1.0 else p
+  }
 
+-- P(|Z| >= |zStat|) = erfc(|zStat| / sqrt 2) for a standard normal Z (7.2.2).
 pure func normalTwoSidedP(zStat: float) -> float =
   if !isFinite(zStat) then 1.0
-  else {
-    let p = 2.0 * (1.0 - normalCdf(absFloat(zStat)))
-    if p < 0.0 then 0.0 else if p > 1.0 then 1.0 else p
-  }
+  else erfc(absFloat(zStat) / sqrt(2.0))
 
 pure func diagSeLoop(cov: Array[float], p: int, scale: float, i: int, acc: [float]) -> [float] =
   if i < 0 then acc
