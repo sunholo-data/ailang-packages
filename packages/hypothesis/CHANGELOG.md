@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Uses `sunholo/prng` 0.1.1, `sunholo/stats_desc` 0.1.1.
+- No behaviour change.
+
 ## 0.2.0
 
 - The Kolmogorov distribution behind `ksTestTwoSample` is now a port of the Cephes Math Library as kept in SciPy 1.18.1 (BSD-3-Clause), in the new module `sunholo/hypothesis/kolmogorov`.
