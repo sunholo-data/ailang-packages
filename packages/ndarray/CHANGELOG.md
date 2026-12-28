@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- `dot`, `matvec`, `matmul`, `add`, `sub`, `mulElem` and `scale` use the bulk `std/array` operations and run much faster. Results are bit-for-bit the same, and so are the error cases.
+- Requires AILANG >= 1.7.0 (`std/array.{matvec, matmul}`).
+
 ## 0.1.0
 
 Initial release of `sunholo/ndarray`:
