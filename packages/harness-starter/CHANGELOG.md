@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.0
+
+- Needs AILANG 1.7.0. With the new versions of the packages for OpenAI, Claude, MCP servers and helpers, which keep their state in the
+  event loop. What helpers do is shown at once, and no `.harness-helpers` file is made.
+
 ## 0.14.0
 
 - `/rewind` lists your messages, and `/rewind N` goes back to before one of them, in a new session, with the file changes made since taken

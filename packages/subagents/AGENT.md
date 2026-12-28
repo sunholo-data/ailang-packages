@@ -6,7 +6,7 @@ Gives a harness helpers: the model calls one tool, several agents work at once, 
 
 - `sunholo/subagents/task` (pure): `tool(rules)`, `parse(arguments, rules)`, `brief(task)`, `report(outcomes)`, and the types
   `Task`, `Rules`, `Outcome`.
-- `sunholo/subagents/pool`: `runAll(jobs, atOnce, inbox, heard)` and the types `Job`, `Ended`. Effects: `FS`, `Process`, `Stream`, and those
+- `sunholo/subagents/pool`: `runAll(jobs, atOnce, heard)` and the types `Job`, `Ended`. Effects: `Process`, `Stream`, and those
   of `heard`.
 
 ## Use
@@ -21,7 +21,7 @@ pure func rules() -> Rules = { most: 4, models: [] }
 match parse(call.arguments, rules()) {
   Err(e) => "error: ${e}",
   Ok(ts) => {
-    let done = runAll(map(\t. { name: t.name, command: "my-agent", arguments: [brief(t)] }, ts), 4, "/tmp/my-run.inbox", \name line. println("${name}: ${line}"))
+    let done = runAll(map(\t. { name: t.name, command: "my-agent", arguments: [brief(t)] }, ts), 4, \name line. println("${name}: ${line}"))
     report(map(\e. { name: e.name, failed: e.code != 0, answer: join("\n", e.lines) }, done))
   }
 }
@@ -32,7 +32,6 @@ Run with `--caps IO,FS,Process,Stream`. If your program calls no model itself, a
 ## Rules
 
 - **Don't offer `task` to helpers**, or they can start helpers of their own, and the cost multiplies.
-- **`inbox`** is a file path that `runAll` creates and removes. No other run may use it at the same time.
 - **Name what each helper writes**, such as its session file, before you start them. Helpers that start together and name
   files by the clock pick the same name.
 - **Files:** helpers share the folder. The tool tells the model never to give two of them the same file; nothing enforces it.
