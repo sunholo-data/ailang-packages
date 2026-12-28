@@ -44,7 +44,7 @@ This package builds on the work of others, and we are grateful to them. It is no
 
 | Project | Relationship | What | Authors | Licence |
 |---|---|---|---|---|
-| [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) 4.0.1 | interface modelled on | Choice of metrics and normalised scores | Max Bachmann | [MIT](https://github.com/rapidfuzz/RapidFuzz/blob/v4.0.1/LICENSE) |
+| [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) 4.0.1 | ported from | Jaro similarity (jaro.ail); choice of metrics and normalised scores | Max Bachmann | [MIT](https://github.com/rapidfuzz/RapidFuzz/blob/v4.0.1/LICENSE) |
 | [stringdist (R)](https://cran.r-project.org/package=stringdist) 0.9.17 | interface modelled on | Choice of metrics and normalised scores | Mark van der Loo | [GPL-3.0-only](https://cran.r-project.org/package=stringdist) |
 
 Publications and standards:
@@ -55,10 +55,40 @@ Publications and standards:
 - Wagner, R. A. and Fischer, M. J. (1974). The String-to-String Correction Problem. Journal of the ACM 21(1), 168-173. <https://doi.org/10.1145/321796.321811> — Edit-distance table.
 - Dice, L. R. (1945). Measures of the Amount of Ecologic Association Between Species. Ecology 26(3), 297-302. <https://doi.org/10.2307/1932409> — Dice coefficient.
 
-The review of sources for the Jaro function is not finished, so this list may be incomplete.
+Expected values in the tests: formulas the writing agent coded itself in plain Python; for Jaro, RapidFuzz 4.0.1.
 
-Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs.
-
-AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+AI agents wrote this code. The Jaro function was written from the RapidFuzz source. For the rest, the saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 
 `CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/text-metrics) holds the same list for programs.
+
+## Third-party notices
+
+The package as a whole is under Apache-2.0; `jaro.ail` is a port of `Jaro_py.py` from RapidFuzz 4.0.1, under the licence below.
+
+### RapidFuzz
+
+```text
+Copyright (C) 2022 Max Bachmann (Jaro_py.py)
+
+Copyright © 2020-present Max Bachmann
+Copyright © 2011 Adam Cohen
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```

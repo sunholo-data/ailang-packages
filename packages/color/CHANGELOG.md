@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
+- **`plasma` and `cividis` return different colours.** The old stops were approximate. They now come from the
+  published tables at the same evenly spaced positions as `viridis`, which was already right.
+- `cividis` follows the table in Matplotlib 3.11.2, which differs a little from the authors' own files.
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.
 - The statement "clean-room, zero copied code" is replaced by what the records show.
 - Where notes below say "oracle", the expected values come from: Python 3.14.5 `colorsys` for HSL; for Lab and WCAG, formulas the writing agent coded itself in plain Python, not the credited programs.
-- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate. No behaviour change.
+- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate.
 
 ## 0.2.0
 

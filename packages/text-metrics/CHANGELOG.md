@@ -1,11 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- `jaro` has new code, in the new module `sunholo/text_metrics/jaro`: ported from RapidFuzz 4.0.1 (MIT), with
+  its notice in `AGENT.md`. The function in `metrics` passes the call through, so imports stay the same.
+- **Some results change.** As in RapidFuzz, half the number of transposed characters is now rounded down.
+  Where that number is odd, `jaro`, `jaroWinkler` and the fuzzy ranking give higher values:
+  `jaro("saturday", "sunday")` is 0.7528, before 0.7194.
+- `jaro_test.ail` holds results printed by RapidFuzz; `tools/compare_rapidfuzz.py` in the repository compares more.
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
 - The statement "clean-room, zero copied code" is replaced by what the records show.
 - Where notes below say "oracle", the expected values come from: formulas the writing agent coded itself in plain Python, not the credited programs.
-- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate. No behaviour change.
+- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate.
 
 ## 0.1.0
 
