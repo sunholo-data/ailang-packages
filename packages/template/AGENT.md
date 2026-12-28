@@ -30,8 +30,18 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Template syntax and auto-escaping conventions inspired by `Mustache`, `Jinja2`, and R `glue`/`whisker`.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Mustache specification](https://github.com/mustache/spec) 1.4.3 | interface modelled on | {{x}}, {{{x}}}, {{#x}}, {{^x}}, {{! }} and scope lookup | Mustache Contributors | [MIT](https://github.com/mustache/spec/blob/v1.4.3/LICENSE) |
+| [Handlebars](https://github.com/handlebars-lang/handlebars.js) | interface modelled on | `{{#if}} ... {{else}} ... {{/if}}` blocks | Yehuda Katz and contributors | [MIT](https://github.com/handlebars-lang/handlebars.js/blob/master/LICENSE) |
+| [Jinja](https://github.com/pallets/jinja) 3.1.6 | interface modelled on | Pipe filters upper, lower, trim, default | Pallets | [BSD-3-Clause](https://github.com/pallets/jinja/blob/3.1.6/LICENSE.txt) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/template) holds the same list for programs.

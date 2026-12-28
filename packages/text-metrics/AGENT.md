@@ -30,7 +30,7 @@ let top = fuzzyTopK("martha", ["zebra", "marhta", "martha"], 2);
 - `fuzzyTopK(query: string, candidates: [string], k: int) -> [(string, float)]`
 
 ## Validation
-All oracle vectors match Python 3 reference implementations within `1e-12`.
+Expected values come from Python 3 functions written for these tests and agree within `1e-12`.
 ```bash
 ailang check --package .
 ailang check --strict-bytecode metrics.ail
@@ -38,8 +38,27 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Fuzzy ranking and string-metric APIs are inspired by **RapidFuzz**, **Python `difflib.SequenceMatcher`**, and **R stringdist**. Metrics implement **Levenshtein (1966)** edit distance, **Optimal String Alignment** (restricted Damerau-Levenshtein distance), **Jaro (1989) / Winkler (1990)** similarity, **Jaccard (1901)** n-gram similarity, and the **Sørensen-Dice** coefficient.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) 4.0.1 | interface modelled on | Choice of metrics and normalised scores | Max Bachmann | [MIT](https://github.com/rapidfuzz/RapidFuzz/blob/v4.0.1/LICENSE) |
+| [stringdist (R)](https://cran.r-project.org/package=stringdist) 0.9.17 | interface modelled on | Choice of metrics and normalised scores | Mark van der Loo | [GPL-3.0-only](https://cran.r-project.org/package=stringdist) |
+
+Publications and standards:
+
+- Jaro, M. A. (1989). Advances in Record-Linkage Methodology as Applied to Matching the 1985 Census of Tampa, Florida. Journal of the American Statistical Association 84(406), 414-420. <https://doi.org/10.1080/01621459.1989.10478785> — Jaro similarity.
+- Winkler, W. E. (1990). String Comparator Metrics and Enhanced Decision Rules in the Fellegi-Sunter Model of Record Linkage. Proceedings of the Section on Survey Research Methods, American Statistical Association, 354-359. — Prefix adjustment.
+- Levenshtein, V. I. (1966). Binary Codes Capable of Correcting Deletions, Insertions, and Reversals. Soviet Physics Doklady 10(8), 707-710. — Edit distance.
+- Wagner, R. A. and Fischer, M. J. (1974). The String-to-String Correction Problem. Journal of the ACM 21(1), 168-173. <https://doi.org/10.1145/321796.321811> — Edit-distance table.
+- Dice, L. R. (1945). Measures of the Amount of Ecologic Association Between Species. Ecology 26(3), 297-302. <https://doi.org/10.2307/1932409> — Dice coefficient.
+
+The review of sources for the Jaro function is not finished, so this list may be incomplete.
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/text-metrics) holds the same list for programs.

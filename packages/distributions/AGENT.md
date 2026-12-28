@@ -41,8 +41,17 @@ ailang disasm continuous.ail
 ailang disasm discrete.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-Probability distribution family APIs (`pdf`/`pmf`, `logPdf`/`logPmf`, `cdf`, `sf`, `quantile`, `mean`, `variance`) inspired by `scipy.stats` and R `stats` `d/p/q` families.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | pdf, cdf, sf and quantile functions | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+| [R](https://www.r-project.org/) 4.6.2 | interface modelled on | The d/p/q families; rate parameter for Gamma | The R Core Team and contributors worldwide | [GPL-2.0-only OR GPL-3.0-only](https://www.r-project.org/Licenses/) |
+
+Expected values in the tests: the Python 3.14.5 `math` module and the writing agent's own decimal code; SciPy and R were not run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/distributions) holds the same list for programs.

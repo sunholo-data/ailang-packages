@@ -40,8 +40,17 @@ HOME=/tmp ailang pkg quality --strict .
 ailang disasm matrix.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-Dense 1D/2D row-major matrix API and reduction conventions inspired by `NumPy` (`ndarray`) and R `matrix`, with overflow-safe scaled Frobenius norm.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [NumPy](https://github.com/numpy/numpy) 2.5.5 | interface modelled on | Constructor and reshape names, row-major layout | NumPy Developers | [BSD-3-Clause](https://github.com/numpy/numpy/blob/v2.5.5/LICENSE.txt) |
+| [R](https://www.r-project.org/) 4.6.2 | interface modelled on | rowSums, colSums, rowMeans, colMeans, diag | The R Core Team and contributors worldwide | [GPL-2.0-only OR GPL-3.0-only](https://www.r-project.org/Licenses/) |
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/ndarray) holds the same list for programs.

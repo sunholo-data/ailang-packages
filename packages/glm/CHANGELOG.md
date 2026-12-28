@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+- Where notes below say "oracle", the expected values come from: formulas the writing agent coded itself in plain Python, not the credited programs.
+- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate. No behaviour change.
+
 ## 0.1.1
 
 - Much faster fits, from `sunholo/linalg` 0.1.1 and bulk array operations for `X^T X`, `X^T W X` and the linear predictor.

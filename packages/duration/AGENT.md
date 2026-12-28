@@ -35,8 +35,17 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Parsing and formatting ergonomics inspired by Python `isodate`, `humanize`, and R `lubridate`, following ISO 8601 duration syntax (`PnDTnHnMn.nS`) and HMS timecode formats.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [isodate](https://github.com/gweis/isodate) 0.7.2 | general inspiration | Parse and format ISO durations | Gerhard Weis, Hugo van Kemenade and contributors | [BSD-3-Clause](https://github.com/gweis/isodate/blob/0.7.2/LICENSE) |
+| [lubridate (R)](https://cran.r-project.org/package=lubridate) 1.9.5 | general inspiration | A duration as an exact length, apart from calendar periods | Vitalie Spinu, Garrett Grolemund, Hadley Wickham | [MIT](https://cran.r-project.org/package=lubridate) |
+
+Expected values in the tests: plain arithmetic, mostly by hand.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/duration) holds the same list for programs.

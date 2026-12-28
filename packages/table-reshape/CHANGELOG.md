@@ -1,5 +1,11 @@
 # Changelog — sunholo/table_reshape
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate. No behaviour change.
+
 ## 0.1.0
 
 Initial pure Layer 2 release of `sunholo/table_reshape` built on `sunholo/table_core`:

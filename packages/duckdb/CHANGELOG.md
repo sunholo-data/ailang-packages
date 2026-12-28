@@ -1,5 +1,10 @@
 # Changelog — sunholo/duckdb
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.3.0
 
 - feature: add pure `sunholo/duckdb/sql` module with safe SQL escaping (`escapeSqlString`, `quoteString`, `quoteIdent`, `formatLiteral`), options records (`CsvOptions`, `defaultCsvOptions`, `ParquetOptions`, `defaultParquetOptions`), and CSV/Parquet SQL builders (`buildCopyToCsvSql`, `buildCopyFromCsvSql`, `buildReadCsvSql`, `buildCreateTableFromCsvSql`, `buildCopyToParquetSql`, `buildReadParquetSql`, `buildCreateTableFromParquetSql`).

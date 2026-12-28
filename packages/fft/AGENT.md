@@ -29,7 +29,7 @@ import pkg/sunholo/fft/complex (
 import pkg/sunholo/fft/window (hannWindow, hammingWindow, blackmanWindow, applyWindow)
 ```
 
-Symmetric definitions matching NumPy (`n <= 0 -> []`, `n == 1 -> [1.0]`, `n > 1 -> denom = n - 1`).
+Symmetric definitions, as in NumPy (`n <= 0 -> []`, `n == 1 -> [1.0]`, `n > 1 -> denom = n - 1`).
 
 ### `sunholo/fft/fft`
 
@@ -42,9 +42,9 @@ import pkg/sunholo/fft/fft (
 - Power-of-two lengths run iterative Cooley-Tukey radix-2 FFT using single-copy `std/array.updateMany` per butterfly stage (`O(n log n)`).
 - Non-power-of-two lengths fall back to exact DFT (`O(n^2)`) so arbitrary lengths work cleanly.
 - `ifft(X) = conj(fft(conj(X))) / N`.
-- `rfft(x)` returns length `(n / 2) + 1` matching `numpy.fft.rfft` (`[]` for empty input).
+- `rfft(x)` returns length `(n / 2) + 1` as `numpy.fft.rfft` does (`[]` for empty input).
 - `powerSpectrum(X)` computes `|X[k]|^2`, satisfying Parseval's theorem: `sum(|x|^2) == sum(powerSpectrum(fft(x))) / n`.
-- `fftFreqs(n, sampleRate)` matches `numpy.fft.fftfreq(n, d=1.0/sampleRate)`.
+- `fftFreqs(n, sampleRate)` uses the order of `numpy.fft.fftfreq(n, d=1.0/sampleRate)`.
 
 ## Validation
 
@@ -58,8 +58,21 @@ HOME=/tmp ailang pkg quality --strict .
 ailang disasm fft.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-API inspired by `numpy.fft` and `scipy.signal.windows`, implementing the Cooley-Tukey (1965) radix-2 FFT/IFFT with exact DFT fallback plus Hann, Hamming, and Blackman window functions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [NumPy](https://github.com/numpy/numpy) 2.5.5 | interface modelled on | rfft, fftfreq and symmetric window conventions | NumPy Developers | [BSD-3-Clause](https://github.com/numpy/numpy/blob/v2.5.5/LICENSE.txt) |
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | scipy.signal.windows | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+
+Publications and standards:
+
+- Cooley, J. W. and Tukey, J. W. (1965). An algorithm for the machine calculation of complex Fourier series. Mathematics of Computation 19(90), 297-301. <https://doi.org/10.1090/S0025-5718-1965-0178586-1> — Radix-2 FFT.
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/fft) holds the same list for programs.

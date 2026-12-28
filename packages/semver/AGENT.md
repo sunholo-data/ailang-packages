@@ -42,8 +42,27 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Version parsing, prerelease precedence, bumping, and range matching follow **Semantic Versioning 2.0.0 (`semver.org`)** and are inspired by **Python `packaging.version`** and **node-semver**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Semantic Versioning specification](https://semver.org/spec/v2.0.0.html) 2.0.0 | specification | Version grammar, precedence rules and some test examples | Tom Preston-Werner | [CC-BY-3.0](https://semver.org/spec/v2.0.0.html) |
+| [node-semver](https://github.com/npm/node-semver) 5.7.3 | interface modelled on | Range operators ^ ~ \|\| *, and the names satisfies and maxSatisfying | Isaac Z. Schlueter and Contributors | [ISC](https://github.com/npm/node-semver/blob/v5.7.3/LICENSE) |
+
+Publications and standards:
+
+- Preston-Werner, T. Semantic Versioning 2.0.0. <https://semver.org/spec/v2.0.0.html> — grammar, section 11 precedence, examples.
+
+Expected values in the tests: examples from the SemVer 2.0.0 specification; the rest are written by hand.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/semver) holds the same list for programs.
+
+## Third-party notices
+
+### Semantic Versioning 2.0.0
+
+`semver_test.ail` reproduces a few version examples from the specification by Tom Preston-Werner, licensed under Creative Commons CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/).

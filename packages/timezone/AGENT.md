@@ -33,8 +33,23 @@ HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 HOME=/tmp ailang pkg tree
 ```
 
-## Credits & Inspiration
+## Credits
 
-Timezone and calendar APIs inspired by R `lubridate`, Python `zoneinfo`, `python-dateutil`, and `pendulum`, backed by the IANA Time Zone Database (tzdb) and ISO 8601 week/date conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [IANA Time Zone Database](https://www.iana.org/time-zones) | data from | Zone rules, supplied by the AILANG runtime and not by this package | Paul Eggert, Tim Parenti and contributors | [public domain](https://data.iana.org/time-zones/tzdb/LICENSE) |
+| [lubridate (R)](https://cran.r-project.org/package=lubridate) 1.9.5 | general inspiration | Range of calendar helpers | Vitalie Spinu, Garrett Grolemund, Hadley Wickham | [MIT](https://cran.r-project.org/package=lubridate) |
+| [Pendulum](https://github.com/python-pendulum/pendulum) 3.3.0 | general inspiration | Zoned date-time value and start/end of day helpers | Sébastien Eustace | [MIT](https://github.com/python-pendulum/pendulum/blob/3.3.0/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | offsets, DST changes and ISO weeks | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- ISO 8601. Date and time - Representations for information interchange. International Organization for Standardization. — Week date definition.
+
+Expected values in the tests: Python 3.14.5 `zoneinfo` and `date.isocalendar`; business-day values come from the writing agent's own loop.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/timezone) holds the same list for programs.

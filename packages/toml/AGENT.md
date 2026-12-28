@@ -57,8 +57,53 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Parsing, JSON conversion, and serialization follow the **TOML v1.0.0 Specification** and are inspired by **Python `tomllib`** and **tomli-w**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [TOML specification](https://toml.io/en/v1.0.0) 1.0.0 | specification | grammar, and many of the values in the test document | Tom Preston-Werner, Pradyun Gedam and others | [MIT](https://github.com/toml-lang/toml/blob/1.0.0/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | general inspiration | One parse function returning a table | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+| [Tomli](https://github.com/hukkin/tomli) 2.5.0 | general inspiration | One parse function returning a table | Taneli Hukkinen | [MIT](https://github.com/hukkin/tomli/blob/2.5.0/LICENSE) |
+| [Tomli-W](https://github.com/hukkin/tomli-w) 1.2.0 | general inspiration | A companion writer | Taneli Hukkinen | [MIT](https://github.com/hukkin/tomli-w/blob/1.2.0/LICENSE) |
+
+Publications and standards:
+
+- Preston-Werner, T., Gedam, P., et al. (2021). TOML v1.0.0. <https://toml.io/en/v1.0.0> — Language specification.
+
+Expected values in the tests: written by hand, using examples from the TOML specification and README; `tomllib` was not run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/toml) holds the same list for programs.
+
+## Third-party notices
+
+### TOML specification
+
+`toml_test.ail` reuses examples from the TOML specification and README.
+
+```text
+The MIT License
+
+Copyright (c) Tom Preston-Werner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```

@@ -75,8 +75,18 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Human-readable number, currency, ordinal, duration, and compact unit formatting are inspired by **Python humanize** and **R scales**, using **IEEE 754** round-half-to-even semantics and **SI / IEC 80000-13** byte prefix conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [humanize](https://github.com/python-humanize/humanize) 4.17.0 | interface modelled on | sizes, ordinals, thousands separators and compact numbers | Jason Moiron and contributors | [MIT](https://github.com/python-humanize/humanize/blob/4.17.0/LICENCE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | Fixed and comma-grouped output | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | formatFixed, formatCommaFixed and formatPercent for finite values | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Expected values in the tests: Python 3.14.5 number formatting for finite values; the rest are written by hand.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/format-num) holds the same list for programs.

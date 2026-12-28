@@ -1,5 +1,10 @@
 # Changelog — sunholo/sql_builder
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.1.0
 
 - feature: initial pure zero-dependency parameterized SQL AST and multi-dialect renderer (`sunholo/sql_builder/sql`).

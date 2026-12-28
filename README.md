@@ -198,3 +198,7 @@ Before publishing, run the relevant runtime/integration and contract verificatio
 ## Maintenance evidence benchmark
 
 [`sunholo/maintenance_bench`](packages/maintenance-bench/README.md) is an experimental AILANG data-science instrument for real project histories: explicit Git/gh collection, reviewed repair/feature annotations, censored cohorts, artifact touch frequencies, descriptive language comparisons, frozen expected results and repeatable scale checks. It makes no general language-quality claim. Source/quality documentation and the data-science gap ledger live with the package; registry publication is a separate release step.
+
+## Licence and credits
+
+Unless a package says otherwise, the code here is licensed under the [Apache License 2.0](LICENSE). Many packages build on the ideas, methods, data or code of other open-source projects. Each of those packages lists its sources in the `Credits` section of its `AGENT.md` and in `CREDITS.toml`. None of the packages is affiliated with or endorsed by the projects they credit. Contributors: see the [porting policy](docs/porting-policy.md).

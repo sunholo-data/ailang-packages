@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+- Where notes below say "oracle", the expected values come from: the three worked examples in the Amazon S3 documentation, and a signer the writing agent wrote with Python's `hmac` and `hashlib`.
+- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate. No behaviour change.
+
 ## 0.1.0
 
 - Initial Layer 1 pure leaf release (`[effects] max = []`, zero external package dependencies).

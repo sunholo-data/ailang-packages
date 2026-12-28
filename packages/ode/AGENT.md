@@ -42,8 +42,25 @@ HOME=/tmp ailang pkg quality --strict .
 ailang disasm ivp.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-API inspired by `scipy.integrate` (`quad`, `solve_ivp`) and R `deSolve`, implementing Dormand-Prince adaptive RK45 (1980), classical RK4, Euler stepping, adaptive Simpson quadrature, and 5-point Gauss-Legendre quadrature.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | rtol/atol options and solver scope | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+| [deSolve (R)](https://cran.r-project.org/package=deSolve) 1.42 | interface modelled on | Solver scope | Karline Soetaert, Thomas Petzoldt, R. Woodrow Setzer | [GPL-2.0-or-later](https://cran.r-project.org/package=deSolve) |
+
+Publications and standards:
+
+- Dormand, J. R. and Prince, P. J. (1980). A family of embedded Runge-Kutta formulae. Journal of Computational and Applied Mathematics 6(1), 19-26. <https://doi.org/10.1016/0771-050X(80)90013-3> — 5(4) solver.
+- Lyness, J. N. (1969). Notes on the adaptive Simpson quadrature routine. Journal of the ACM 16(3), 483-495. <https://doi.org/10.1145/321526.321537> — Adaptive Simpson.
+- Kuncir, G. F. (1962). Algorithm 103: Simpson's rule integrator. Communications of the ACM 5(6), 347. <https://doi.org/10.1145/367766.368179> — Adaptive Simpson.
+
+The review of sources for the adaptive Simpson function is not finished, so this list may be incomplete.
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs, and known exact solutions.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/ode) holds the same list for programs.

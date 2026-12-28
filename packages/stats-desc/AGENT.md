@@ -33,13 +33,13 @@ import pkg/sunholo/stats_desc/summary (
 | `stdDev` | `(Array[float]) -> Option[float]` | `sqrt(variance)` |
 | `sampleStdDev` | `(Array[float]) -> Option[float]` | `sqrt(sampleVariance)` |
 | `skewness` | `(Array[float]) -> Option[float]` | Population Fisher-Pearson `m3 / m2^(3/2)` |
-| `sampleSkewness` | `(Array[float]) -> Option[float]` | Adjusted `G1` (`N >= 3`, matches pandas / scipy `bias=False`) |
+| `sampleSkewness` | `(Array[float]) -> Option[float]` | Adjusted `G1` (`N >= 3`, same definition as SciPy `bias=False`) |
 | `kurtosis` | `(Array[float]) -> Option[float]` | Population **excess** kurtosis `m4 / m2^2 - 3` (`Normal = 0`) |
 | `quantile` | `(Array[float], float) -> Option[float]` | Type 7 linear interpolation (NumPy / R default / `std/numeric`) |
 | `median` | `(Array[float]) -> Option[float]` | `quantile(xs, 0.5)` |
 | `iqr` | `(Array[float]) -> Option[float]` | `Q3 - Q1` |
 | `mad` | `(Array[float]) -> Option[float]` | Unscaled `median(|x - median(x)|)` (`scale=1.0`) |
-| `histogramBins` | `(Array[float], int) -> Option[Array[HistBin]]` | Matches `numpy.histogram` (constant data expands to `[v - 0.5, v + 0.5]`) |
+| `histogramBins` | `(Array[float], int) -> Option[Array[HistBin]]` | Follows the `numpy.histogram` edge rules, without its correction for rounding at bin edges (constant data expands to `[v - 0.5, v + 0.5]`) |
 | `describe` | `(Array[float]) -> Option[Summary]` | Full univariate summary |
 
 ### `sunholo/stats_desc/corr`
@@ -67,7 +67,7 @@ Wrappers suffixed with `List`: `meanList`, `weightedMeanList`, `varianceList`, `
 
 ## Tolerances
 
-- Frozen Python 3 (`statistics` / `math`) oracle tests verify agreement within `1e-12` (exact rational values match to `1e-15`).
+- Tests agree within `1e-12` (`1e-15` for exact rational values) with Python 3 values: `statistics` for variance, standard deviation and covariance, and separately written Python formulas for the rest.
 - Compensated two-pass variance is tested on large-offset data `[1e9 + 1 .. 1e9 + 5]` to within `1e-12` of exact `2.0` (population) and `2.5` (sample).
 
 ## Validation
@@ -81,8 +81,26 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Descriptive statistics, correlation, ranking, and histogram APIs are inspired by **Python `statistics`**, **`scipy.stats`**, **NumPy**, and **R `stats`**, using **Hyndman & Fan (1996)** Type 7 quantile interpolation, adjusted **Fisher-Pearson** sample skewness, and tie-adjusted **Kendall tau-b (1945)**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | Function set and conventions such as excess kurtosis, Type 7 quantiles and histogram edges | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+| [NumPy](https://github.com/numpy/numpy) 2.5.5 | interface modelled on | Function set and conventions such as excess kurtosis, Type 7 quantiles and histogram edges | NumPy Developers | [BSD-3-Clause](https://github.com/numpy/numpy/blob/v2.5.5/LICENSE.txt) |
+| [R](https://www.r-project.org/) 4.6.2 | interface modelled on | Function set and conventions such as excess kurtosis, Type 7 quantiles and histogram edges | The R Core Team and contributors worldwide | [GPL-2.0-only OR GPL-3.0-only](https://www.r-project.org/Licenses/) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | variance, standard deviation and covariance values | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Hyndman, R. J. and Fan, Y. (1996). Sample quantiles in statistical packages. The American Statistician, 50(4), 361-365. <https://doi.org/10.1080/00031305.1996.10473566> — Type 7 quantile definition.
+- Chan, T. F., Golub, G. H. and LeVeque, R. J. (1983). Algorithms for computing the sample variance: analysis and recommendations. The American Statistician, 37(3), 242-247. <https://doi.org/10.1080/00031305.1983.10483115> — Corrected two-pass variance.
+- Kendall, M. G. (1945). The treatment of ties in ranking problems. Biometrika, 33(3), 239-251. <https://doi.org/10.1093/biomet/33.3.239> — Tau-b.
+- Joanes, D. N. and Gill, C. A. (1998). Comparing measures of sample skewness and kurtosis. The Statistician, 47(1), 183-189. <https://doi.org/10.1111/1467-9884.00122> — Adjusted sample skewness.
+
+Expected values in the tests: Python 3.14.5 `statistics` for variance, standard deviation and covariance; otherwise formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/stats-desc) holds the same list for programs.

@@ -1,5 +1,10 @@
 # Changelog — sunholo/decode
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.1.0
 
 - feature: initial pure zero-dependency composable JSON decoder and validator package (`sunholo/decode/decode`).

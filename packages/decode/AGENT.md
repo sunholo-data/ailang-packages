@@ -48,8 +48,16 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Composable validation and error-accumulating JSON decoding are inspired by **Pydantic**, **R checkmate**, and **Elm `Json.Decode`** combinators, with exact integer guards aligned to the **IEEE 754** float64 safe integer range.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [elm/json](https://github.com/elm/json) | interface modelled on | field, oneOf, andThen and mapN style combinators | Evan Czaplicki | [BSD-3-Clause](https://github.com/elm/json/blob/master/LICENSE) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/decode) holds the same list for programs.

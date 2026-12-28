@@ -40,8 +40,21 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Selector matching ergonomics inspired by Python `cssselect`, `soupsieve`, and R `rvest`, following W3C Selectors Level 3 semantics.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Soup Sieve](https://github.com/facelessuser/soupsieve) 4.1.6 | general inspiration | Select all, select first, matches | Isaac Muse | [MIT](https://github.com/facelessuser/soupsieve/blob/4.1.6/LICENSE.md) |
+| [rvest (R)](https://cran.r-project.org/package=rvest) 1.1.0 | general inspiration | Select all, select first, matches | Hadley Wickham | [MIT](https://cran.r-project.org/package=rvest) |
+
+Publications and standards:
+
+- Çelik, T., Etemad, E. J., Glazman, D., Hickson, I., Linss, P., Williams, J. (2018). Selectors Level 3. W3C Recommendation. <https://www.w3.org/TR/selectors-3/> — Selector grammar and semantics.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/css-select) holds the same list for programs.

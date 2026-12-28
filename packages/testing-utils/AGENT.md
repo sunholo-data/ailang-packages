@@ -50,8 +50,22 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Pure assertion, tolerance, line-diff, and golden-fixture helpers are inspired by **pytest**, **R testthat**, and **Python `math.isclose` (PEP 485)** tolerance semantics (including `NaN` rejection and matching-infinity handling).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | Meaning of relTol and absTol in assertApprox | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+| [pytest](https://github.com/pytest-dev/pytest) 9.2.0 | general inspiration | Approximate assertions in general | Holger Krekel and others | [MIT](https://github.com/pytest-dev/pytest/blob/9.2.0/LICENSE) |
+| [testthat (R)](https://cran.r-project.org/package=testthat) 3.3.2 | general inspiration | Expectation helpers and stored expected output in general | Hadley Wickham; Posit Software, PBC | [MIT](https://cran.r-project.org/package=testthat) |
+
+Publications and standards:
+
+- Barker, C. (2015). A Function for testing approximate equality. Python Enhancement Proposal PEP 485. <https://peps.python.org/pep-0485/> — Tolerance formula in assertApprox.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote version 0.2.0. Earlier versions are known only from the git history. The saved logs of that version show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/testing-utils) holds the same list for programs.

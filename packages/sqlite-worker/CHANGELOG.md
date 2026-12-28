@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.1.0
 
 - Initial Layer 4 release built on `sunholo/worker_rpc` and `sunholo/sql_builder` (`[effects] max = ["Process"]`).

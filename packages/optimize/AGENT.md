@@ -43,8 +43,25 @@ HOME=/tmp ailang pkg quality --strict .
 ailang disasm multivar.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-API inspired by `scipy.optimize` and R `stats::optim`/`stats::uniroot`, implementing classical methods including Brent's root-finding and minimization (1973), Newton-Raphson, golden-section search, Nelder-Mead simplex (1965), gradient descent, and BFGS quasi-Newton optimization.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | Scope and result fields of scipy.optimize; Nelder-Mead starting step sizes | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+| [R](https://www.r-project.org/) 4.6.2 | interface modelled on | Scope of optim and uniroot | The R Core Team and contributors worldwide | [GPL-2.0-only OR GPL-3.0-only](https://www.r-project.org/Licenses/) |
+
+Publications and standards:
+
+- Brent, R. P. (1973). Algorithms for Minimization without Derivatives. Prentice-Hall. <https://maths-people.anu.edu.au/~brent/pub/pub011.html> — Root finding and one-dimensional minimisation.
+- Nelder, J. A. and Mead, R. (1965). A simplex method for function minimization. The Computer Journal 7(4), 308-313. <https://doi.org/10.1093/comjnl/7.4.308> — Nelder-Mead simplex.
+- Armijo, L. (1966). Minimization of functions having Lipschitz continuous first partial derivatives. Pacific Journal of Mathematics 16(1), 1-3. <https://doi.org/10.2140/pjm.1966.16.1> — Backtracking line search.
+
+The review of sources for the root-finding and one-dimensional minimisation functions is not finished, so this list may be incomplete.
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/optimize) holds the same list for programs.

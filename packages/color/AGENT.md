@@ -81,8 +81,114 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Color-space conversions and palettes are inspired by **Python `colorsys`**, **R viridis** / **Matplotlib** perceptually uniform colormaps (*viridis*, *plasma*, *cividis*), **R RColorBrewer** (Cynthia Brewer), and the **Okabe-Ito** Color Universal Design palette. Transfer functions, perceptual metrics, and contrast checks follow **IEC 61966-2-1 (sRGB)**, **CIE 1976 L\*a\*b\* (D65) / CIE76**, and **W3C WCAG 2.1**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [ColorBrewer](https://colorbrewer2.org/) 2.0 | data from | Set2 and Blues palettes | Cynthia Brewer, Mark Harrower and The Pennsylvania State University | [Apache-2.0](https://github.com/axismaps/colorbrewer/blob/master/LICENCE.txt) |
+| [mpl-colormaps](https://github.com/BIDS/colormap) | data from | Viridis and plasma colour stops | Nathaniel Smith and Stefan van der Walt | [CC0-1.0](https://github.com/BIDS/colormap/blob/master/LICENSE.txt) |
+| [cmaputil (cividis)](https://github.com/pnnl/cmaputil) | data from | Cividis colour stops (approximate) | Jamie R. Nuñez, Christopher R. Anderton, Ryan S. Renslow; Battelle Memorial Institute | [BSD-style (Battelle)](https://github.com/pnnl/cmaputil/blob/master/LICENSE) |
+| [Color Universal Design palette](https://jfly.uni-koeln.de/color/) 2008 | data from | Okabe-Ito palette | Masataka Okabe and Kei Ito | [not stated](https://jfly.uni-koeln.de/color/) |
+| [Bruce Lindbloom colour formulas](http://www.brucelindbloom.com/) | method from | sRGB/XYZ D65 matrices | Bruce Justin Lindbloom | [not stated](http://www.brucelindbloom.com/) |
+| [Matplotlib](https://github.com/matplotlib/matplotlib) 3.11.2 | interface modelled on | Names of the colour maps | John D. Hunter, Michael Droettboom and the Matplotlib development team | [Matplotlib licence (PSF-style)](https://github.com/matplotlib/matplotlib/blob/v3.11.2/LICENSE/LICENSE) |
+
+Publications and standards:
+
+- Nuñez, J. R., Anderton, C. R. and Renslow, R. S. (2018). Optimizing colormaps with consideration for color vision deficiency to enable accurate interpretation of scientific data. PLOS ONE 13(7), e0199239. <https://doi.org/10.1371/journal.pone.0199239> — Cividis.
+- W3C (2018). Web Content Accessibility Guidelines (WCAG) 2.1. <https://www.w3.org/TR/WCAG21/> — Contrast ratio.
+
+Expected values in the tests: Python 3.14.5 `colorsys` for HSL; for Lab and WCAG, formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/color) holds the same list for programs.
+
+## Third-party notices
+
+### ColorBrewer
+
+This product includes color specifications and designs developed by Cynthia Brewer (http://colorbrewer.org/). `brewerSet2` and `brewerBlues` hold two of the schemes.
+
+```text
+Apache-Style Software License for ColorBrewer software
+and ColorBrewer Color Schemes
+Version 1.1
+
+
+Copyright (c) 2002 Cynthia Brewer, Mark Harrower, and The
+Pennsylvania State University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions as source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+2. The end-user documentation included with the redistribution, if any, must
+include the following acknowledgment: This product includes color
+specifications and designs developed by Cynthia Brewer
+(http://colorbrewer.org/). Alternately, this acknowledgment may appear in
+the software itself, if and wherever such third-party acknowledgments
+normally appear.
+3. The name "ColorBrewer" must not be used to endorse or promote products
+derived from this software without prior written permission. For written
+permission, please contact Cynthia Brewer at cbrewer@psu.edu.
+4. Products derived from this software may not be called "ColorBrewer", nor
+may "ColorBrewer" appear in their name, without prior written permission of
+the Cynthia Brewer.
+
+THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESSED OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL CYNTHIA
+BREWER, MARK HARROWER, OR THE PENNSYLVANIA STATE UNIVERSITY BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
+
+
+Where applicable the same conditions apply to the R code wrapper
+implementing the ColorBrewer color schemes.
+```
+
+### cmaputil (cividis)
+
+`cividis` holds nine approximate stops of the cividis colour map.
+
+```text
+Copyright (c) 2017, Battelle Memorial Institute
+
+1.  Battelle Memorial Institute (hereinafter Battelle) hereby grants
+permission to any person or entity lawfully obtaining a copy of this software
+and associated documentation files (hereinafter “the Software”) to
+redistribute and use the Software in source and binary forms, with or without
+modification. Such person or entity may use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and may permit
+others to do so, subject to the following conditions:
+
++ Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimers.
+
++ Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
++ Other than as used herein, neither the name Battelle Memorial Institute or
+Battelle may be used in any form whatsoever without the express written
+consent of Battelle.
+
+2.  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL BATTELLE OR CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

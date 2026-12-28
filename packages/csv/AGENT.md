@@ -50,7 +50,7 @@ let rows = parseWith(opts, "name;score\nAlice; 9.5\n");
 - `parseRecordsWith(opts: CsvOptions, text: string) -> Result[[Map[string, string]], CsvError] ! {}` — maps first row headers to each data row; short rows pad missing fields with `""`, extra fields are ignored.
 - `needsQuoting(opts: CsvOptions, field: string) -> bool ! {}`
 - `escapeField(opts: CsvOptions, field: string) -> string ! {}`
-- `stringify(rows: [[string]]) -> string ! {}` — RFC 4180 minimal quoting, CRLF (`\r\n`) record terminator (matches Python `csv.writer`).
+- `stringify(rows: [[string]]) -> string ! {}` — RFC 4180 minimal quoting, CRLF (`\r\n`) record terminator (as Python `csv.writer`, except that a row holding one empty field is written as a blank line).
 - `stringifyWith(opts: CsvOptions, rows: [[string]]) -> string ! {}`
 - `inferCellType(cell: string) -> ColumnType ! {}` — non-finite float tokens (`"NaN"`, `"Inf"`) classify as `InferString`.
 - `inferColumnType(cells: [string]) -> ColumnType ! {}`
@@ -76,8 +76,22 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-CSV/TSV parsing, minimal-quoting serialization, header-to-record mapping, and column type inference are inspired by **Python `csv`**, **R readr**, and **RFC 4180**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | delimiter/quote options, minimal quoting, DictReader-like records | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+| [readr (R)](https://cran.r-project.org/package=readr) 2.2.0 | interface modelled on | Guessing column types from cell text | Hadley Wickham, Jim Hester, Jennifer Bryan | [MIT](https://cran.r-project.org/package=readr) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | Most reader and writer test cases | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Shafranovich, Y. (2005). Common Format and MIME Type for Comma-Separated Values (CSV) Files. RFC 4180, IETF. <https://doi.org/10.17487/RFC4180> — CSV grammar, quote doubling, CRLF records.
+
+Expected values in the tests: Python 3.14.5 `csv`, which was run for most reader and writer cases; the rest are written by hand.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/csv) holds the same list for programs.

@@ -44,8 +44,25 @@ ailang run --entry main _smoke.ail
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-JWT signing and verification APIs inspired by `PyJWT`, `python-jose`, and R `jose`, implementing RFC 7515 (JWS), RFC 7519 (JWT), RFC 8037 (EdDSA/Ed25519), and RFC 4648 §5 canonical unpadded base64url.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [PyJWT](https://github.com/jpadilla/pyjwt) 2.15.1 | general inspiration | Encoding and verifying tokens in general | José Padilla | [MIT](https://github.com/jpadilla/pyjwt/blob/2.15.1/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | HS256 and HS512 tokens | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+| [Go standard library](https://go.dev/) | answers checked against | EdDSA key, signature and token | The Go Authors | [BSD-3-Clause](https://go.dev/LICENSE) |
+
+Publications and standards:
+
+- Jones, M., Bradley, J. & Sakimura, N. (2015). JSON Web Signature (JWS). RFC 7515, IETF. <https://www.rfc-editor.org/rfc/rfc7515> — Signing format; example A.1 in the tests.
+- Jones, M., Bradley, J. & Sakimura, N. (2015). JSON Web Token (JWT). RFC 7519, IETF. <https://www.rfc-editor.org/rfc/rfc7519> — exp, nbf and iat claims.
+- Liusvaara, I. (2017). CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JSON Object Signing and Encryption (JOSE). RFC 8037, IETF. <https://www.rfc-editor.org/rfc/rfc8037> — EdDSA; examples A.1 and A.4 in the tests.
+- Josefsson, S. (2006). The Base16, Base32, and Base64 Data Encodings. RFC 4648, IETF. <https://www.rfc-editor.org/rfc/rfc4648> — base64url.
+
+Expected values in the tests: published RFC examples, Python `hmac` and Go `crypto/ed25519`.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/jwt-sign) holds the same list for programs.

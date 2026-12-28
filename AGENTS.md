@@ -29,6 +29,11 @@ to the package's GitHub tree URL (`https://github.com/sunholo-data/ailang-packag
 — the `pkg:<name>` agent inbox is derived from it; without it nothing serves the inbox
 (`PUB021`).
 
+Before taking an interface, method, code or data from another project, read
+[docs/porting-policy.md](docs/porting-policy.md): record sources while writing, do not
+open GPL or restrictively licensed code, port permissive code with its notices, and
+compare speed as well as answers.
+
 Use path dependencies for local development and registry versions for released
 consumers. `ailang publish --dry-run` runs the quality report and refuses on the same
 gates the validator would, then previews the tarball; `--dry-run` still does not

@@ -132,8 +132,72 @@ diagnostic, not a fallback. Pure named widget/codec/adapter-decision tests run u
 strict VM with zero evaluator fallback; core unbudgeted native API parity is tested
 separately. Do not remove budgets merely to suppress the backend limitation.
 
-## Credits & Inspiration
+## Credits
 
-Safe terminal rendering, tables, boxes, progress bars, styled spans, and interactive widgets are inspired by **Python rich**, **R cli**, and **R progress**, with display column widths based on **Unicode Standard Annex #11 (East Asian Width)**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Unicode Character Database (EastAsianWidth)](https://www.unicode.org/Public/16.0.0/ucd/EastAsianWidth.txt) | data from | Width table in width.ail, through Python's unicodedata module | Unicode, Inc. | [Unicode-3.0](https://www.unicode.org/license.txt) |
+| [Rich](https://github.com/Textualize/rich) 15.0.0 | interface modelled on | table, box and progress-bar features and the names Rounded, Square and Ascii for borders | Will McGugan | [MIT](https://github.com/Textualize/rich/blob/v15.0.0/LICENSE) |
+| [progress (R)](https://cran.r-project.org/package=progress) 1.2.3 | interface modelled on | Idea of a bar with percentage and counts | Gábor Csárdi, Rich FitzJohn | [MIT](https://cran.r-project.org/package=progress) |
+| [cli (R)](https://cran.r-project.org/package=cli) 3.6.6 | general inspiration | Terminal widgets in general | Gábor Csárdi | [MIT](https://cran.r-project.org/package=cli) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | Column width of each assigned character, checked when width.ail was written | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Unicode Consortium. East Asian Width. Unicode Standard Annex #11. <https://www.unicode.org/reports/tr11/> — Definition of wide and narrow characters.
+
+Expected values in the tests: Python 3.14.5 `unicodedata` for character widths; the rest are written by hand.
+
+AI agents wrote version 0.5.0. Earlier versions are known only from the git history. The saved logs of that version show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/terminal-ui) holds the same list for programs.
+
+## Third-party notices
+
+### Unicode Character Database
+
+The width table in `width.ail` is derived from Unicode 16.0.0 data, with neighbouring ranges merged.
+
+```text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+```

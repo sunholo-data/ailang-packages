@@ -1,5 +1,11 @@
 # Changelog — sunholo/semver
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+- Where notes below say "oracle", the expected values come from: examples from the SemVer 2.0.0 specification; the rest are written by hand.
+
 ## 0.1.0
 
 Initial pure Layer 1 release of `sunholo/semver`:

@@ -37,8 +37,21 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Framing ergonomics inspired by Python `jsonrpcclient`, implementing the JSON-RPC 2.0 specification over newline-delimited JSON (NDJSON) streams.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [NDJSON specification](https://github.com/ndjson/ndjson-spec) | specification | one JSON value per line | Thorsten Hoeger, Chris Dew, Finn Pauls and Jim Wilson | [see repository](https://github.com/ndjson/ndjson-spec) |
+| [jsonrpcclient](https://github.com/explodinglabs/jsonrpcclient) 4.2.1 | interface modelled on | Idea of separate request builders and response parsing | Beau Barker | [MIT](https://github.com/explodinglabs/jsonrpcclient/blob/v4.2.1/LICENSE) |
+
+Publications and standards:
+
+- JSON-RPC Working Group (2010, updated 2013). JSON-RPC 2.0 Specification. <https://www.jsonrpc.org/specification> — Message format.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/worker-rpc) holds the same list for programs.

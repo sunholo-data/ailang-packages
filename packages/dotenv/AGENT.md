@@ -45,8 +45,17 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-`.env` parsing and serialization are inspired by **python-dotenv**, and INI section-map parsing is inspired by **Python `configparser`** conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [python-dotenv](https://github.com/theskumar/python-dotenv) 1.2.5 | interface modelled on | the .env dialect: export prefix, quotes, inline comments after whitespace | Saurabh Kumar and contributors | [BSD-3-Clause](https://github.com/theskumar/python-dotenv/blob/v1.2.5/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | the INI dialect: # and ; comments, = or : separators | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/dotenv) holds the same list for programs.

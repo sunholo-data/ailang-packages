@@ -58,8 +58,24 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Pure backoff curves, deterministic jitter, and retry predicates are inspired by **Python tenacity** and **backoff**, with `Retry-After` parsing following **RFC 9110** (delta-seconds and IMF-fixdate) and a Closed/Open/HalfOpen state machine inspired by **Michael Nygard's Circuit Breaker pattern** (*Release It!*).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [circuitbreaker](https://pypi.org/project/circuitbreaker/2.3.0/) 2.3.0 | interface modelled on | Default limits and setting names of the circuit breaker (likely influence) | Fabian Fuelling | [BSD-3-Clause](https://pypi.org/project/circuitbreaker/2.3.0/) |
+| [Tenacity](https://github.com/jd/tenacity) 9.2.1 | general inspiration | fixed, incrementing and exponential waits with a maximum | Julien Danjou and contributors | [Apache-2.0](https://github.com/jd/tenacity/blob/9.2.1/LICENSE) |
+| [backoff](https://github.com/litl/backoff) 2.2.1 | general inspiration | Exponential backoff with jitter | Bob Green; litl, LLC | [MIT](https://github.com/litl/backoff/blob/v2.2.1/LICENSE) |
+
+Publications and standards:
+
+- Nygard, M. T. (2007). Release It! Design and Deploy Production-Ready Software. Pragmatic Bookshelf. — Circuit breaker with closed, open and half-open states.
+- Fielding, R., Nottingham, M. & Reschke, J. (eds.) (2022). HTTP Semantics. RFC 9110, IETF. <https://www.rfc-editor.org/rfc/rfc9110> — Retry-After header and HTTP dates.
+- Knuth, D. E. The Art of Computer Programming, Volume 2: Seminumerical Algorithms, 3rd ed. Addison-Wesley. — Constants of the 64-bit MMIX generator, used for seeded jitter.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/retry) holds the same list for programs.

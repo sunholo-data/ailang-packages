@@ -36,8 +36,17 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Query and transaction helpers inspired by Python `sqlite3` and R `RSQLite`, layered over the SQLite CLI JSON-mode protocol and `sunholo/worker_rpc`.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [SQLite](https://sqlite.org/cli.html) | specification | options -json, -cmd and -readonly and the shape of JSON output | D. Richard Hipp and the SQLite developers | [public domain](https://sqlite.org/copyright.html) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | general inspiration | `?` parameters | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/sqlite-worker) holds the same list for programs.

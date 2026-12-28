@@ -70,8 +70,19 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Typed columnar table architecture with explicit nullable columns (`Array[Option[T]]`) inspired by `pandas` DataFrame, `polars`, and R `tibble`.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [pandas](https://github.com/pandas-dev/pandas) 3.1.2 | interface modelled on | Data-frame vocabulary such as head and tail | The Pandas Development Team | [BSD-3-Clause](https://github.com/pandas-dev/pandas/blob/v3.1.2/LICENSE) |
+| [tibble (R)](https://cran.r-project.org/package=tibble) 3.3.1 | interface modelled on | bindRows and bindCols naming, column-typed table idea | Kirill Müller, Hadley Wickham | [MIT](https://cran.r-project.org/package=tibble) |
+| [dplyr (R)](https://cran.r-project.org/package=dplyr) 1.2.1 | interface modelled on | bindRows and bindCols naming, column-typed table idea | Hadley Wickham, Romain François, Lionel Henry, Kirill Müller, Davis Vaughan | [MIT](https://cran.r-project.org/package=dplyr) |
+| [Polars](https://github.com/pola-rs/polars) 2.2.0 | interface modelled on | typed, nullable columns with an explicit schema | Ritchie Vink and contributors | [MIT](https://github.com/pola-rs/polars/blob/py-2.2.0/LICENSE) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/table-core) holds the same list for programs.

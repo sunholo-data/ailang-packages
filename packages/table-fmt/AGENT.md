@@ -82,8 +82,18 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Multi-format table rendering conventions (Markdown, ASCII grid, Unicode box-drawing, Simple, HTML, and LaTeX) inspired by Python `tabulate`, R `knitr::kable`, and R `gt`.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [GitHub Flavored Markdown specification](https://github.github.com/gfm/) 0.29-gfm | specification | Pipe tables | GitHub, Inc.; John MacFarlane (CommonMark) | [CC-BY-SA-4.0 (text)](https://github.github.com/gfm/) |
+| [python-tabulate](https://github.com/astanin/python-tabulate) 0.10.0 | interface modelled on | Set of named plain-text table styles and their layouts | Sergey Astanin and contributors | [MIT](https://github.com/astanin/python-tabulate/blob/v0.10.0/LICENSE) |
+| [knitr (R)](https://cran.r-project.org/package=knitr) 1.53 | interface modelled on | One call that renders a table to Markdown, HTML or LaTeX with alignments and a caption | Yihui Xie | [GPL (any version)](https://cran.r-project.org/package=knitr) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/table-fmt) holds the same list for programs.

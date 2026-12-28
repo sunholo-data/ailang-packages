@@ -43,8 +43,25 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-API inspired by Python `NetworkX` and R `igraph`, implementing textbook graph algorithms from Cormen, Leiserson, Rivest, and Stein (*CLRS*), including Dijkstra (1959), Kruskal MST (1956), Tarjan's strongly connected components (1972), Bellman-Ford, and Brin & Page's PageRank (1998).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [NetworkX](https://github.com/networkx/networkx) 3.7 | interface modelled on | Function names and the uniform dangling-node treatment in PageRank | NetworkX Developers (Aric Hagberg, Dan Schult, Pieter Swart) | [BSD-3-Clause](https://github.com/networkx/networkx/blob/networkx-3.7/LICENSE.txt) |
+
+Publications and standards:
+
+- Dijkstra, E. W. (1959). A note on two problems in connexion with graphs. Numerische Mathematik, 1, 269-271. <https://doi.org/10.1007/BF01386390> — Shortest paths.
+- Tarjan, R. (1972). Depth-first search and linear graph algorithms. SIAM Journal on Computing, 1(2), 146-160. <https://doi.org/10.1137/0201010> — Strongly connected components.
+- Kruskal, J. B. (1956). On the shortest spanning subtree of a graph and the traveling salesman problem. Proceedings of the American Mathematical Society, 7(1), 48-50. <https://doi.org/10.1090/S0002-9939-1956-0078686-7> — Minimum spanning tree.
+- Kahn, A. B. (1962). Topological sorting of large networks. Communications of the ACM, 5(11), 558-562. <https://doi.org/10.1145/368996.369025> — Topological sort.
+- Page, L., Brin, S., Motwani, R. and Winograd, T. (1999). The PageRank citation ranking: bringing order to the web. Stanford InfoLab Technical Report. — PageRank.
+- Cormen, T. H., Leiserson, C. E., Rivest, R. L. and Stein, C. (2009). Introduction to Algorithms, 3rd edition. MIT Press. — Textbook algorithms and two example graphs.
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs. Two example graphs are credited to the textbook *Introduction to Algorithms*.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/graph-algo) holds the same list for programs.
