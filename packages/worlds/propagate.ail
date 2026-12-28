@@ -84,7 +84,8 @@ import ./dial (Params)
 import ./history (PlanetState,Sterile,Microbial,Complex,PreTech,Technological,Remnant,Transcended,Ecocide,preTechLeadLoYr,preTechLeadHiYr,collapseShare,ecocideShare,transcendenceShare)
 import ./epoch_statistics (traceCappedMean)
 import std/math (exp,log,absFloat,intToFloat)
-import std/list (map,foldl,length,nthOr,range,zipWith)
+import std/list (map,foldl,length,nthOr,range,zipWith,filter,reverse)
+import std/option (Option,Some,None)
 import std/result (Result,Ok,Err)
 
 -- Probabilities of the eight states, in history.PlanetState's order.
@@ -360,3 +361,157 @@ ensures {okBelief(result)}
    }
   }}}}
 }
+
+-- ---- 0.4.0: many universes at once ---------------------------------------------
+-- A belief about a world when the universe itself is uncertain is a mixture:
+-- one belief per candidate parameter set, each with a weight (ensemble.ail).
+-- Its prediction is the weighted sum of propagateExact over the parts; that
+-- sum is what propagateMixture returns. propagateEach is propagateExact on
+-- every part, bit for bit, but each kernel row that depends only on the
+-- lifetime, the window and the trace persistence (from Technological,
+-- PreTech and Remnant, and the rate-free pieces of the row from Complex) is
+-- computed once per distinct (lifetimeYr, windowYr, remnantLoYr,
+-- remnantHiYr). The row from Complex is linear in the emergence rate, which
+-- is the only place fMinds, fTech and fComplex enter; it is rebuilt per part
+-- with the same operations, in the same order, as fromComplex.
+type Shared = {lifetimeYr:float,windowYr:float,remnantLoYr:float,remnantHiYr:float,tech:[float],pre:[float],
+ rem:Option[[float]],cxBegun:float,cxPre:float,cxEnded:float,cxTrace:float}
+pure func sameTimes(a:Params,s:Shared) -> bool =
+ a.lifetimeYr==s.lifetimeYr && a.windowYr==s.windowYr && a.remnantLoYr==s.remnantLoYr && a.remnantHiYr==s.remnantHiYr
+pure func sharedOf(p:Params,x:float) -> Shared {
+ let y=positive(x-p.lifetimeYr);
+ let pre=leadCapped(x);
+ let e=y-leadCapped(y);
+ {lifetimeYr:p.lifetimeYr,windowYr:p.windowYr,remnantLoYr:p.remnantLoYr,remnantHiYr:p.remnantHiYr,
+  tech:toList(fromList(fromTechnological(p,x))),pre:toList(fromList(fromPreTech(p,x))),
+  rem:if remnantSeen(p)>0.0 then Some(toList(fromList(fromRemnant(p,x)))) else None,
+  cxBegun:positive(x-pre-e),cxPre:pre,cxEnded:e,cxTrace:traceCapped(p,y)-leadCapped(y)+leadAfterTrace(p,y)}
+}
+pure func findShared(p:Params,ss:[Shared]) -> Option[Shared] = match ss {
+ [] => None,
+ s::rest => if sameTimes(p,s) then Some(s) else findShared(p,rest)
+}
+-- One Shared per distinct set of times, in first-seen order.
+pure func sharedAll(ps:[Params],x:float,acc:[Shared]) -> [Shared] = match ps {
+ [] => acc,
+ p::rest => match findShared(p,acc) {Some(_) => sharedAll(rest,x,acc), None => sharedAll(rest,x,sharedOf(p,x)::acc)}
+}
+-- fromComplex with its rate-free pieces taken from s (same operations, same order).
+pure func complexRow(p:Params,s:Shared) -> [float] {
+ let rate=emergenceRate(p);
+ ended(rate*s.cxBegun,rate*s.cxPre,rate*s.cxEnded,rate*collapseShare()*s.cxTrace,Complex)
+}
+pure func rowIf(weight:float,i:int,row:[float]) -> [float] = if not (weight>0.0) then unitRow(i) else row
+pure func partOf(b:Belief,p:Params,years:float,ss:[Shared]) -> Result[Belief,PredictionError] =
+ if not validParams(p) then Err(InvalidParams) else if not validBelief(b) then Err(InvalidBelief)
+ else if not exactDomain(p,years) then Err(OutsideExactDomain)
+ else match findShared(p,ss) {
+  None => propagateExact(b,p,years),
+  Some(s) => if years==0.0 then Ok(b) else {
+   let remRow=match s.rem {Some(r) => Ok(rowIf(b.remnant,5,r)), None => if b.remnant>0.0 then Err(SeenImpossible) else Ok(unitRow(5))};
+   match remRow {
+    Err(e) => Err(e),
+    Ok(rem) => {
+     let c=toList(fromList(rowIf(b.complex,2,complexRow(p,s))));
+     let rows=[unitRow(0),unitRow(1),c,rowIf(b.preTech,3,s.pre),rowIf(b.technological,4,s.tech),rem,unitRow(6),unitRow(7)];
+     let v=toList(b);
+     Ok(fromList(map(\j. dot(v,column(rows,j)),range(0,8))))
+    }
+   }
+  }
+ }
+pure func collectAll(rs:[Result[Belief,PredictionError]],acc:[Belief]) -> Result[[Belief],PredictionError] = match rs {
+ [] => Ok(reverse(acc)),
+ r::rest => match r {Err(e) => Err(e), Ok(b) => collectAll(rest,b::acc)}
+}
+-- propagateExact(b, p, years) for every (b, p), in order, bit for bit; the
+-- first Err (in order) if any part has one.
+export pure func propagateEach(parts:[(Belief,Params)],years:float) -> Result[[Belief],PredictionError] =
+ if not validYears(years) then Err(InvalidYears) else {
+  let ok=filter(\bp. match bp {(b,p) => validParams(p) && exactDomain(p,years)},parts);
+  let ss=sharedAll(map(\bp. match bp {(b,p) => p},ok),years,[]);
+  collectAll(map(\bp. match bp {(b,p) => partOf(b,p,years,ss)},parts),[])
+ }
+-- The prediction of a mixture: sum_k w_k propagateExact(b_k, p_k, years) over
+-- sum_k w_k. Weights are non-negative and finite with a positive sum
+-- (InvalidBelief otherwise); a part of weight 0 is still checked.
+export pure func propagateMixture(parts:[(float,Belief,Params)],years:float) -> Result[Belief,PredictionError] {
+ let ws=map(\t. match t {(w,b,p) => w},parts);
+ let wsum=total(ws);
+ if not (foldl(\ok w. ok && w>=0.0 && w<=1e300,true,ws) && wsum>0.0 && wsum<=1e300) then Err(InvalidBelief)
+ else match propagateEach(map(\t. match t {(w,b,p) => (b,p)},parts),years) {
+  Err(e) => Err(e),
+  Ok(bs) => {
+   let acc=foldl(\a wb. match wb {(w,b) => zipWith(\x y. x+w*y,a,toList(b))},[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],zipWith(\w b. (w,b),ws,bs));
+   Ok(fromList(map(\x. x/wsum,acc)))
+  }
+ }
+}
+
+-- ---- 0.5.0: a mixture prepared once, predicted cheaply ---------------------------------
+-- A mixture's prediction is linear in its parts, and within a set of parts that share their
+-- times (lifetime, window, trace persistence) every kernel row is shared except the one from
+-- Complex, which is affine in the emergence rate (fromComplex: every share is the rate times a
+-- rate-free piece, the stay share one minus their sum). So the parts of one group collapse to
+-- their summed belief mass (sum of weight x belief, unnormalised) and the Complex-mass-weighted
+-- mean emergence rate: one row set per group whatever the number of parts. Exact (to rounding)
+-- while each part's Complex row is a probability vector, which it is inside exactDomain.
+--
+-- Evidence: reweighting every part's belief by a likelihood per state (Bayes in each universe,
+-- the part weights scaled by each universe's marginal likelihood) multiplies every group's mass
+-- by that likelihood, state by state. So one prepared set of groups gives the prediction for any
+-- world's evidence: propagateGroups(groups, evidence, years). With evidence all ones it is
+-- propagateMixture's prediction (to rounding).
+export type MixtureGroup = {params:Params,mass:[float],complexRate:float}
+pure func addMass(g:MixtureGroup,w:float,b:Belief,p:Params) -> MixtureGroup {
+ let v=toList(b);
+ let c=w*b.complex;
+ let total=nthOr(g.mass,2,0.0)+c;
+ {params:g.params,mass:zipWith(\m x. m+w*x,g.mass,v),
+  complexRate:if total>0.0 then (g.complexRate*nthOr(g.mass,2,0.0)+c*emergenceRate(p))/total else g.complexRate}
+}
+pure func sameGroup(p:Params,q:Params) -> bool =
+ p.lifetimeYr==q.lifetimeYr && p.windowYr==q.windowYr && p.remnantLoYr==q.remnantLoYr && p.remnantHiYr==q.remnantHiYr
+pure func intoGroups(gs:[MixtureGroup],w:float,b:Belief,p:Params) -> [MixtureGroup] = match gs {
+ [] => [addMass({params:p,mass:[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],complexRate:emergenceRate(p)},w,b,p)],
+ g::rest => if sameGroup(g.params,p) then addMass(g,w,b,p)::rest else g::intoGroups(rest,w,b,p)
+}
+-- The parts (weight, belief, params) gathered by their times, in first-seen order. Weights
+-- non-negative and finite, beliefs valid, params valid (InvalidBelief / InvalidParams).
+export pure func mixtureGroups(parts:[(float,Belief,Params)]) -> Result[[MixtureGroup],PredictionError] =
+ if not foldl(\ok t. ok && (match t {(w,b,p) => w>=0.0 && w<=1e300}),true,parts) then Err(InvalidBelief)
+ else if not foldl(\ok t. ok && (match t {(w,b,p) => validBelief(b)}),true,parts) then Err(InvalidBelief)
+ else if not foldl(\ok t. ok && (match t {(w,b,p) => validParams(p)}),true,parts) then Err(InvalidParams)
+ else Ok(foldl(\gs t. match t {(w,b,p) => intoGroups(gs,w,b,p)},[],parts))
+-- One group's rows `years` on, from its shared times and its mean emergence rate.
+pure func groupRows(g:MixtureGroup,x:float,mass:[float]) -> Result[[[float]],PredictionError] {
+ let p=g.params;
+ let s=sharedOf(p,x);
+ let c=if nthOr(mass,2,0.0)>0.0 then toList(fromList(ended(g.complexRate*s.cxBegun,g.complexRate*s.cxPre,g.complexRate*s.cxEnded,g.complexRate*collapseShare()*s.cxTrace,Complex))) else unitRow(2);
+ let rem=match s.rem {Some(r) => Ok(rowIf(nthOr(mass,5,0.0),5,r)), None => if nthOr(mass,5,0.0)>0.0 then Err(SeenImpossible) else Ok(unitRow(5))};
+ match rem {
+  Err(e) => Err(e),
+  Ok(r) => Ok([unitRow(0),unitRow(1),c,rowIf(nthOr(mass,3,0.0),3,s.pre),rowIf(nthOr(mass,4,0.0),4,s.tech),r,unitRow(6),unitRow(7)])
+ }
+}
+-- The prediction, `years` on, of the mixture the groups hold with every part's belief
+-- reweighted by `evidence` (eight non-negative likelihoods, one per state; all ones for none),
+-- normalised. InvalidBelief if the evidence leaves no mass; the domain errors of
+-- propagateExact otherwise.
+export pure func propagateGroups(groups:[MixtureGroup],evidence:[float],years:float) -> Result[Belief,PredictionError] =
+ if not validYears(years) then Err(InvalidYears)
+ else if length(evidence)!=8 || not foldl(\ok e. ok && e>=0.0 && e<=1e300,true,evidence) then Err(InvalidBelief)
+ else if not foldl(\ok g. ok && exactDomain(g.params,years),true,groups) then Err(OutsideExactDomain)
+ else {
+  let parts=map(\g. (g,zipWith(\m e. m*e,g.mass,evidence)),groups);
+  let total=foldl(\a ge. match ge {(g,m) => a+total(m)},0.0,parts);
+  if not (total>0.0 && total<=1e300) then Err(InvalidBelief)
+  else if years==0.0 then Ok(fromList(map(\x. x/total,foldl(\a ge. match ge {(g,m) => zipWith(\u v. u+v,a,m)},[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],parts))))
+  else {
+   let rows=map(\ge. match ge {(g,m) => match groupRows(g,years,m) {Ok(r) => Ok(map(\j. dot(m,column(r,j)),range(0,8))), Err(e) => Err(e)}},parts);
+   match foldl(\acc r. match (acc,r) {(Ok(a),Ok(v)) => Ok(zipWith(\u w. u+w,a,v)), (Err(e),_) => Err(e), (_,Err(e)) => Err(e)},Ok([0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]),rows) {
+    Err(e) => Err(e),
+    Ok(v) => Ok(fromList(map(\x. x/total,v)))
+   }
+  }
+ }
