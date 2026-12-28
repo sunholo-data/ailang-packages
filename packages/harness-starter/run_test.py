@@ -375,3 +375,14 @@ def test_skills_are_listed_opened_and_called_by_name(run, tmp_path):
     told = json.loads(next(l for l in next((tmp_path / "home/.harness/sessions").glob("*/*.jsonl")).read_text().splitlines() if '"system"' in l))["content"]
     assert "- greet: Use for greetings" in told and "stranger" not in told and "skill" in seen[0][1]
     assert "Say hello to" in held(seen[1], "result")[0] and "Say hello to the team." in held(seen[2], "user")[-1]
+
+
+def test_a_question_ends_the_turn_and_a_number_answers_it(run):
+    store = {"questions": [{"question": "Which store?", "options": ["SQLite", "Redis"]}]}
+    todo = {"items": [{"text": "choose", "state": "doing"}]}
+    seen, out = run([{"tools": [("todo", todo), ("ask", store)]}, {"say": "ok"}], stdin="pick one\n/todo\n2\n")
+    out = "\n".join(line for _, line in out)
+    assert len(seen) == 2 and held(seen[1], "user")[-1] == "Redis" and " Redis\n" in out and "◐ choose" in out
+    assert held(seen[1], "result") == ["0 of 1 done, now: choose.", "The person sees this now. Their next message is the answer."]
+    seen, _ = run([{"say": "ok"}], "just do it")
+    assert "ask" not in seen[0][1] and "todo" in seen[0][1]
