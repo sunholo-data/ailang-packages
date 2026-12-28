@@ -1,0 +1,96 @@
+-- Continuous image resolution and exposure estimates (OB-218..OB-223).
+-- SI units; Toth & Turyshev 2021 Eq. 18 and 20.
+module sunholo/observe/imaging
+
+import std/math (pow, ceil, cos, acos, sqrt)
+import ./photon (diffractionRad, Budget, snr, timeToSnrS)
+import ./constants (pi)
+
+export type Exposure = { seconds: float, sPerRootS: float, snrR: float }
+export type ImagingClass = WholeDisc | Resolved(float)
+
+-- Rayleigh resolution across a disc in the small-angle approximation.
+export pure func discResolutionElements(radiusM: float, distanceM: float, lambdaM: float, apertureM: float) -> float
+  requires { radiusM > 0.0, distanceM > 0.0, lambdaM > 0.0, apertureM > 0.0 }
+{
+  (2.0 * radiusM / distanceM) / (1.22 * diffractionRad(lambdaM, apertureM))
+}
+
+-- Ratio of reconstructed to convolved S/N for an n by n image.
+export pure func deconvolutionPenalty(imageM: float, n: float, sampleM: float) -> float
+  requires { imageM > 0.0, n > 0.0, sampleM > 0.0 }
+{
+  0.891 * imageM / (n * n * sampleM)
+}
+
+-- Total integration time for n squared sampled positions.
+export pure func lensImageTimeS(n: float, imageM: float, sPerRootS: float, sampleM: float, snrR: float) -> float
+  requires { n > 0.0, imageM > 0.0, sPerRootS > 0.0, sampleM > 0.0, snrR > 0.0 }
+{
+  snrR * snrR * pow(n, 6.0) * sampleM * sampleM /
+    (0.891 * 0.891 * imageM * imageM * sPerRootS * sPerRootS)
+}
+
+export pure func snrPixels(tS: float, imageM: float, sPerRootS: float, sampleM: float, snrR: float) -> float
+  requires { tS >= 0.0, imageM > 0.0, sPerRootS >= 0.0, sampleM > 0.0, snrR > 0.0 }
+{
+  pow(tS * pow(0.891 * imageM * sPerRootS / (snrR * sampleM), 2.0), 1.0 / 6.0)
+}
+
+-- Continuous earned resolution, capped by the number of sampling positions.
+export pure func lensImagePixels(tS: float, imageM: float, sPerRootS: float, sampleM: float, snrR: float) -> float
+  requires { tS >= 0.0, imageM > 0.0, sPerRootS >= 0.0, sampleM > 0.0, snrR > 0.0 }
+{
+  let cap = imageM / sampleM;
+  let n = snrPixels(tS, imageM, sPerRootS, sampleM, snrR);
+  if n < cap then n else cap
+}
+
+-- A zero-time look or a sub-aperture image is a whole-disc spectrum.
+export pure func imagingClass(t: Exposure, imageM: float, sampleM: float) -> ImagingClass
+  requires { t.seconds >= 0.0, t.sPerRootS >= 0.0, t.snrR > 0.0, imageM > 0.0, sampleM > 0.0 }
+{
+  if t.seconds == 0.0 || imageM / sampleM < 1.0 then WholeDisc
+  else Resolved(lensImagePixels(t.seconds, imageM, t.sPerRootS, sampleM, t.snrR))
+}
+
+-- One-hour photometry folded over successive rotations. The minimum look
+-- is three complete turns; continuous turns remain available for reach.
+export pure func lightCurve(b: Budget, targetSnr: float) -> { hourSnr: float, turns: float, wholeTurns: float }
+  requires { b.signal > 0.0, b.background >= 0.0, b.dark >= 0.0, targetSnr > 0.0 }
+{
+  let hour = snr(b.signal, b.background, b.dark, 3600.0);
+  let turns = timeToSnrS(targetSnr, b.signal, b.background, b.dark) / 3600.0;
+  let days = ceil(turns);
+  { hourSnr: hour, turns: turns, wholeTurns: if days < 3.0 then 3.0 else days }
+}
+
+pure func positive(x: float) -> float = if x > 0.0 then x else 0.0
+
+-- Equatorial Lambertian visibility and illumination kernel.
+export pure func kernelWeight(longitudeRad: float, phaseRad: float) -> float
+  requires { phaseRad >= 0.0, phaseRad <= pi() }
+{
+  positive(cos(longitudeRad)) * positive(cos(longitudeRad - phaseRad))
+}
+
+export pure func kernelFwhmRad(phaseRad: float) -> float
+  requires { phaseRad >= 0.0, phaseRad <= pi() }
+{
+  acos((1.0 - cos(phaseRad)) / 2.0)
+}
+
+-- True resolution combines Rayleigh diffraction and caller-supplied seeing.
+-- The diffraction field is the processed resolution limit.
+export pure func groundResolution(heightM: float, lambdaM: float, apertureM: float, airM: float) -> { diffractionM: float, trueM: float }
+  requires { heightM > 0.0, lambdaM > 0.0, apertureM > 0.0, airM >= 0.0 }
+{
+  let delta = 1.22 * diffractionRad(lambdaM, apertureM) * heightM;
+  { diffractionM: delta, trueM: sqrt(delta * delta + airM * airM) }
+}
+
+export pure func pixelScaleM(fieldM: float, widthPx: float) -> float
+  requires { fieldM > 0.0, widthPx > 0.0 }
+{
+  fieldM / widthPx
+}

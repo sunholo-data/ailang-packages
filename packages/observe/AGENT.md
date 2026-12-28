@@ -173,6 +173,24 @@ different universes' fades can be mixed). `noGasFade()` is 0.7.0's row, bit for
 bit. Weighing many absences of the gas with the constant row rules out
 universes with many ended civilisations far too hard.
 
+**Transient strike flash and host contrast (`flash`, 0.9.0, OB-233..OB-235):**
+a transient's total flux placed on the Sun's apparent V-magnitude scale
+(`1,361 W/m^2` at `m = -26.74`, as if the flash had the Sun's spectrum; not a
+true bolometric magnitude),
+needing no bandpass or detector budget.
+- `apparentMagnitude(e, fRad, tau, dLy)` computes
+  `F = e fRad / [4 pi (dLy ly)^2 tau]` (W/m^2) and returns raw
+  `-26.74 - 2.5 log10(F / 1361)` (`e` in J, `fRad in [1e-12, 1]`, `tau` in s,
+  `dLy` in ly; positive dimensional inputs in `[1e-12, 1e40]`, no log of zero).
+  At `fRad = 0.30, tau = 100 s, dLy = 10 ly`: `4.374e23 J` gives `15.927 mag`
+  (OB-233: `15.9 mag`); `6.346e19 J` / `15 Gt` gives `25.5 mag` (OB-235). Ten
+  times the distance adds exactly `+5 mag`.
+- `fluxOverHost(e, fRad, tau, hostLumW)` = `(e fRad / tau) / hostLumW` and
+  `fluxOverSun(e, fRad, tau)` (using `solarLuminosityW()` = `3.828e26 W`) return
+  the exact distance-independent physical flux ratio over the host star
+  (OB-234: `3.428e-6`). Do not compute contrast from tenths-rounded display
+  magnitudes (`10^(-13.6/2.5) = 3.63e-6`), which introduces rounding drift.
+
 It is pure: no effects, deterministic, and the same bits on the bytecode VM
 (`--strict-bytecode`) and the interpreter.
 
@@ -352,7 +370,65 @@ pLife(posterior([0.90, 0.07, 0.02, 0.004, 0.003, 0.002, 0.0005, 0.0005], HostM, 
   prior, the false-positive bound, quiet worlds, order independence, and
   hundreds of looks without underflow; from 0.8.0 the gas fade's check values
   (OB-215..OB-217) and the faded row's mean over the time since the end.
+- `flash_test.ail` (from 0.9.0): OB-233..OB-235 (strike flash apparent magnitude
+  at 10 ly, +5 mag scaling at 10x distance, physical flux ratio over a Sun-like
+  host `3.428e-6`, and finite flux corners).
 
 `_smoke.ail` prints `OK: ...` in a clean workdir, and its `linkProbe`,
-`budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe` and `technoProbe` must print identical bytes on the strict VM
+`budgetProbe`, `beliefProbe`, `lensProbe`, `darkProbe`, `technoProbe`,
+`fadeProbe` and `flashProbe` must print identical bytes on the strict VM
 and the interpreter.
+
+
+## Imaging and altitude loads (0.10.0, OB-218–232)
+
+`imaging` is pure SI: lengths in metres, time in seconds, angles in radians.
+`discResolutionElements` uses Rayleigh diffraction. `deconvolutionPenalty`,
+`lensImageTimeS` and `snrPixels` implement the Toth & Turyshev 2021
+deconvolution model. `lensImagePixels` returns the continuous minimum of
+the sampling cap and S/N cap, including fractional and zero values. Supply
+the actual hold time (600 s for the short solar look) and S/N per root
+second from `lens.coronaLimitedSnrPerRootS` or `darkLensSnrPerRootS`.
+
+```ailang
+import pkg/sunholo/observe/imaging (imagingClass, Exposure, WholeDisc, Resolved)
+
+-- 5.423 m image within a 10 m sample gives WholeDisc.
+imagingClass({ seconds: 7776000.0, sPerRootS: 14455.0, snrR: 5.0 }, 5.423, 10.0)
+```
+
+Zero exposure also gives `WholeDisc`; at or above one sampling element a
+positive exposure gives `Resolved(n)`, even if the earned n is below one.
+Lengths, n for inversion, and target S/N must be positive; exposure time
+and S/N per root second are nonnegative (strictly positive S for time
+inversion).
+
+`lightCurve(Budget, targetSnr)` computes S/N in one hour, continuous turns
+to target, and complete turns with a minimum of three. A day corresponds
+to one turn in the 24-hour rotation fixtures. Use `photon.observable` to
+check the inner working angle independently. `kernelWeight` clips both
+visibility and illumination; `kernelFwhmRad` takes phase in [0, π].
+`groundResolution` returns Rayleigh diffraction and the root-sum-square
+with caller-supplied nonnegative seeing. Diffraction sets the processed
+limit. `pixelScaleM` divides a positive field by a positive pixel width.
+
+`survey` adds `floatDensityKgM3`, `floatAltitudeM`, `orbitDrag`,
+`holdAgainstWind`, `deorbitToFloat` and `climbFromFloat`. Density and force
+delegate to relativity 0.15.0's bubble module. Load fields are N, kg/s and W;
+burn fields are m/s, kg and J. Mass and radius are positive, density
+nonnegative, signed wind accepted. Float altitude uses log interpolation
+inside positive ordered 100/110 km anchors. U.S. Standard Atmosphere 1976,
+Table I geometric altitude, metric units supplies 5.604e-7, 9.708e-8,
+2.803e-12 and 3.561e-15 kg/m³ at 100, 110, 400 and 1000 km respectively.
+These are explicit inputs. The interpolation is a game definition. The
+transfer uses caller-supplied positive GM (Earth fixture 3.986004418e14
+m³/s²), radius, effective mass and nonnegative prograde air speed.
+The reference air co-rotates once per 86164 s; the unrounded float height
+is about 104867.4 m. Climb air speed cannot exceed local circular speed.
+
+Tests are `imaging_test.ail` and `imaging_surface_test.ail` (interpreter
+and `ailang test --strict-bytecode`). The independent stdlib oracle lives
+in the game workspace at `tools/view_bank_imaging_ref.py --check`.
+`_smoke.ail` exposes the pure `imagingProbe(n)` with 24 fixed values and
+four values per sample for byte-identical interpreter and strict VM output.
+Domain contracts are checked under `--verify-contracts`.
