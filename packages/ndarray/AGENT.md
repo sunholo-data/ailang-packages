@@ -19,8 +19,9 @@ import pkg/sunholo/ndarray/matrix (
 ## Representation & Performance Notes
 
 - Row-major flat storage: element `(r, c)` lives at index `r * cols + c`.
-- All hot numeric loops (`dot`, `matvec`, `matmul`, `trace`, `frobeniusNorm`, `rowSums`, `colSums`, `transpose`, `slice`, `outer`) are tail-recursive over `Array[float]` using `std/array.get` and `std/array.length` (avoiding `std/array.sum` and O(n^2) single-element `set` loops).
-- Output arrays are built in reverse index order with cons (`::`) followed by a single O(n) `std/array.fromList`, avoiding extra reversals and copy-on-write overhead.
+- `dot`, `matvec`, `matmul`, `add`, `sub`, `mulElem` and `scale` call the bulk `std/array` operations (AILANG >= 1.7.0), which sum in index order.
+- The other loops (`trace`, `frobeniusNorm`, `rowSums`, `colSums`, `transpose`, `slice`, `outer`) are tail-recursive over `Array[float]` using `std/array.get` and `std/array.length` (avoiding `std/array.sum` and O(n^2) single-element `set` loops).
+- In those loops, output arrays are built in reverse index order with cons (`::`) followed by a single O(n) `std/array.fromList`, avoiding extra reversals and copy-on-write overhead.
 - `frobeniusNorm` uses two-pass max-abs scaling so extreme values (e.g. `3e200`, `4e200` or `3e-200`, `4e-200`) do not overflow or underflow.
 
 ## Effects & Safety
