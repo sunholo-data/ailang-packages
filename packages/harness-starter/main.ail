@@ -37,6 +37,9 @@ import pkg/sunholo/sessions/file (Session, stepsBy)
 import pkg/sunholo/sessions/store as Store (add, folder, keepStep, latest, useModel)
 import pkg/sunholo/questions/ask as Ask (Question, shown, take, tool, waiting)
 import pkg/sunholo/todo/list as Todo (current, take, tool)
+import pkg/sunholo/mcp_servers/config (Server)
+import pkg/sunholo/mcp_servers/offer as Offer (Found)
+import pkg/sunholo/mcp_servers/pool as Mcp (read)
 import pkg/sunholo/skills/file as Skills (Skill, catalog)
 import pkg/sunholo/skills/folder as SkillFolder (asked, find)
 import pkg/sunholo/subagents/pool (runAll)
@@ -47,7 +50,7 @@ import pkg/sunholo/undo/journal (Report, news as undoNews, rows as undoRows)
 import pkg/sunholo/undo/store as Undo (Place, saving, undo, redo)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool }
+type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found] }
 type Chat = { log: [Entry], native: [Native], saved: int, exts: [Extension] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -115,9 +118,9 @@ func renew(s: Setup, chat: Chat) -> (Chat, [string]) ! {IO, FS, Process} {
   ({ chat | exts: exts }, news)
 }
 
-func perform(s: Setup, chat: Chat, c: ToolCall) -> string ! {IO, FS, Process, Stream} = match findTool(chat.exts, c.name) {
+func perform(s: Setup, chat: Chat, c: ToolCall) -> string ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match findTool(chat.exts, c.name) {
   Some(t) => match call(s.host, t, c.arguments, 120000) { Ok(out) => out, Err(e) => "error: ${e}" },
-  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else use(s, c, chat.log)
+  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) }
 }
 
 -- ---- Helpers: parts of a job, each done by another run of this program ----
@@ -127,7 +130,7 @@ pure func rules() -> Rules = { most: 4, models: [] }
 pure func marker() -> string = "--- answer ---"
 
 -- What a helper prints before the marker is for a person, so only the rest goes back to the model.
-func help(s: Setup, arguments: string) -> string ! {IO, FS, Process, Stream} = match parse(arguments, rules()) {
+func help(s: Setup, arguments: string) -> string ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match parse(arguments, rules()) {
   Err(e) => "error: ${e}",
   Ok(ts) => {
     let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--undo", s.undo.dir, "--helper", brief(t)] }, ts), 4, ".harness-helpers", \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
@@ -147,7 +150,7 @@ func show1(t: string) -> () ! {IO, SharedMem} {
   forEachE(println, drop(listLength(settled(standard(), before, columns())), settled(standard(), now, columns())))
 }
 
-func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Process, Stream} {
+func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   println("${paint("36", "*")} ${c.name} ${dim(plain(substring(c.arguments, 0, if length(c.arguments) < 70 then length(c.arguments) else 70)))}")
   let chat = save(s, chat0)
   let no = refusal(s.host, chat.exts, c.name, c.arguments)
@@ -184,11 +187,11 @@ func room(s: Setup, chat: Chat, why: Why) -> (Chat, int) ! {IO} {
   ({ chat | log: chat.log ++ made.add }, made.saved)
 }
 
-func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Stream, SharedMem} = if steps == 0 then { println("Stopped after too many steps."); save(s, chat0) } else {
+func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = if steps == 0 then { println("Stopped after too many steps."); save(s, chat0) } else {
   let (made, _) = room(s, chat0, Full)
   let chat = save(s, made)
   Memory.delete("reply")
-  let offered = withBuiltIns(tools() ++ (if s.command == "" then [] else [helperTool(rules()), Todo.tool()]) ++ (if s.asks then [Ask.tool()] else []) ++ (if s.skills == [] then [] else [Skills.tool()]) ++ (if leftOut(chat.log) then [recallTool()] else []), chat.exts)
+  let offered = withBuiltIns(tools() ++ (if s.command == "" then [] else [helperTool(rules()), Todo.tool()]) ++ (if s.asks then [Ask.tool()] else []) ++ (if s.skills == [] then [] else [Skills.tool()]) ++ Offer.schemas(s.found, 12) ++ (if leftOut(chat.log) then [recallTool()] else []), chat.exts)
   match think(s, sent(chat.log), chat.native, offered) {
     Err(t) => {
       println(t.why)
@@ -207,7 +210,7 @@ func answer(s: Setup, chat0: Chat, steps: int) -> Chat ! {IO, FS, Process, Strea
 }
 
 -- A question ends the turn: the next line answers it.
-func goOnOrAsk(s: Setup, chat: Chat, steps: int) -> Chat ! {IO, FS, Process, Stream, SharedMem} = match unanswered(chat) {
+func goOnOrAsk(s: Setup, chat: Chat, steps: int) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match unanswered(chat) {
   [] => answer(s, chat, steps),
   qs => {
     showQuestions(qs)
@@ -222,7 +225,7 @@ func showQuestions(qs: [Question]) -> () ! {IO} = forEachE(println, whole(standa
 pure func lastWords(c: Chat) -> string = match last(sent(c.log)) { Some(m) => if m.role == "assistant" then m.content else "It ended without an answer.", None => "" }
 
 -- One line from the person: /undo, /redo, /todo, a /skill with what to do, or a message for the model.
-func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Process, Stream, SharedMem} = match trim(line) {
+func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match trim(line) {
   "/undo" => turnedBack(s, chat, undo(s.undo)),
   "/redo" => turnedBack(s, chat, redo(s.undo)),
   "/todo" => {
@@ -255,7 +258,7 @@ func turnedBack(s: Setup, chat: Chat, r: Result[Report, string]) -> Chat ! {IO, 
   }
 }
 
-func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Process, Stream, SharedMem} {
+func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   print("> ")
   flush()
   match readLineOpt() {
@@ -291,6 +294,7 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
   Ok(key) => if stringToInt(getEnvOr("HARNESS_CONTEXT", "1")) == None || startsWith(getEnvOr("HARNESS_CONTEXT", "1"), "-") then Err("HARNESS_CONTEXT must be a number of tokens") else Ok({
     url: if isClaude(c.model) then "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1" else getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
     key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "", asks: false,
+    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: modelKeys(), client: "harness-starter" }, servers: [], found: [],
     host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", hidden: modelKeys(), hooks: [onCall(), onResult()] },
     undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },
     -- Your own first, so a project can't put another in place of one of them.
@@ -298,19 +302,26 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
   })
 }
 
-export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
+export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   let h = models(getEnvOr("HOME", "."))
   let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), undo: "", resume: false, helper: false, list: false, words: [] })
   if o.list then forEachE(println, rows(available(h), "")) else match previous(o.resume) {
     Err(e) => stop(e),
     Ok(old) => match choose(h, o.said, old) {
       Err(e) => stop(e),
-      Ok(c) => match setup(h, c) { Err(e) => stop(e), Ok(s) => begin(s, o, old, c) }
+      Ok(c) => match setup(h, c) { Err(e) => stop(e), Ok(s) => {
+        -- A project's own .mcp.json could start any program, so only yours is read.
+        let (servers, wrong) = Mcp.read(["${h.dir}/mcp.json"])
+        let (found, bad) = Mcp.find(s.mcp, servers)
+        forEachE(\w. println(plain(w)), wrong ++ bad)
+        begin({ s | servers: servers, found: found }, o, old, c)
+        Mcp.stop(s.mcp, servers)
+      } }
     }
   }
 }
 
-func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock} {
+func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   let asked = join(" ", o.words)
   if o.helper then {
     let (chat, _) = renew(s0, fresh(s0))

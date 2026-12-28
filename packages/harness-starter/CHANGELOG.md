@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+- MCP servers, with `sunholo/mcp_servers`: list them in `~/.harness/mcp.json`, in the format other agents use. It needs the `Net` capability now.
+
 ## 0.11.0
 
 - A to-do list, with `sunholo/todo`: the model keeps it on longer jobs, and `/todo` shows it.

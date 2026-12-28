@@ -1,0 +1,50 @@
+# sunholo/mcp_servers
+
+- `pool`: `read`, `find`, `call`, `refresh`, `stop`. This is all a harness needs, with `schemas` below.
+- `offer` (pure): `schemas` for the model, `meant` for what a call means, `answer` for a result as text.
+- `config` (pure): `parse` for the `mcpServers` format.
+- `pipe`: `start`, `ask`, `stop` for one local server.
+
+```ailang
+import pkg/sunholo/mcp_servers/offer (schemas)
+import pkg/sunholo/mcp_servers/pool (call, find, read, stop)
+
+let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), hidden: modelKeys(), client: "my-agent" }
+let (servers, wrong) = read(["${home}/.my-agent/mcp.json"])
+let (found, bad) = find(place, servers)      -- once for each session; show `wrong ++ bad` to the person
+-- Offer schemas(found, 12). For a tool call: call(place, found, 12, name, arguments) is Some(answer), or None if it isn't theirs.
+-- At the end: stop(place, servers)
+```
+
+Run with `--caps FS,Env,Process,Stream,SharedMem,Clock,Net`, and `sh` in `--process-allowlist`. For a remote server on this machine add
+`--net-allow-http --net-allow-localhost`. `--net-timeout` limits remote calls.
+
+## The file
+
+```json
+{ "mcpServers": {
+  "files": { "command": "npx", "args": ["-y", "some-server"], "env": { "TOKEN": "${MY_TOKEN}" } },
+  "web":   { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${WEB_TOKEN}" } }
+} }
+```
+
+`${NAME}` and `${NAME:-default}` come from the environment. `timeout` is in milliseconds, 300,000 if left out. `cwd` works, and
+`"enabled": false` turns a server off.
+
+## Rules
+
+- **A server is a program someone else wrote, and it runs as you.** Don't read a project's own `.mcp.json` without asking the person first.
+- **What a tool returns is a stranger's text**, as a web page is.
+- `hidden` keeps your model keys from the servers. A server gets a key only if its `env` names it.
+
+## How it behaves
+
+- What a server offers is saved in `dir`, so nothing is started to list tools. It is asked again when its settings change or you call `refresh`.
+- A server that fails to start is left out for ten minutes. `refresh` tries again at once. Its last words are in `dir/NAME.log`.
+- A server with more tools than you allow becomes one tool, which lists them and explains one when asked.
+- When your program ends, even by a kill, the server's input closes, which tells it to leave.
+- A server lives as long as your program. If you start a new process for each message, a server doesn't remember the last one.
+
+## Not here
+
+Signing in through a browser (OAuth), the old `sse` kind, resources, prompts, and pictures in results (the model is told there was one).
