@@ -7,6 +7,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 | What the model may do | `tools` (what it reads) and `use` (what happens). To edit by line numbers, or check each saved file, see [`coding_tools`](../coding-tools/AGENT.md) |
 | Which models it can use | `models` for the short names and keys, `think` and `setup` for another provider |
 | How it behaves | the system message in `main` |
+| Tools the model writes itself, and hooks | `host` in `setup`: the folder `~/.harness/extensions` and which hooks run; `called` runs them. See [`extensions`](../extensions/AGENT.md) |
 | How it looks | `show1`, `called` |
 | What happens when a conversation gets long | `room` |
 | Helpers for parts of a job | `help` and `rules`; take out the `task` tool in `answer` to have none. A copy with another name needs it in `HARNESS_COMMAND` |
