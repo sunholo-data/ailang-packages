@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.2.0
 
 Added typed environment parsers, multi-error validation, and pure `.env` text parsing while keeping `[effects] max = ["Env"]`:

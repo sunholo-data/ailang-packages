@@ -1,5 +1,10 @@
 # sunholo/http_helpers
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.2.0
 
 - feature: add fluent `HttpRequestOptions` record and `defaultRequest()` (`{ defaultRequest() | method: "PUT", timeoutMs: 5000 }`) plus `withHeader`, `withBearer`, `withApiKey`, `withQuery`, `withJsonBody`.

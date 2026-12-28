@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+- Where notes below say "oracle", the expected values come from: Python 3.14.5 `zlib`, which was run for CRC values, compressed data and reading back the PNG output.
+
 ## 0.1.0
 
 - Initial Layer 3 pure raster image package (`[effects] max = []`, zero external package dependencies).

@@ -83,8 +83,21 @@ match queryAll(db, sql) {
 
 Pure unit tests (`sql_test.ail`, `decode_test.ail`, `query_test.ail`, `schema_test.ail`) and offline `_smoke.ail` run without requiring a live `duckdb` CLI. `integration_test.ail` tests live CLI execution when `duckdb` is available.
 
-## Credits & Inspiration
+## Credits
 
-Typed query execution, SQL literal/identifier escaping, CSV/Parquet builders, and structured row decoding are inspired by the **DuckDB** CLI/SQL interface, **R DBI**, and **RFC 4180** CSV conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [DuckDB](https://github.com/duckdb/duckdb-python) 2.0.1 | specification | SQL syntax and option names for COPY, read_csv and read_parquet, and the CLI's -json output | DuckDB Foundation | [MIT](https://github.com/duckdb/duckdb-python/blob/v2.0.1/LICENSE) |
+| [DBI (R)](https://cran.r-project.org/package=DBI) 1.4.0 | interface modelled on | Idea of separate string and identifier quoting functions | R Special Interest Group on Databases, Hadley Wickham, Kirill Müller | [LGPL-2.1-or-later](https://cran.r-project.org/package=DBI) |
+
+Publications and standards:
+
+- Shafranovich, Y. (2005). Common Format and MIME Type for Comma-Separated Values (CSV) Files. RFC 4180, IETF. <https://www.rfc-editor.org/rfc/rfc4180> — default CSV options.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote version 0.3.0. Earlier versions are known only from the git history. The saved logs of that version show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/duckdb) holds the same list for programs.

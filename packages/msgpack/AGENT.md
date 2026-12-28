@@ -55,8 +55,21 @@ ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Codec ergonomics inspired by `msgpack-python`, implementing the MessagePack binary serialization specification with IEEE 754 float64 encoding (and float32 decoding).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [MessagePack specification](https://github.com/msgpack/msgpack) | specification | Type tags and encoding rules | Sadayuki Furuhashi and contributors | [not stated in the repository](https://github.com/msgpack/msgpack) |
+| [msgpack-python](https://github.com/msgpack/msgpack-python) 1.2.4 | general inspiration | Encode and decode functions in general | Inada Naoki | [Apache-2.0](https://github.com/msgpack/msgpack-python/blob/v1.2.4/COPYING) |
+
+Publications and standards:
+
+- Furuhashi, S. and contributors. MessagePack specification. <https://github.com/msgpack/msgpack/blob/master/spec.md> — Binary format.
+
+Expected values in the tests: bytes assembled from the format rules with Python's `struct`; they are not official test vectors.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/msgpack) holds the same list for programs.

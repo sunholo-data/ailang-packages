@@ -41,8 +41,35 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-API inspired by Python `botocore.auth` and `minio` signing helpers, implementing the AWS Signature Version 4 (SigV4) specification and RFC 3986 UTF-8 URI encoding.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [AWS Signature Version 4 documentation](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html) | close to | name, encodeSlash flag and rule order of uriEncode | Amazon Web Services | [CC-BY-SA-4.0 (text), MIT-0 (code)](https://aws.amazon.com/terms/) |
+| [AWS Signature Version 4 documentation](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html) | data from | Three worked examples with published signatures | Amazon Web Services | [CC-BY-SA-4.0 (text), MIT-0 (code)](https://aws.amazon.com/terms/) |
+| [AWS Signature Version 4 Test Suite](https://github.com/boto/botocore/tree/1.45.8/tests/unit/auth/aws4_testsuite) | data from | Input of the get-vanilla-query-order-key-case case | Amazon.com, Inc. or its affiliates | [Apache-2.0](https://github.com/boto/botocore/blob/1.45.8/LICENSE.txt) |
+| [AWS Signature Version 4 documentation](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html) | specification | The whole signing procedure | Amazon Web Services | [CC-BY-SA-4.0 (text), MIT-0 (code)](https://aws.amazon.com/terms/) |
+| [botocore](https://github.com/boto/botocore) 1.45.8 | general inspiration | Signing steps in general; shared names are terms of the AWS specification | Amazon Web Services | [Apache-2.0](https://github.com/boto/botocore/blob/1.45.8/LICENSE.txt) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | A short signer the author wrote with the standard library | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Berners-Lee, T., Fielding, R. & Masinter, L. (2005). Uniform Resource Identifier (URI): Generic Syntax. RFC 3986, IETF. <https://www.rfc-editor.org/rfc/rfc3986> — Percent-encoding and unreserved characters.
+
+Expected values in the tests: the three worked examples in the Amazon S3 documentation, and a signer the writing agent wrote with Python's `hmac` and `hashlib`.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/s3-sigv4) holds the same list for programs.
+
+## Third-party notices
+
+### AWS Signature Version 4 Test Suite
+
+`sigv4_test.ail` uses the input of the `get-vanilla-query-order-key-case` case. Copyright 2019 Amazon.com, Inc. or its affiliates. Licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). The expected values were computed separately.
+
+### Amazon S3 documentation
+
+`uriEncode` follows the `UriEncode` example in the documentation (sample code under MIT-0). `sigv4_test.ail` uses three of its worked examples.

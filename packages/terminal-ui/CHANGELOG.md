@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+
 ## 0.5.0
 
 New, pure (`! {}`):

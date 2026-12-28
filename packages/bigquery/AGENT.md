@@ -37,8 +37,18 @@ ailang run --entry main _smoke.ail
 HOME=/tmp ailang pkg quality --no-run --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Client ergonomics inspired by Python `google-cloud-bigquery` and R `bigrquery`, targeting the Google BigQuery REST API v2.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Google BigQuery REST API v2 reference](https://cloud.google.com/bigquery/docs/reference/rest) | specification | endpoints, field names and row encoding | Google LLC | [CC-BY-4.0 (text)](https://developers.google.com/site-policies) |
+| [google-cloud-bigquery](https://github.com/googleapis/python-bigquery) 3.47.2 | interface modelled on | Idea of query, dataset and table calls | Google LLC | [Apache-2.0](https://github.com/googleapis/python-bigquery/blob/main/LICENSE) |
+| [bigrquery (R)](https://cran.r-project.org/package=bigrquery) 1.6.3 | general inspiration | Client scope in general | Hadley Wickham, Jennifer Bryan | [MIT](https://cran.r-project.org/package=bigrquery) |
+
+Expected values in the tests: written by hand; no other program was run and no live service was called.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/bigquery) holds the same list for programs.

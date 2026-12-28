@@ -33,8 +33,20 @@ HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 HOME=/tmp ailang pkg tree
 ```
 
-## Credits & Inspiration
+## Credits
 
-Streaming file processing patterns inspired by Python `csv` and R `readr`, combining `sunholo/csv` (RFC 4180) with strict RFC 8259 NDJSON line-by-line decoding.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [NDJSON specification](https://github.com/ndjson/ndjson-spec) | specification | one JSON value per line | Thorsten Hoeger, Chris Dew, Finn Pauls and Jim Wilson | [see repository](https://github.com/ndjson/ndjson-spec) |
+
+Publications and standards:
+
+- Bray, T. (Ed.) (2017). The JavaScript Object Notation (JSON) Data Interchange Format. RFC 8259 (STD 90), IETF. <https://doi.org/10.17487/RFC8259> — JSON syntax of each NDJSON line.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/csv-stream) holds the same list for programs.

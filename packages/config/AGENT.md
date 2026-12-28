@@ -71,8 +71,21 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Typed environment-variable loading, multi-error validation, and pure `.env` parsing are inspired by **pydantic-settings**, **python-dotenv**, **R config**, and **The Twelve-Factor App** configuration conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [python-dotenv](https://github.com/theskumar/python-dotenv) 1.2.5 | interface modelled on | which .env syntax is accepted: comments, export prefix, quoting, inline comments | Saurabh Kumar and contributors | [BSD-3-Clause](https://github.com/theskumar/python-dotenv/blob/v1.2.5/LICENSE) |
+| [pydantic-settings](https://github.com/pydantic/pydantic-settings) 2.16.4 | interface modelled on | Idea of typed settings from environment variables with errors gathered together | Samuel Colvin and other contributors | [MIT](https://github.com/pydantic/pydantic-settings/blob/v2.16.4/LICENSE) |
+
+Publications and standards:
+
+- Wiggins, A. (2011). The Twelve-Factor App, III. Config. <https://12factor.net/config> — Idea of keeping configuration in the environment.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote version 0.2.0. Earlier versions are known only from the git history. The saved logs of that version show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/config) holds the same list for programs.

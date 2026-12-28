@@ -30,8 +30,18 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Directed and undirected weighted graph representations are inspired by **Python NetworkX**, with exporters targeting **Graphviz DOT** and **Mermaid.js** syntax.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Graphviz DOT language](https://graphviz.org/doc/info/lang.html) | specification | Output syntax of toDot | The Graphviz authors | [EPL-2.0](https://graphviz.org/license/) |
+| [Mermaid flowchart syntax](https://mermaid.js.org/syntax/flowchart.html) | specification | Output syntax of toMermaid | Knut Sveidqvist and contributors | [MIT](https://github.com/mermaid-js/mermaid/blob/develop/LICENSE) |
+| [NetworkX](https://github.com/networkx/networkx) 3.7 | interface modelled on | Operation names and directed/undirected behaviour | NetworkX Developers (Aric Hagberg, Dan Schult, Pieter Swart) | [BSD-3-Clause](https://github.com/networkx/networkx/blob/networkx-3.7/LICENSE.txt) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/graph-core) holds the same list for programs.

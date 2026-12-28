@@ -58,8 +58,21 @@ ailang disasm series.ail
 ailang disasm timed.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-API and semantics inspired by `pandas` (rolling windows, EWMA with `adjust=False`, fixed-bucket resampling, forward-fill `merge_asof`) and R `zoo`/`xts` time-series idioms, using compensated two-pass rolling standard deviation (`ddof=1`).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [pandas](https://github.com/pandas-dev/pandas) 3.1.2 | interface modelled on | pctChange, rolling windows, ewma with adjust=False, resample and backward merge_asof | The Pandas Development Team | [BSD-3-Clause](https://github.com/pandas-dev/pandas/blob/v3.1.2/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | rollStd values, through statistics.stdev | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Chan, T. F., Golub, G. H. and LeVeque, R. J. (1983). Algorithms for Computing the Sample Variance: Analysis and Recommendations. The American Statistician 37(3), 242-247. <https://doi.org/10.1080/00031305.1983.10483115> — Corrected two-pass variance.
+
+Expected values in the tests: Python 3.14.5 `statistics` for rolling values; otherwise formulas the writing agent coded itself in plain Python, not the credited programs.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/timeseries) holds the same list for programs.

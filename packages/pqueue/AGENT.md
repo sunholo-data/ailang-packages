@@ -40,8 +40,21 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Priority queue operations are inspired by **Python `heapq`** and **`queue.PriorityQueue`**, implemented as a purely functional pairing min-heap following **Fredman, Sedgewick, Sleator & Tarjan (1986)**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | Smallest-first push and pop | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Fredman, M. L., Sedgewick, R., Sleator, D. D. and Tarjan, R. E. (1986). The Pairing Heap: A New Form of Self-Adjusting Heap. Algorithmica 1(1), 111-129. <https://doi.org/10.1007/BF01840439> — Pairing heap.
+- Okasaki, C. (1998). Purely Functional Data Structures. Cambridge University Press. <https://doi.org/10.1017/CBO9780511530104> — Functional pairing heap.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/pqueue) holds the same list for programs.

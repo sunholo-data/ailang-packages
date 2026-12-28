@@ -1,5 +1,12 @@
 # Changelog — sunholo/uri
 
+## Unreleased
+
+- `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
+- The statement "clean-room, zero copied code" is replaced by what the records show.
+- Where notes below say "oracle", the expected values come from: Python 3.14.5 `urljoin` for eight relative references, and examples from RFC 3986 and RFC 6570.
+- Corrected comments, documentation and test names that claimed comparisons nobody had run or that were inaccurate. No behaviour change.
+
 ## 0.1.0
 
 Initial pure Layer 1 release of `sunholo/uri`:

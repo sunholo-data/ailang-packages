@@ -62,8 +62,24 @@ ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Image APIs inspired by Python `Pillow`, `pypng`, and R `png`, implementing the W3C PNG specification (filters 0–4 including Paeth reconstruction), Netpbm P6 binary PPM, and IEEE 802.3 CRC-32 (`0xedb88320`).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Netpbm PPM format](https://netpbm.sourceforge.net/doc/ppm.html) | specification | binary P6 files | The Netpbm project | [see document](https://netpbm.sourceforge.net/doc/ppm.html) |
+| [Pillow](https://github.com/python-pillow/Pillow) 13.0.0 | general inspiration | Scope of the image functions | Jeffrey 'Alex' Clark and contributors; Fredrik Lundh; Secret Labs AB | [MIT-CMU](https://github.com/python-pillow/Pillow/blob/13.0.0/LICENSE) |
+| [PyPNG](https://github.com/drj11/pypng) | general inspiration | Scope of the image functions | David Jones and contributors | [MIT](https://github.com/drj11/pypng/blob/main/LICENCE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | CRC values, compressed data and reading back the PNG output | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- W3C (2003). Portable Network Graphics (PNG) Specification (Second Edition). W3C Recommendation, 10 November 2003. <https://www.w3.org/TR/2003/REC-PNG-20031110/> — File format.
+- ITU-R Recommendation BT.601. Studio encoding parameters of digital television for standard 4:3 and wide-screen 16:9 aspect ratios. — Grayscale weights.
+
+Expected values in the tests: Python 3.14.5 `zlib`, which was run for CRC values, compressed data and reading back the PNG output.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/raster) holds the same list for programs.

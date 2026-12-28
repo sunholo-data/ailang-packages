@@ -41,8 +41,16 @@ HOME=/tmp ailang pkg quality --no-run --strict .
 HOME=/tmp ailang pkg tree
 ```
 
-## Credits & Inspiration
+## Credits
 
-Reshaping and missing-data verbs (`pivotLonger`, `pivotWider`, `separate`, `unite`, `fillDown`, `fillUp`, `dropNa`, `replaceNa`) inspired by R `tidyr` and `pandas`.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [tidyr (R)](https://cran.r-project.org/package=tidyr) 1.3.2 | interface modelled on | Names and behaviour of the pivot, separate, unite, fill and missing-value verbs | Hadley Wickham, Davis Vaughan, Maximilian Girlich | [MIT](https://cran.r-project.org/package=tidyr) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/table-reshape) holds the same list for programs.

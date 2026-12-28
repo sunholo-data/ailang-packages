@@ -79,8 +79,24 @@ match execute(req) {
 | `requireField` | `(Json, string) -> Result[string, string]` | Extract required string field |
 | `extractNextLink` | `[Header] -> Option[string]` | Parse RFC 8288 `Link: <url>; rel="next"` |
 
-## Credits & Inspiration
+## Credits
 
-Request builders, typed HTTP error classification, auth headers, and pagination helpers are inspired by **Python requests**, **HTTPX**, and **R httr2**, following **RFC 8288** (`Link` header pagination), **RFC 9110** (HTTP status semantics), and **RFC 6750** (`Bearer` authorization headers).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [httr2 (R)](https://cran.r-project.org/package=httr2) 1.3.0 | general inspiration | Building a request step by step from an options value | Hadley Wickham, Maximilian Girlich | [MIT](https://cran.r-project.org/package=httr2) |
+| [Requests](https://github.com/psf/requests) 2.34.2 | general inspiration | General request/response helper vocabulary | Kenneth Reitz and contributors | [Apache-2.0](https://github.com/psf/requests/blob/v2.34.2/LICENSE) |
+| [HTTPX](https://github.com/encode/httpx) 0.29.0 | general inspiration | Separating network errors from status errors | Tom Christie; Encode OSS Ltd | [BSD-3-Clause](https://github.com/encode/httpx/blob/0.29.0/LICENSE.md) |
+
+Publications and standards:
+
+- Nottingham, M. (2017). Web Linking. RFC 8288, IETF. <https://www.rfc-editor.org/rfc/rfc8288> — Link header with rel=next.
+- Jones, M. & Hardt, D. (2012). The OAuth 2.0 Authorization Framework: Bearer Token Usage. RFC 6750, IETF. <https://www.rfc-editor.org/rfc/rfc6750> — Authorization: Bearer header.
+- Fielding, R., Nottingham, M. & Reschke, J. (eds.) (2022). HTTP Semantics. RFC 9110, IETF. <https://www.rfc-editor.org/rfc/rfc9110> — Status code classes.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote version 0.2.0. Earlier versions are known only from the git history. The saved logs of that version show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/http-helpers) holds the same list for programs.

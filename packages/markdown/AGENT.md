@@ -24,8 +24,23 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Block/inline AST parser and renderer inspired by `markdown-it-py`, R `commonmark`, and the CommonMark specification, extended with XSS-safe HTML escaping and URL scheme sanitization.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [CommonMark specification](https://spec.commonmark.org/0.31.2/) 0.31.2 | specification | Block and inline rules for the supported subset, and node names | John MacFarlane | [CC-BY-SA-4.0 (text)](https://github.com/commonmark/commonmark-spec/blob/0.31.2/LICENSE) |
+| [GitHub Flavored Markdown specification](https://github.github.com/gfm/) 0.29-gfm | specification | Pipe tables | GitHub, Inc.; John MacFarlane (CommonMark) | [CC-BY-SA-4.0 (text)](https://github.github.com/gfm/) |
+| [markdown-it-py](https://github.com/executablebooks/markdown-it-py) 4.4.0 | general inspiration | Parse to nodes, then render | Chris Sewell; ExecutableBookProject; Vitaly Puzrin, Alex Kocharin (markdown-it) | [MIT](https://github.com/executablebooks/markdown-it-py/blob/v4.4.0/LICENSE) |
+| [commonmark (R)](https://cran.r-project.org/package=commonmark) 2.0.0 | general inspiration | Parse to nodes, then render | Jeroen Ooms; John MacFarlane (cmark) | [BSD-2-Clause](https://cran.r-project.org/package=commonmark) |
+
+Publications and standards:
+
+- MacFarlane, J. (2024). CommonMark Spec, version 0.31.2. <https://spec.commonmark.org/0.31.2/> — Rules for headings, fences, quotes, lists, code spans, links.
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/markdown) holds the same list for programs.

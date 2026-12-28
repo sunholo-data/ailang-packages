@@ -25,8 +25,22 @@ HOME=/tmp ailang pkg tree
 ailang disasm pca.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-Feature scalers, imputers, one-hot encoding, L2 normalization, and PCA conventions inspired by `scikit-learn` (`sklearn.preprocessing`) and R `recipes`, using power iteration with Hotelling (1933) deflation for PCA.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [scikit-learn](https://github.com/scikit-learn/scikit-learn) 1.10.0 | interface modelled on | StandardScaler, MinMaxScaler, RobustScaler, SimpleImputer, OneHotEncoder names and conventions | The scikit-learn developers | [BSD-3-Clause](https://github.com/scikit-learn/scikit-learn/blob/1.10.0/COPYING) |
+| [recipes (R)](https://cran.r-project.org/package=recipes) 1.4.0 | general inspiration | Preprocessing steps in general | Max Kuhn, Hadley Wickham, Emil Hvitfeldt | [MIT](https://cran.r-project.org/package=recipes) |
+
+Publications and standards:
+
+- Hotelling, H. (1933). Analysis of a complex of statistical variables into principal components. Journal of Educational Psychology, 24, 417-441 and 498-520. <https://doi.org/10.1037/h0071325> — PCA and deflation.
+- Smith, L. I. (2002). A tutorial on Principal Components Analysis. University of Otago, Computer Science Technical Report OUCS-2002-12. — Source of the PCA test points.
+
+Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs. The PCA example uses the ten points believed to come from Lindsay Smith's tutorial.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/ml-preprocess) holds the same list for programs.

@@ -62,8 +62,26 @@ ailang disasm bessel.ail
 ailang disasm normal.ail
 ```
 
-## Credits & Inspiration
+## Credits
 
-Design and numerical methods inspired by `scipy.special`, R `stats`, *Numerical Recipes* (`incBeta` argument order `(a, b, x)`), W. Lentz's modified continued fraction algorithm (`incGammaP`, `incGammaQ`, `incBeta`), J. C. P. Miller's backward recurrence and Hankel asymptotic expansions (`besselJ0`, `besselJ1`), and Peter Acklam's normal quantile approximation with Halley polish (`normalInvCdf`).
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Inverse normal algorithm](https://web.archive.org/web/20151030215612/http://home.online.no/~pjacklam/notes/invnorm/) | close to | Inverse normal coefficients, break point and refinement step | Peter John Acklam | [free for any purpose, credit requested](https://web.archive.org/web/20151030215612/http://home.online.no/~pjacklam/notes/invnorm/) |
+| [Numerical Recipes](https://numerical.recipes/) | method from | Named in the source for the incomplete beta function and its argument order | William H. Press, Saul A. Teukolsky, William T. Vetterling, Brian P. Flannery | [see publisher](https://numerical.recipes/) |
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | Function scope and betainc argument order | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+
+Publications and standards:
+
+- Lentz, W. J. (1976). Generating Bessel functions in Mie scattering calculations using continued fractions. Applied Optics 15(3), 668-671. <https://doi.org/10.1364/AO.15.000668> — Continued fraction evaluation.
+- Thompson, I. J. and Barnett, A. R. (1986). Coulomb and Bessel functions of complex arguments and order. Journal of Computational Physics 64(2), 490-509. <https://doi.org/10.1016/0021-9991(86)90046-X> — Modified Lentz method.
+- Abramowitz, M. and Stegun, I. A. (1964). Handbook of Mathematical Functions. National Bureau of Standards. — Bessel function expansions 9.2.5-9.2.10.
+
+The review of sources for the incomplete gamma and beta functions is not finished, so this list may be incomplete.
+
+Expected values in the tests: the Python 3.14.5 `math` module and the writing agent's own 60-digit decimal code; SciPy was not run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/special-math) holds the same list for programs.

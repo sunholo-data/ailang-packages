@@ -44,8 +44,17 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Parameterized SQL AST construction and multi-dialect rendering are inspired by **SQLAlchemy Core (`sqlalchemy.sql`)**, **PyPika**, and **R `DBI::sqlInterpolate`**, targeting **DuckDB**, **SQLite**, and **PostgreSQL** placeholder and quoting conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [SQLAlchemy](https://github.com/sqlalchemy/sqlalchemy) 2.1.10 | interface modelled on | Composable select, where, join and bound parameters | Mike Bayer; SQLAlchemy authors and contributors | [MIT](https://github.com/sqlalchemy/sqlalchemy/blob/rel_2_1_10/LICENSE) |
+| [PyPika](https://github.com/kayak/pypika) 0.51.1 | interface modelled on | Query-builder vocabulary | Timothy Heys; Kayak Germany, GmbH | [Apache-2.0](https://github.com/kayak/pypika/blob/v0.51.1/LICENSE.txt) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/sql-builder) holds the same list for programs.

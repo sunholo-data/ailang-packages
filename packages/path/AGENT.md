@@ -57,8 +57,17 @@ ailang test --package .
 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Pure POSIX path manipulation and glob matching are inspired by **Python `posixpath`**, **`pathlib.PurePosixPath`**, **R fs**, and **POSIX** path/glob conventions.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [POSIX.1 (The Open Group Base Specifications)](https://pubs.opengroup.org/onlinepubs/9699919799/) | specification | Trailing-slash behaviour, * ? and bracket patterns | IEEE and The Open Group | [see document](https://pubs.opengroup.org/onlinepubs/9699919799/) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | normalize, join, splitExt, stem, relative, fnmatch names and general behaviour | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Expected values in the tests: written by hand; no other program was run.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/path) holds the same list for programs.

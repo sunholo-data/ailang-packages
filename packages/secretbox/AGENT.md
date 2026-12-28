@@ -2,6 +2,8 @@
 
 Layer 1 pure authenticated encryption & KDF envelope (`[effects] max = []`, zero external package dependencies).
 
+This is **not** the NaCl/libsodium `secretbox` construction and cannot exchange boxes with it: it uses AES-256-GCM with a 12-byte nonce and its own `sbx1.` text format. Never reuse a nonce with the same key.
+
 **Requires AILANG >=1.8.0 (Core-6 `std/crypto`)** — uses `aesGcmEncrypt`, `aesGcmDecrypt`, `hkdfSha256`, and `pbkdf2Sha256` with explicit nonces, salts, and AAD (zero hidden `Rand` or `Clock` effects).
 
 ## Import Paths
@@ -53,8 +55,26 @@ ailang run --entry main _smoke.ail
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Authenticated encryption envelope inspired by Python `cryptography` (Fernet/AEAD), `PyNaCl` `SecretBox`, and R `sodium`, implementing NIST SP 800-38D (AES-256-GCM), RFC 5869 (HKDF-SHA256), RFC 7914 §11 / PKCS#5 PBKDF2-HMAC-SHA256, and RFC 4648 §5 unpadded base64url.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room Apache-2.0 AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [PyNaCl](https://github.com/pyca/pynacl) 1.6.2 | interface modelled on | The name and the idea of one sealed box per key and nonce; different algorithm and format | The PyNaCl developers | [Apache-2.0](https://github.com/pyca/pynacl/blob/1.6.2/LICENSE) |
+| [Go standard library](https://go.dev/) | answers checked against | AES-256-GCM outputs | The Go Authors | [BSD-3-Clause](https://go.dev/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | PBKDF2 and HKDF outputs | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Publications and standards:
+
+- Dworkin, M. (2007). Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC. NIST Special Publication 800-38D. <https://doi.org/10.6028/NIST.SP.800-38D> — AES-GCM.
+- McGrew, D. A. & Viega, J. The Galois/Counter Mode of Operation (GCM). Submission to NIST. — AES-256-GCM test cases 15 and 16.
+- Krawczyk, H. & Eronen, P. (2010). HMAC-based Extract-and-Expand Key Derivation Function (HKDF). RFC 5869, IETF. <https://www.rfc-editor.org/rfc/rfc5869> — HKDF-SHA256 and test cases 1 and 3.
+- Moriarty, K. (ed.), Kaliski, B. & Rusch, A. (2017). PKCS #5: Password-Based Cryptography Specification Version 2.1. RFC 8018, IETF. <https://www.rfc-editor.org/rfc/rfc8018> — PBKDF2.
+- Josefsson, S. (2006). The Base16, Base32, and Base64 Data Encodings. RFC 4648, IETF. <https://www.rfc-editor.org/rfc/rfc4648> — base64url text form.
+
+Expected values in the tests: the Go standard library for AES-256-GCM, and Python `hashlib` and `hmac` for PBKDF2 and HKDF.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/secretbox) holds the same list for programs.

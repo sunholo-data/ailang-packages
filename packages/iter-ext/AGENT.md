@@ -47,8 +47,18 @@ ailang test --package .
 HOME=/tmp ailang pkg quality --strict .
 ```
 
-## Credits & Inspiration
+## Credits
 
-Sequence combinators (`windows`, `scan`, `cartesianProduct`, `combinations`, `permutations`, `zipLongest`, `interleave`, etc.) and pull-iterator stepping are inspired by **Python `itertools`**, **more-itertools**, and **R purrr**.
+This package builds on the work of others, and we are grateful to them. It is not affiliated with or endorsed by any project or person named here.
 
-This is a clean-room **Apache-2.0** AILANG implementation (zero copied code).
+| Project | Relationship | What | Authors | Licence |
+|---|---|---|---|---|
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | interface modelled on | pairwise, combinations, permutations, product and zip_longest behaviour and order | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+| [more-itertools](https://github.com/more-itertools/more-itertools) 11.2.1 | interface modelled on | windows, chunks and interleave | Erik Rose and contributors | [MIT](https://github.com/more-itertools/more-itertools/blob/v11.2.1/LICENSE) |
+| [Python (CPython)](https://github.com/python/cpython) 3.14.5 | answers checked against | pairwise, scan, groupRuns, cartesianProduct, combinations, permutations, zipLongest and cycleTake examples | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
+
+Expected values in the tests: Python 3.14.5 `itertools`, which was run for the main cases; the rest are written by hand.
+
+AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+
+`CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/iter-ext) holds the same list for programs.
