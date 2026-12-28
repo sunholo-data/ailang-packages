@@ -1,0 +1,29 @@
+# New harness
+
+Answer a few questions and get a coding agent of your own: one AILANG file, built from packages, that is yours to change.
+
+```sh
+ailang install sunholo/new_harness
+new-harness                                              # asks
+new-harness tidy --about "You tidy folders." --without web,mcp
+./tidy/tidy                                              # start it
+```
+
+| Part | What it adds | Package |
+|---|---|---|
+| `web` | Reads web pages, and searches the web | [`web_pages`](../web-pages) |
+| `mcp` | Tools from MCP servers | [`mcp_servers`](../mcp-servers) |
+| `helpers` | Hands parts of a job to helpers | [`subagents`](../subagents) |
+| `skills` | Folders with instructions for a kind of work | [`skills`](../skills) |
+| `todo` | A to-do list the model keeps | [`todo`](../todo) |
+| `questions` | Questions with choices for you | [`questions`](../questions) |
+| `undo` | `/undo`, `/redo` and `/rewind` | [`undo`](../undo) |
+
+Every harness has a chat, streaming Markdown, six tools for files and commands, saved sessions, room for long conversations,
+tools the model writes itself, and Claude or OpenAI. With no parts it is about 250 lines, and with all of them about 380.
+What you leave out is not in the code or its dependencies, and without `web` and `mcp` it doesn't ask AILANG for `Net` either.
+
+> [!WARNING]
+> The harness runs the model's commands and writes files without asking first.
+
+It writes to a new folder with the harness's name, fetches the packages and checks that the result compiles.

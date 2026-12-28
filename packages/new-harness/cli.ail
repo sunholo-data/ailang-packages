@@ -1,0 +1,117 @@
+module sunholo/new_harness/cli
+
+-- Asks what the new harness should be, or takes it from the command line, and makes it.
+import std/env (getArgs, getEnvOr)
+import std/io (println, print, flush, readLineOpt, exit)
+import std/list (any, filter, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (join, split, startsWith, toLower, trim)
+import std/terminal (info)
+import ./make (make)
+import ./plan (Part, Plan, badName, partIds, parts)
+
+-- `asks` is true until the command line says which parts to have.
+export type Wanted = { name: string, about: string, parts: [string], asks: bool }
+
+pure func ids(list: string) -> [string] = filter(\i. i != "", map(trim, split(list, ",")))
+
+pure func unknown(list: string) -> [string] = filter(\i. not any(\p. p == i, partIds()), ids(list))
+
+pure func chosen(list: string, w: Wanted, keep: bool, rest: [string]) -> Result[Wanted, string] = match unknown(list) {
+  [] => read(rest, { w | asks: false, parts: filter(\p. any(\i. i == p, ids(list)) == keep, partIds()) }),
+  bad :: _ => Err("there is no part called ${bad}. The parts are ${join(", ", partIds())}")
+}
+
+pure func read(args: [string], w: Wanted) -> Result[Wanted, string] = match args {
+  [] => Ok(w),
+  "--about" :: text :: rest => read(rest, { w | about: text }),
+  "--without" :: list :: rest => chosen(list, w, false, rest),
+  "--only" :: list :: rest => chosen(list, w, true, rest),
+  "--all" :: rest => read(rest, { w | asks: false, parts: partIds() }),
+  a :: rest => if startsWith(a, "-") || w.name != "" then Err("I don't know what to do with ${a}") else match badName(a) { "" => read(rest, { w | name: a }), why => Err(why) }
+}
+
+export pure func wanted(args: [string]) -> Result[Wanted, string] ! {}
+ensures { match result { Ok(w) => w.name == "" || badName(w.name) == "", Err(why) => why != "" } }
+= read(args, { name: "", about: "", parts: partIds(), asks: true })
+
+pure func usage() -> string = "usage: new-harness [NAME] [--about \"You are ...\"] [--all | --without PART,PART | --only PART,PART]\nparts: ${join(", ", partIds())}"
+
+func line(question: string) -> Option[string] ! {IO} {
+  print(question)
+  flush()
+  match readLineOpt() { Some(l) => Some(trim(l)), None => None }
+}
+
+func askName(name: string) -> Option[string] ! {IO} = if name != "" then Some(name) else match line("What is it called? ") {
+  None => None,
+  Some(n) => match badName(n) {
+    "" => Some(n),
+    why => {
+      println("  ${why}")
+      askName("")
+    }
+  }
+}
+
+func askPart(p: Part) -> Option[bool] ! {IO} = match line("${p.ask} [Y/n] ") {
+  None => None,
+  Some(a) => match toLower(a) {
+    "" => Some(true), "y" => Some(true), "yes" => Some(true), "n" => Some(false), "no" => Some(false),
+    _ => {
+      println("  y or n")
+      askPart(p)
+    }
+  }
+}
+
+func askParts(ps: [Part]) -> Option[[string]] ! {IO} = match ps {
+  [] => Some([]),
+  p :: rest => match askPart(p) {
+    None => None,
+    Some(yes) => match askParts(rest) { None => None, Some(more) => Some(if yes then p.id :: more else more) }
+  }
+}
+
+-- None if the person leaves with Ctrl-D.
+func asked(w: Wanted) -> Option[Plan] ! {IO} = match askName(w.name) {
+  None => None,
+  Some(name) => match (if w.about != "" then Some(w.about) else line("What should the model be told it is? Enter for a coding agent.\n> ")) {
+    None => None,
+    Some(about) => match askParts(parts()) { None => None, Some(on) => Some({ name: name, about: about, parts: on }) }
+  }
+}
+
+func built(p: Plan, ailang: string) -> int ! {IO, FS, Process} {
+  println("Making ${p.name} ...")
+  match make(p.name, p, ailang) {
+    Err(why) => {
+      println(why)
+      1
+    },
+    Ok(_) => {
+      println("Done, and it checks. Start it with ./${p.name}/${p.name}\nIt is yours to change: everything is in ${p.name}/main.ail, and ${p.name}/README.md says more.")
+      0
+    }
+  }
+}
+
+-- Makes the harness in a folder with its name, here. Gives the exit code.
+export func start(args: [string], ailang: string) -> int ! {IO, FS, Process}
+requires { ailang != "" }
+ensures { result == 0 || result == 1 }
+{
+  let keyboard = match info() { Ok(i) => i.input_tty, Err(_) => false }
+  match wanted(args) {
+    Err(why) => {
+      println("${why}\n${usage()}")
+      1
+    },
+    Ok(w) => if w.asks && keyboard then (match asked(w) { Some(p) => built(p, ailang), None => { println(""); 1 } })
+      else if w.name == "" then { println("give it a name\n${usage()}"); 1 }
+      else built({ name: w.name, about: w.about, parts: w.parts }, ailang)
+  }
+}
+
+export func main() -> () ! {IO, FS, Env, Process} = exit(start(getArgs(), getEnvOr("AILANG", "ailang")))
