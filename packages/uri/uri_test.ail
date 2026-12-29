@@ -1,8 +1,9 @@
 module sunholo/uri/uri_test
 
+import std/list (all)
 import std/map (empty, fromList)
 import std/result (Ok, Err)
-import std/string (startsWith)
+import std/string (contains, startsWith)
 import ./uri (
   QueryParam, Uri, UriError, InvalidUri,
   parse, format, normalizeDotSegments, joinPath,
@@ -10,10 +11,13 @@ import ./uri (
   removeQuery, withoutFragment, expandTemplate
 )
 
+func blank() -> Uri ! {} =
+  { scheme: "", hasAuthority: false, userinfo: "", host: "", port: "", path: "", query: [], fragment: "" }
+
 func mustParse(s: string) -> Uri ! {} {
   match parse(s) {
     Ok(u) => u,
-    Err(_) => { scheme: "", host: "", port: "", path: "", query: [], fragment: "" }
+    Err(_) => blank()
   }
 }
 
@@ -95,11 +99,102 @@ test "oracle expandTemplate: RFC 6570 Level 1-3" {
   expandTemplate("static/path", empty()) == "static/path"
 }
 
+func same(s: string) -> bool ! {} =
+  match parse(s) { Ok(u) => format(u) == s, Err(_) => false }
+
+func refused(s: string) -> bool ! {} =
+  match parse(s) { Ok(_) => false, Err(_) => true }
+
+test "percent-encoded characters stay encoded through parse and format" {
+  all(same, [
+    "http://e.com/a%0D%0AX-Evil:%201", "http://e.com/a%0a", "http://e.com/a%00b", "http://e.com/a%3Fadmin=1",
+    "http://e.com/a%23b", "http://e.com/a%2Fb", "http://e.com/a%2fb", "http://e.com/x%20y", "http://e.com/%2e%2e/secret",
+    "http://e.com/caf%C3%A9", "http://e.com/%FF%FE", "http://e.com/a%25%32%46b", "http://e.com/%5C%5Cevil.com",
+    "http://e.com/#a%0D%0Ab", "http://e.com/#a%23b", "http://e.com/?q=a%0D%0Ab%26c%3Dd%23e",
+    "http://us%40er:p%2Fw@e.com/x"
+  ])
+}
+
+test "every component survives: RFC 3986 1.1.2 examples, file, user information, empty authority" {
+  all(same, [
+    "ftp://ftp.is.co.za/rfc/rfc1808.txt", "http://www.ietf.org/rfc/rfc2396.txt", "mailto:John.Doe@example.com",
+    "news:comp.infosystems.www.servers.unix", "tel:+1-816-555-1212", "telnet://192.0.2.16:80/",
+    "urn:oasis:names:specification:docbook:dtd:xml:4.1.2", "g:h", "file:///etc/hosts", "file:/etc/hosts",
+    "sqlite:///x.db", "app:/callback", "http://user:pw@e.com/x", "http://user@[::1]:80/", "http://[fe80::1%25en0]/",
+    "http://[v1.a]/", "mailto:a@b.c?subject=hi%20there", "//cdn.e.com/x", "a/b", "./a:b", "/a//b", "http:////e.com/x"
+  ])
+}
+
+test "raw characters a URI may not hold are encoded, malformed input is refused" {
+  let f = \s. format(mustParse(s));
+  f("http://e.com/a b") == "http://e.com/a%20b" &&
+  f("http://e.com/café#é") == "http://e.com/caf%C3%A9#%C3%A9" &&
+  f("http://e.com/\\evil") == "http://e.com/%5Cevil" &&
+  all(refused, [
+    "", "http://e.com/a\r\nb", "http://e.com/a\u{0}", "http://e.com/%zz", "http://e.com/%2", "http://e.com/#%",
+    "http://e.com:80x/", "http://[::1/", "http://[e.com]/", "http://[::1]x/", "ht tp://e.com/", "1a:b", ":x",
+    "http://good.com%2F.evil.com/", "http://e%0D.com/", "http://good.com\\@evil.com/", "http://a@b@c/", "http://e com/"
+  ])
+}
+
+test "format: a hand-made field cannot run into the next component" {
+  let u = { blank() | scheme: "http", host: "e.com", path: "/p" };
+  let r = { blank() | path: "/p" };
+  format({ u | path: "/a?b#c\r\nd" }) == "http://e.com/a%3Fb%23c%0D%0Ad" &&
+  format({ u | path: "/100%" }) == "http://e.com/100%25" &&
+  format({ u | path: "x" }) == "http://e.com/x" &&
+  format({ u | host: "e.com/evil?" }) == "http://e.com%2Fevil%3F/p" &&
+  format({ u | port: "80@evil.com/" }) == "http://e.com:80%40evil.com%2F/p" &&
+  format({ u | userinfo: "a@evil.com/" }) == "http://a%40evil.com%2F@e.com/p" &&
+  format({ u | fragment: "a\nb" }) == "http://e.com/p#a%0Ab" &&
+  format({ r | path: "//evil.com/x" }) == "/.//evil.com/x" &&
+  format({ r | path: "javascript:x" }) == "./javascript:x"
+}
+
+test "resolveRelative: RFC 3986 5.4 examples" {
+  let b = mustParse("http://a/b/c/d;p?q=1");
+  all(\(ref, want). (match resolveRelative(b, ref) { Ok(u) => format(u) == want, Err(_) => false }), [
+    ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"), ("/g", "http://a/g"),
+    ("//g", "http://g"), ("?y=2", "http://a/b/c/d;p?y=2"), ("g?y=2", "http://a/b/c/g?y=2"), ("#s", "http://a/b/c/d;p?q=1#s"),
+    ("g#s", "http://a/b/c/g#s"), ("g?y=2#s", "http://a/b/c/g?y=2#s"), (";x", "http://a/b/c/;x"), ("g;x", "http://a/b/c/g;x"),
+    ("g;x?y=2#s", "http://a/b/c/g;x?y=2#s"), ("", "http://a/b/c/d;p?q=1"), (".", "http://a/b/c/"), ("./", "http://a/b/c/"),
+    ("..", "http://a/b/"), ("../", "http://a/b/"), ("../g", "http://a/b/g"), ("../..", "http://a/"), ("../../", "http://a/"),
+    ("../../g", "http://a/g"), ("../../../g", "http://a/g"), ("../../../../g", "http://a/g"), ("/./g", "http://a/g"),
+    ("/../g", "http://a/g"), ("g.", "http://a/b/c/g."), (".g", "http://a/b/c/.g"), ("g..", "http://a/b/c/g.."),
+    ("..g", "http://a/b/c/..g"), ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"), ("g/./h", "http://a/b/c/g/h"),
+    ("g/../h", "http://a/b/c/h"), ("g;x=1/./y", "http://a/b/c/g;x=1/y"), ("g;x=1/../y", "http://a/b/c/y"),
+    ("g?y=./x", "http://a/b/c/g?y=.%2Fx"), ("g#s/../x", "http://a/b/c/g#s/../x"), ("http:g", "http:g")
+  ])
+}
+
+test "resolveRelative: encoded separators and dots are data" {
+  let r = \b ref. match resolveRelative(mustParse(b), ref) { Ok(u) => format(u), Err(_) => "ERR" };
+  r("http://e.com/p/q", "x%2F..%2F..%2Fy") == "http://e.com/p/x%2F..%2F..%2Fy" &&
+  r("http://e.com/p/q", "%2e%2e/y") == "http://e.com/p/%2e%2e/y" &&
+  r("http://e.com/p/q", "a%0D%0Ab") == "http://e.com/p/a%0D%0Ab" &&
+  r("http://e.com/p?x=1#old", "") == "http://e.com/p?x=1" &&
+  r("http://e.com/p?x=1", "#a?b") == "http://e.com/p?x=1#a?b" &&
+  r("http://e.com/p?x=1", "?") == "http://e.com/p" &&
+  r("http://e.com/a//b", "c") == "http://e.com/a//c" &&
+  r("http://u:p@e.com/a", "b") == "http://u:p@e.com/b" &&
+  r("file:///a/b", "../c") == "file:///c" &&
+  r("/a/b", "/..//evil.com") == "/.//evil.com" &&
+  normalizeDotSegments("/..//evil.com") == "/.//evil.com" &&
+  normalizeDotSegments("/a//b/../c") == "/a//c"
+}
+
+test "expandTemplate: reserved expansion keeps existing escapes (RFC 6570 3.2.3)" {
+  let vars = fromList([("base", "http://e.com/a%2Fb"), ("half", "50%"), ("bad", "a\r\nb")]);
+  expandTemplate("{+base}", vars) == "http://e.com/a%2Fb" &&
+  expandTemplate("{+half}{half}", vars) == "50%2550%25" &&
+  expandTemplate("{+bad}", vars) == "a%0D%0Ab"
+}
+
 -- Property tests
 
 property "withoutFragment always clears fragment and preserves format prefix" {
   forall(frag: string) =>
-    let u = { scheme: "https", host: "example.com", port: "", path: "/a", query: [], fragment: frag } in
+    let u = { blank() | scheme: "https", host: "example.com", path: "/a", fragment: frag } in
     let c = withoutFragment(u) in
     c.fragment == "" && format(c) == "https://example.com/a"
 }
@@ -111,6 +206,12 @@ property "normalizeDotSegments preserves absolute leading slash" {
 
 property "removeQuery after withQuery drops the key" {
   forall(val: string) =>
-    let u = { scheme: "https", host: "example.com", port: "", path: "/", query: [], fragment: "" } in
+    let u = { blank() | scheme: "https", host: "example.com", path: "/" } in
     removeQuery(withQuery(u, "k", val), "k").query == []
+}
+
+property "format of any path: no live separator, and parsing gives the same address" {
+  forall(p: string, f: string) =>
+    let s = format({ blank() | scheme: "https", host: "example.com", path: "/${p}", fragment: f }) in
+    same(s) && not contains(s, "?") && not contains(s, "\n") && not contains(s, " ")
 }
