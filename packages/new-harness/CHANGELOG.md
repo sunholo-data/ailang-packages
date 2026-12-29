@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+- With `terminal_ui` 0.6.0. From `harness_starter` 0.22.1.
+
 ## 0.8.0
 
 - The part `documents` also makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and changes words in a Word file.
