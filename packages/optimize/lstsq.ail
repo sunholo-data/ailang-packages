@@ -1,0 +1,177 @@
+-- Least-squares curve fitting with Levenberg-Marquardt, in the style of SciPy's
+-- curve_fit: fitted parameter values, the weighted sum of squared residuals
+-- (chi-square), and the parameter covariance matrix for standard errors.
+module sunholo/optimize/lstsq
+import std/array (fromList, get as arrGet, length as arrLen, set as arrSet, toList)
+import std/list (all, foldl, length as listLen, map, nth, range, reverse, zip, zipWith)
+import std/math (absFloat, intToFloat, isFinite, sqrt)
+import std/numeric (solveLinear, transpose)
+import std/option (None, Option, Some)
+import ./config (ConvergedGrad, ConvergedTol, InvalidConfig, LineSearchFailed, MaxIterations, NonFiniteValue, OptConfig, StopReason, isValidConfig, maxFloat, vecNorm)
+
+-- One (x, y, weight) observation; w = 1/sigma (w = 1 for the unweighted case).
+type DataPt = { x: float, y: float, w: float }
+
+-- Result of a least-squares fit. `covariance` is the flat row-major (n x n)
+-- parameter covariance matrix C = (J^T W J)^-1 * s^2 with s^2 = fx / (m - n),
+-- matching SciPy's curve_fit default (absolute_sigma=False); standard errors
+-- are sqrt(C[j][j]). It is None when there are fewer data points than
+-- parameters (m <= n), when J^T W J is singular, or the fit did not converge.
+export type FitResult = {
+  converged: bool,
+  p: Array[float],  -- fitted parameter values
+  fx: float,  -- weighted sum of squared residuals (chi-square)
+  iterations: int,  -- outer LM iterations (accepted or rejected attempts)
+  reason: StopReason,
+  covariance: Option[Array[float]]
+}
+
+-- Maximum damping factor before giving up (lambda grows x10 per rejected step).
+pure func lambdaMax() -> float = 1e+20
+
+pure func zipData(xs: [float], ys: [float], ws: [float], acc: [DataPt]) -> [DataPt] = match xs {
+  x :: xr => match ys {
+    y :: yr => match ws {
+      w :: wr => zipData(xr, yr, wr, { x: x, y: y, w: w } :: acc),
+      _ => reverse(acc)
+    },
+    _ => reverse(acc)
+  },
+  _ => reverse(acc)
+}
+
+pure func weightList(sigmas: Option[[float]], m: int) -> [float] = match sigmas {
+  None => map(\_. 1.0, range(0, m)),
+  Some(ss) => map(\s. 1.0 / s, ss)
+}
+
+-- Weighted residual vector: r_i = (y_i - model(x_i, p)) / sigma_i.
+pure func residuals(model: (float, Array[float]) -> float, pts: [DataPt], p: Array[float]) -> [float] =
+  map(\d. (d.y - model(d.x, p)) * d.w, pts)
+
+pure func ssrOf(rs: [float]) -> float = foldl(\acc r. acc + r * r, 0.0, rs)
+
+pure func allFiniteL(xs: [float]) -> bool = all(\x. isFinite(x), xs)
+
+-- Central finite-difference column k of the scaled Jacobian, step h = fdEps * max(1, |p_k|).
+pure func jacCol(model: (float, Array[float]) -> float, pts: [DataPt], p: Array[float], k: int, h: float) -> [float] {
+  let pk = arrGet(p, k)
+  let twoH = 2.0 * h
+  map(\d. (model(d.x, arrSet(p, k, pk + h)) - model(d.x, arrSet(p, k, pk - h))) * d.w / twoH, pts)
+}
+
+pure func buildColumns(model: (float, Array[float]) -> float, pts: [DataPt], p: Array[float], fdEps: float, k: int, acc: [[float]]) -> [[float]] =
+  if k < 0 then acc else {
+    let h = fdEps * maxFloat(1.0, absFloat(arrGet(p, k)))
+    buildColumns(model, pts, p, fdEps, k - 1, jacCol(model, pts, p, k, h) :: acc)
+  }
+
+pure func dotL(a: [float], b: [float]) -> float = foldl(\acc (x, y). acc + x * y, 0.0, zip(a, b))
+
+pure func normL(xs: [float]) -> float = sqrt(foldl(\acc x. acc + x * x, 0.0, xs))
+
+-- Normal matrix A = J^T W J (columns already scaled by weights).
+pure func normalMatrix(cols: [[float]]) -> [[float]] = map(\cj. map(\ck. dotL(cj, ck), cols), cols)
+
+-- Gradient of chi2: g = J^T r.
+pure func normalGrad(cols: [[float]], r: [float]) -> [float] = map(\ck. dotL(ck, r), cols)
+
+-- Marquardt damping: row j of A + lambda * diag(A), with a unit fallback on the
+-- diagonal for degenerate (all-zero) parameter columns.
+pure func dampedRow(row: [float], j: int, lambda: float) -> [float] {
+  let djj0 = match nth(row, j) {
+    Some(v) => v,
+    None => 1.0
+  }
+  let djj = if isFinite(djj0) && djj0 > 0.0 then djj0 else 1.0
+  zipWith(\a k. if k == j then a + lambda * djj else a, row, range(0, listLen(row)))
+}
+
+pure func dampedLoop(A: [[float]], j: int, lambda: float) -> [[float]] = match A {
+  [] => [],
+  row :: rest => dampedRow(row, j, lambda) :: dampedLoop(rest, j + 1, lambda)
+}
+
+pure func addVec(p: Array[float], delta: [float]) -> Array[float] = fromList(zipWith(\a b. a + b, toList(p), delta))
+
+pure func unitVec(k: int, j: int, acc: [float]) -> [float] =
+  if j < 0 then acc else unitVec(k, j - 1, (if j == k then 1.0 else 0.0) :: acc)
+
+-- Columns of A^-1 by solving A c_k = e_k for k = 0..n-1 (Gaussian elimination
+-- with partial pivoting from std/numeric).
+pure func invColsLoop(A: [[float]], n: int, k: int, acc: [[float]]) -> Option[[[float]]] =
+  if k >= n then Some(reverse(acc)) else match solveLinear(A, unitVec(k, n - 1, [])) {
+    None => None,
+    Some(col) => invColsLoop(A, n, k + 1, col :: acc)
+  }
+
+-- Parameter covariance: C = A^-1 * s^2 with s^2 = fx / (m - n) (SciPy's
+-- absolute_sigma=False); None when m <= n or A is singular.
+pure func covarianceOf(A: [[float]], fx: float, m: int, n: int) -> Option[Array[float]] {
+  let dof = m - n
+  if dof <= 0 then None else match invColsLoop(A, n, 0, []) {
+    None => None,
+    Some(cols) => {
+      let rows = transpose(cols)
+      let s2 = fx / intToFloat(dof)
+      Some(fromList(foldl(\acc row. acc ++ map(\v. v * s2, row), [], rows)))
+    }
+  }
+}
+
+-- Assemble the result, recomputing the normal matrix at the final parameters.
+pure func finish(model: (float, Array[float]) -> float, pts: [DataPt], p: Array[float], fx: float, iterations: int, reason: StopReason, converged: bool, fdEps: float, n: int, m: int) -> FitResult {
+  let A = normalMatrix(buildColumns(model, pts, p, fdEps, n - 1, []));
+  { converged: converged, p: p, fx: fx, iterations: iterations, reason: reason, covariance: covarianceOf(A, fx, m, n) }
+}
+
+pure func lmLoop(model: (float, Array[float]) -> float, pts: [DataPt], p: Array[float], ssr: float, lambda: float, n: int, m: int, cfg: OptConfig, iter: int) -> FitResult {
+  let cols = buildColumns(model, pts, p, cfg.fdEps, n - 1, [])
+  let r = residuals(model, pts, p)
+  let A = normalMatrix(cols)
+  let g = normalGrad(cols, r)
+  let gNorm = normL(g)
+  if !isFinite(ssr) || !isFinite(gNorm) || !allFiniteL(r) then { converged: false, p: p, fx: ssr, iterations: iter, reason: NonFiniteValue, covariance: None } else if gNorm <= cfg.gradTol then finish(model, pts, p, ssr, iter, ConvergedGrad, true, cfg.fdEps, n, m) else if iter >= cfg.maxIter then { converged: false, p: p, fx: ssr, iterations: iter, reason: MaxIterations, covariance: covarianceOf(A, ssr, m, n) } else {
+    let M = dampedLoop(A, 0, lambda)
+    match solveLinear(M, g) {
+      None => if lambda * 10.0 > lambdaMax() then { converged: false, p: p, fx: ssr, iterations: iter, reason: LineSearchFailed, covariance: None } else lmLoop(model, pts, p, ssr, lambda * 10.0, n, m, cfg, iter + 1),
+      Some(delta) => {
+        let pNew = addVec(p, delta)
+        let ssrNew = ssrOf(residuals(model, pts, pNew))
+        let stepNorm = normL(delta)
+        let stepTol = cfg.tol * maxFloat(1.0, vecNorm(p))
+        let improved = isFinite(ssrNew) && ssrNew < ssr
+        let stalled = isFinite(ssrNew) && ssrNew <= ssr && stepNorm <= stepTol
+        if improved && stepNorm <= stepTol then finish(model, pts, pNew, ssrNew, iter + 1, ConvergedTol, true, cfg.fdEps, n, m) else if improved then lmLoop(model, pts, pNew, ssrNew, lambda * 0.1, n, m, cfg, iter + 1) else if stalled then finish(model, pts, pNew, ssrNew, iter + 1, ConvergedTol, true, cfg.fdEps, n, m) else if lambda * 10.0 > lambdaMax() then { converged: false, p: p, fx: ssr, iterations: iter, reason: LineSearchFailed, covariance: None } else lmLoop(model, pts, p, ssr, lambda * 10.0, n, m, cfg, iter + 1)
+      }
+    }
+  }
+}
+
+-- Levenberg-Marquardt least-squares fit of `model(x, p)` to data (xs, ys),
+-- interface modelled on SciPy's curve_fit.
+--
+-- model: the model function, taking one x value and the parameter vector.
+-- xs, ys: abscissae and ordinates (equal lengths, m >= n).
+-- sigmas: None for unit weights, or one sigma per point (must be > 0);
+--   residuals and the Jacobian are scaled by 1/sigma.
+-- p0: initial parameter guess.
+-- cfg: optimizer configuration (tol on the parameter step, gradTol on
+--   ||J^T r||, maxIter outer LM iterations, fdEps for the finite-difference
+--   Jacobian).
+--
+-- Returns fitted parameters in `p`, chi-square in `fx`, and the parameter
+-- covariance matrix in `covariance` (standard errors = sqrt(diagonal)).
+export pure func curveFit(model: (float, Array[float]) -> float, xs: [float], ys: [float], sigmas: Option[[float]], p0: Array[float], cfg: OptConfig) -> FitResult
+ensures { if cfg.maxIter > 0 then result.iterations <= cfg.maxIter else !result.converged && result.iterations == 0 } {
+  let n = arrLen(p0)
+  let m = listLen(xs)
+  if !isValidConfig(cfg) || n == 0 || m < n || listLen(ys) != m then { converged: false, p: p0, fx: 0.0, iterations: 0, reason: InvalidConfig, covariance: None } else match sigmas {
+    Some(ss) if listLen(ss) != m => { converged: false, p: p0, fx: 0.0, iterations: 0, reason: InvalidConfig, covariance: None },
+    _ => {
+      let pts = zipData(xs, ys, weightList(sigmas, m), [])
+      let ssr0 = ssrOf(residuals(model, pts, p0))
+      if !isFinite(ssr0) then { converged: false, p: p0, fx: ssr0, iterations: 0, reason: NonFiniteValue, covariance: None } else lmLoop(model, pts, p0, ssr0, 0.001, n, m, cfg, 0)
+    }
+  }
+}
