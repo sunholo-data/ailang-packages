@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Uses `csv` 0.1.2, so both can be installed together. No other change.
+
 ## 0.2.0
 
 - Quoted fields may contain line breaks. Before, such a file was refused with "unclosed quote". `\r\n` inside quotes is kept.
