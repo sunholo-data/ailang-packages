@@ -1,0 +1,156 @@
+module sunholo/harness_tests/new_harness
+
+-- Makes harnesses, and runs them against a scripted model. No real model is called.
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (encode, js)
+import std/list (any, contains as holds, filter, filterMap, flatMap, length as count, map, nthOr)
+import std/option (None, Some)
+import std/result (Err, Ok)
+import std/string (contains, join, length, lines, split, startsWith, substring)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (Ended, sh, start)
+import pkg/sunholo/new_harness/plan (render)
+import pkg/sunholo/scripted_model/play (model)
+import pkg/sunholo/scripted_model/wire (Api, Claude, Gemini, OpenAI, call, say, use)
+import sunholo/harness_tests/services/harness (go, play, sessions)
+import sunholo/harness_tests/services/mark (marked, template, versions)
+
+func packages() -> string ! {Env} = "${getEnvOr("CHECK_HERE", ".")}/../packages"
+
+pure func parts() -> [string] = ["web", "mcp", "helpers", "skills", "todo", "questions", "undo"]
+
+func theTemplate(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let starter = readFile("${packages()}/harness-starter/main.ail")
+  match marked(starter) {
+    Err(why) => why,
+    Ok(text) => all([isTrue("with all parts it is the starter", render(text, parts()) == starter),
+      isTrue("template.ail is up to date; if not, run harness-tests/mark", readFile("${packages()}/new-harness/template.ail") == template(text, versions(packages())))])
+  }
+}
+
+-- The versions it writes may not be published yet. So before `ailang lock`, this points them at the packages here, and keeps
+-- the file as it was written.
+pure func ailangHere(at: string) -> string = "#!/bin/sh
+if [ \"$1\" = lock ]; then
+  cp ailang.toml as_written.toml
+  awk -v at='${at}' '/^\"sunholo\\// { split($0, a, \"\\\"\"); n = substr(a[2], 9); gsub(\"_\", \"-\", n); print \"\\\"\" a[2] \"\\\" = { path = \\\"\" at \"/\" n \"\\\" }\"; next } { print }' as_written.toml > ailang.toml
+fi
+exec ailang \"$@\"
+"
+
+pure func quiet() -> [(string, string)] = [("AILANG_MCP_URL", "http://127.0.0.1:9/")]
+
+func cli() -> [string] ! {Env} {
+  let at = "${packages()}/new-harness"
+  ["run", "--package-dir", at, "--caps", "IO,FS,Env,Process", "--process-allowlist", "sh", "--process-timeout", "3m", "--no-print", "--entry", "main", "${at}/cli.ail", "--"]
+}
+
+func tool(d: string, text: string) -> string ! {Env, FS, Process} {
+  mkdirAll("${d}/tools")
+  writeFile("${d}/tools/ailang-here", text)
+  let _ = sh(d, "chmod +x tools/ailang-here", [])
+  "${d}/tools/ailang-here"
+}
+
+func make(d: string, words: [string]) -> Ended ! {Env, FS, Process} =
+  start(d, quiet() ++ [("PWD", d), ("AILANG", tool(d, ailangHere(packages())))], "ailang", cli() ++ words, 100000)
+
+-- The packages in a harness's ailang.toml, with their versions.
+func uses(folder: string) -> [(string, string)] ! {FS} {
+  let file = "${folder}/as_written.toml"
+  if not fileExists(file) then [] else filterMap(\l. match split(l, "\"") { "" :: name :: _ :: v :: _ if startsWith(name, "sunholo/") => Some((name, v)), _ => None }, lines(readFile(file)))
+}
+
+pure func packagesOf(part: string) -> [string] = map(\n. "sunholo/${n}", match part { "web" => ["web_pages"], "mcp" => ["mcp_servers"], "helpers" => ["subagents", "worker_rpc"], p => [p] })
+
+func works(api: Api, flags: [string], on: [string], d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let r = make(d, ["my-tidy", "--about", "You tidy \"folders\".\nCosts \${5}. .harness"] ++ flags)
+  let new = "${d}/my-tidy"
+  if r.code != 0 || not contains(r.out, "it checks") then "it was not made (${show(r.code)}): ${r.out}${r.err}" else {
+    let code = readFile("${new}/main.ail")
+    let without = flatMap(packagesOf, filter(\p. not holds(on, p), parts()))
+    let p = play(api, d, [use([call("write", [("path", js("a.txt")), ("content", js("hello"))])]), say("Tidied.")],
+      { go(["tidy up"]) | app: new, env: [("MY_TIDY_MODEL", model(api)), ("MY_TIDY_COMMAND", "${d}/itself")] })
+    let tools = match p.seen { s :: _ => s.tools, [] => [] }
+    let files = sessions(d, ".my-tidy")
+    let told = encode(js("You tidy \"folders\".\nCosts \${5}. .harness Do what is asked"))
+    all(map(\w. lacks(code, w), ["⟦", "⟧", "harness-starter", "harness_starter", "HARNESS_"]) ++ [
+      same("packages", uses(new), filter(\(n, _). not holds(without, n), versions(packages()))),
+      same("the file", if fileExists("${d}/a.txt") then readFile("${d}/a.txt") else "(none)", "hello"), has(p.out, "Tidied."),
+      same("tools", (holds(tools, "task"), any(\t. startsWith(t, "web"), tools), holds(tools, "todo")), (holds(on, "helpers"), holds(on, "web"), holds(on, "todo"))),
+      same("conversations", count(files), 1), isTrue("nothing in the starter's folder", not fileExists("${d}/home/.harness")),
+      isTrue("the model is told what it is", files != [] && contains(readFile(nthOr(files, 0, "")), substring(told, 1, length(told) - 1)))])
+  }
+}
+
+func throughALink(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let made = make(d, ["my-tidy", "--only", "undo"])
+  let _ = sh(d, "mkdir -p bin 'some where/else' && ln -s ../my-tidy/my-tidy bin/t", [])
+  let r = start("${d}/some where/else", quiet() ++ [("OPENAI_API_KEY", "k")], "${d}/bin/t", ["--models"], 60000)
+  all([same("made", made.code, 0), same("started", (r.code, r.err), (0, "")), has(r.out, "luna")])
+}
+
+func refuses(words: [string], why: string, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let r = make(d, words)
+  all([same("exit code", r.code, 1), has(r.out, why), has(r.out, "usage:"), same("nothing is made", listDir(d), ["tools"])])
+}
+
+func leavesOthersAlone(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  mkdirAll("${d}/x")
+  writeFile("${d}/x/main.ail", "mine")
+  let r = make(d, ["x"])
+  all([same("exit code", r.code, 1), has(r.out, "already there"), same("files", listDir("${d}/x"), ["main.ail"]), same("the file", readFile("${d}/x/main.ail"), "mine")])
+}
+
+func doesNotCheck(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let fake = tool(d, "#!/bin/sh\n[ \"$1\" = lock ] || { echo \"main.ail: something is wrong\"; exit 1; }\n")
+  let r = start(d, [("AILANG", fake), ("PWD", d)], "ailang", cli() ++ ["x"], 60000)
+  all([same("exit code", r.code, 1), has(r.out, "something is wrong"), has(r.out, "doesn't check yet"), lacks(r.out, "Done")])
+}
+
+-- With a terminal, where it asks. AILANG can't open one (sunholo-data/ailang#3088), but zsh can.
+func ask(d: string, keys: string) -> Ended ! {Env, FS, Process} {
+  let script = "zmodload zsh/zpty || exit 9
+keys=$1; shift
+run() { \"$@\" >out 2>err; print $? >code; }
+zpty -b t run \"$@\"
+zpty -w -n t \"$keys\"
+for ((i = 0; i < 1000; i++)); do [[ -s code ]] && break; zpty -r t x 2>/dev/null; sleep 0.1; done
+[[ -s code ]] || exit 8
+cat out; exit $(<code)"
+  start(d, quiet() ++ [("PWD", d), ("TERM", "xterm"), ("AILANG", tool(d, ailangHere(packages())))], "zsh", ["-fc", script, "zsh", keys, "ailang"] ++ cli(), 110000)
+}
+
+func asks(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  -- A bad name, a good one, no words of one's own, then the parts in order: one answer that isn't one, and no to web and undo.
+  let r = ask(d, "9\ntidy\n\nmaybe\nn\n\ny\nYES\n\n\nno\n")
+  let has1 = map(\(n, _). n, uses("${d}/tidy"))
+  let main = "${d}/tidy/main.ail"
+  all([same("exit code", r.code, 0), has(r.out, "start the name with a small letter"), has(r.out, "y or n"),
+    same("parts", map(\p. all(map(\n. isTrue(n, holds(has1, n)), packagesOf(p))) == "", parts()), [false, true, true, true, true, true, false]),
+    has(if fileExists(main) then readFile(main) else "", "You are a coding agent in a terminal.")])
+}
+
+func leaving(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let r = ask(d, "tidy\n\ny\n\x04")
+  all([same("exit code", r.code, 1), has(r.out, "Use tools from MCP servers?"), isTrue("nothing is made", not fileExists("${d}/tidy"))])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} {
+  let apis = [("openai", OpenAI), ("claude", Claude), ("gemini", Gemini)]
+  let choices = [("all", ["--all"], parts()), ("none", ["--only", ""], []), ("some", ["--without", "web, mcp"], filter(\p. p != "web" && p != "mcp", parts()))]
+  let made = flatMap(\(what, flags, on). map(\(name, api). ("a new harness with ${what} of the parts works [${name}]", \d. works(api, flags, on, d)), apis), choices)
+  let refused = map(\(words, why). ("it refuses: new-harness ${join(" ", words)}", \d. refuses(words, why, d)), [
+    ([], "give it a name"), (["../x"], "start the name"), (["a/b"], "use only"), (["ssh"], "taken"), (["x", "--without", "wbe"], "no part called wbe"), (["x", "y"], "what to do with y"), (["x", "--about"], "what to do with --about")])
+  exit(Check.main([
+    ("the template is the starter as it is now", theTemplate),
+    ("its program starts from another folder through a link", throughALink),
+    ("it does not touch a folder with something in it", leavesOthersAlone),
+    ("it says when the result does not check", doesNotCheck),
+    ("it asks", asks),
+    ("leaving makes nothing", leaving)
+  ] ++ made ++ refused, 6, 120))
+}

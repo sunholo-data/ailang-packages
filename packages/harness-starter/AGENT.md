@@ -25,4 +25,5 @@ It saves everything a conversation holds, unencrypted. It has no way to stop a r
 It runs any command the model asks for, without asking. AILANG limits its network access to `api.openai.com`,
 `api.anthropic.com` and `generativelanguage.googleapis.com`, but not that of the commands it runs.
 
-After a change, run `uvx pytest run_test.py`: it plays the model with a script, so it costs nothing.
+After a change here, run `harness-tests/run harness-starter` in this repository: a script plays the model, so it costs nothing.
+To test a harness of your own like that, see `sunholo/scripted_model`.

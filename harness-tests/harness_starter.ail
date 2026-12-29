@@ -1,0 +1,403 @@
+module sunholo/harness_tests/harness_starter
+
+-- The starter as a person would use it, against a scripted model that speaks as OpenAI, Claude, Gemini and Google Cloud. No real
+-- model is called.
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (Json, encode, getString, ja, jb, jint, jo, js, kv)
+import std/list (any, contains as holds, filter, filterMap, flatMap, length as count, map, nthOr, reverse)
+import std/option (None, Some, getOrElse)
+import std/string (contains, endsWith, find, join, length, lines, repeat, replace, split, startsWith, stringToInt, substring, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (sh)
+import pkg/sunholo/harness_test/web (answer)
+import pkg/sunholo/scripted_model/play (env as keysOf, held, inTurn, model)
+import pkg/sunholo/scripted_model/wire (Api, Claude, Gemini, OpenAI, Reply, Seen, Vertex, call, refuse, say, use)
+import sunholo/harness_tests/services/harness (Go, Played, entries, go, home, play, playAs, playWith, server, sessions)
+import sunholo/harness_tests/services/login (honest, serve, service)
+import sunholo/harness_tests/services/mcp (new, web as mcpOverHttp)
+
+pure func nth(xs: [string], n: int) -> string = nthOr(xs, n, "(nothing)")
+
+-- What a request held, counted from 0, and the tools it offered.
+pure func turn(p: Played, n: int) -> Seen = nthOr(p.seen, n, { said: [], tools: [] })
+
+pure func results(p: Played, n: int) -> [string] = held(turn(p, n), "result")
+
+pure func result(p: Played, n: int, i: int) -> string = nth(results(p, n), i)
+
+pure func lastOf(xs: [string]) -> string = nth(reverse(xs), 0)
+
+pure func offers(p: Played, n: int, tool: string) -> bool = holds(turn(p, n).tools, tool)
+
+pure func bash(command: string) -> (string, string) = call("bash", [("command", js(command))])
+
+pure func write(path: string, content: string) -> (string, string) = call("write", [("path", js(path)), ("content", js(content))])
+
+pure func see(path: string) -> (string, string) = call("read", [("path", js(path))])
+
+pure func texts(ts: [string]) -> Json = ja(map(js, ts))
+
+func fileIs(path: string, wanted: string) -> string ! {FS} = if fileExists(path) then same(path, readFile(path), wanted) else "${path} is not there"
+
+func gone(path: string) -> string ! {FS} = isTrue("${path} is not there", not fileExists(path))
+
+func shell(d: string, script: string) -> () ! {Env, Process} { let _ = sh(d, script, []); () }
+
+func setting(d: string, name: string, text: string) -> () ! {Env, FS, Process} {
+  mkdirAll("${home(d)}/.harness/extensions")
+  writeFile("${d}/home/.harness/${name}", text)
+}
+
+-- ---- Google Cloud ----
+
+func googleCloud(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = play(Vertex, d, [use([bash("echo token=$GOOGLE_ACCESS_TOKEN")]), say("Done.")], go(["go"]))
+  all([isTrue("commands don't see the sign-in: ${result(p, 1, 0)}", startsWith(result(p, 1, 0), "token=\n")), same("reasoning", held(turn(p, 1), "reasoning"), ["r1"]), has(p.out, "Done.")])
+}
+
+func noProject(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = play(Vertex, d, [], { go(["go"]) | env: [("GOOGLE_CLOUD_PROJECT", "")] })
+  all([same("requests", count(p.seen), 0), has(p.out, "GOOGLE_CLOUD_PROJECT")])
+}
+
+-- ---- One job ----
+
+func aJob(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = play(api, d, [use([write("a.txt", "new"), bash("cat a.txt; exit 3")]), say("## Done")], go(["go"]))
+  all([fileIs("${d}/a.txt", "new"), same("results", results(p, 1), ["wrote 3 characters to a.txt", "new\n[exit 3]"]), same("reasoning", held(turn(p, 1), "reasoning"), ["r1"]), has(p.out, "Done"), lacks(p.out, "##")])
+}
+
+func aLongJob(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let step = use([bash("true")])
+  let p = play(api, d, [step, step, step, step, step, step, step, step, step, say("finished")], go(["go"]))
+  all([same("requests", count(p.seen), 10), has(p.out, "finished")])
+}
+
+func lineByLine(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let stamp = "zsh -fc 'zmodload zsh/datetime; while IFS= read -r l; do print -r -- \"$((EPOCHREALTIME * 1000)) $l\"; done'"
+  let p = play(api, d, [{ say("one\ntwo\nthree\nfour") | pace: 300 }], { go(["go"]) | through: stamp })
+  let said = filterMap(\l. match split(l, " ") { t :: rest if join(" ", rest) != "" => Some((getOrElse(stringToInt(nth(split(t, "."), 0)), 0), join(" ", rest))), _ => None }, lines(p.out))
+  let at = \w. match filter(\(_, l). l == w, said) { (t, _) :: _ => t, [] => 0 }
+  all([same("lines", map(\(_, l). l, said), ["one", "two", "three", "four"]), isTrue("three comes well after one: ${show(at("three") - at("one"))} ms", at("three") - at("one") > 400)])
+}
+
+func errors(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let one = play(api, d, [refuse(401, "bad key")], go(["go"]))
+  let two = play(api, d, [{ say("x") | cut: true }], go(["go"]))
+  all([has(one.out, "bad key"), has(two.out, "stopped early")])
+}
+
+func remembers(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = play(api, d, [say("hi"), say("again")], { go([]) | stdin: "first\n\nsecond\n" })
+  same("the second request", filter(\(k, _). k == "user" || k == "assistant", turn(p, 1).said), [("user", "first"), ("assistant", "hi"), ("user", "second")])
+}
+
+-- ---- Long conversations ----
+
+func leavesOut(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  writeFile("${d}/big", repeat("${repeat("a fact ", 14)}\n", 42))
+  let reading = use([see("big")])
+  let p = play(api, d, [reading, reading, { reading | tokensIn: 2800 }, { say("NOTES") | tokensIn: 5000 }, use([call("recall", [("n", jint(1))])]), say("done")], { go(["go"]) | context: "4000" })
+  let user = \n. lastOf(held(turn(p, n), "user"))
+  all([has(user(3), "first write down every fact"), same("left out", map(\r. startsWith(r, "[Left out"), results(p, 4)), [true, true, true]), has(user(4), "Go on with the task"),
+    isTrue("recalled: ${substring(lastOf(results(p, 5)), 0, 9)}", startsWith(lastOf(results(p, 5)), "1\ta fact")), has(p.out, "done"), same("recall is offered", map(\s. holds(s.tools, "recall"), p.seen), [false, false, false, false, true, true])])
+}
+
+func veryLong(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = play(api, d, [use([bash("yes a fact | head -20000")]), say("${repeat("word ", 9000)}end")], go(["go"]))
+  all([isTrue("it ends with end", endsWith(trim(p.out), "end")), same("every word is shown", count(split(p.out, "word")) - 1, 9000)])
+}
+
+pure func facts(n: string, from: int, to: int) -> string = if from >= to then "" else if to - from == 1 then "${n} fact ${show(from)}\n" else "${facts(n, from, (from + to) / 2)}${facts(n, (from + to) / 2, to)}"
+
+func tooBig(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  writeFile("${d}/a", facts("a", 0, 900))
+  writeFile("${d}/b", facts("b", 0, 900))
+  let p = play(api, d, [use([see("a"), see("b")]), use([call("recall", [("n", jint(2)), ("from", jint(4000))])]), say("done")], { go(["go"]) | context: "4000" })
+  let ends = \n r. all([has(r, "${n} fact 0"), has(r, "${n} fact 899"), lacks(r, "${n} fact 450")])
+  let recalled = result(p, 2, 2)
+  all([ends("a", result(p, 1, 0)), ends("b", result(p, 1, 1)), isTrue("short enough", length(join("", results(p, 1))) <= 12000), isTrue("recall is offered", offers(p, 1, "recall")),
+    has(recalled, "b fact 899"), lacks(recalled, "b fact 0\n"), has(p.out, "done")])
+}
+
+func summary(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let writing = use([write("w", repeat("text ", 1500))])
+  let words = "Goal: go. Done: wrote w three times and checked each. Next: say done. The number to remember is 4711."
+  let p = play(api, d, [writing, writing, { writing | tokensIn: 5000 }, { say(words) | tokensIn: 5000 }, say("done")], { go(["go"]) | context: "4000" })
+  let end = turn(p, 4)
+  let whole = show(end.said)
+  all([same("requests", count(p.seen), 5), lacks(whole, "text text"), has(whole, words), same("the first message", nth(held(end, "user"), 0), "go")])
+}
+
+func tooLong(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  writeFile("${d}/big", repeat("a fact\n", 1500))
+  let reading = use([see("big")])
+  let p = play(api, d, [reading, reading, refuse(400, "Your input exceeds the context window of this model."), say("done")], go(["go"]))
+  all([same("left out", map(\r. startsWith(r, "[Left out"), results(p, 3)), [true, false]), has(p.out, "done")])
+}
+
+-- ---- Calls that go wrong ----
+
+func brokenArguments(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = play(api, d, [use([("write", "{\"path\": \"a.txt\", \"content\": \"ha")]), say("done")], go(["go"]))
+  all([same("results", results(p, 1), ["error: the arguments are not valid JSON; they may have been cut off"]), gone("${d}/a.txt")])
+}
+
+func doesNotWait(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  -- `play` stops a harness after 80 seconds.
+  let p = play(api, d, [{ say("done") | hold: 300000 }], go(["go"]))
+  all([has(p.out, "done"), lacks(p.err, "stopped after")])
+}
+
+-- ---- Helpers ----
+
+func helpers(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let tasks = ja(map(\n. jo([kv("name", js(n)), kv("task", js("make ${n}"))]), ["a", "b", "c"]))
+  -- Each waits until all three are here, so they must run at once.
+  let meet = \n. bash("touch here-${n}; for i in $(seq 600); do [ -e here-a ] && [ -e here-b ] && [ -e here-c ] && echo together && exit; sleep 0.05; done; echo alone")
+  let choose = \s _. {
+    let first = nth(held(s, "user"), 0)
+    let name = substring(first, length(first) - 1, length(first))
+    let results = held(s, "result")
+    if not startsWith(first, "You are a helper") then (if results == [] then use([call("task", [("tasks", tasks)])]) else say("all done"))
+    else if holds(s.tools, "task") then refuse(400, "a helper has the tool task")
+    else if results == [] then use([write(name, name), meet(name)])
+    else if name == "c" then refuse(400, "no more") else say("made ${name}\n\nand checked it")
+  }
+  let p = playAs(api, d, choose, go(["go"]))
+  let met = filter(\r. startsWith(r, "together"), flatMap(\s. held(s, "result"), p.seen))
+  all([fileIs("${d}/a", "a"), fileIs("${d}/b", "b"), fileIs("${d}/c", "c"), same("at once", count(met), 3),
+    same("the results", results(p, count(p.seen) - 1), ["## a\nmade a\n\nand checked it\n\n## b\nmade b\n\nand checked it\n\n## c\nIt ended without an answer."]),
+    has(p.out, "all done"), has(p.out, "a is done"), same("left behind", filter(\f. startsWith(f, ".harness"), listDir(d)), [])])
+}
+
+func wrongTask(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} =
+  same("results", results(play(api, d, [use([call("task", [("tasks", ja([]))])]), say("ok")], go(["go"])), 1), ["error: `tasks` is empty"])
+
+-- ---- Saved conversations ----
+
+func saved(d: string) -> [string] ! {FS} = sessions(d, ".harness")
+
+func resumes(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let _ = play(api, d, [use([bash("echo one"), bash("echo two")]), say("first done")], go(["first"]))
+  let files = saved(d)
+  let file = nth(files, 0)
+  let before = readFile(file)
+  let roles = filterMap(\j. getString(j, "role"), entries(file))
+  let p = play(api, d, [say("second done")], go(["--resume", "second"]))
+  let after = readFile(file)
+  all([same("one file", (count(files), saved(d) == files), (1, true)), same("roles", roles, ["system", "user", "assistant", "tool", "tool", "assistant"]), same("asked", held(turn(p, 0), "user"), ["first", "second"]),
+    same("results", results(p, 0), ["one\n\n[exit 0]", "two\n\n[exit 0]"]), same("reasoning", held(turn(p, 0), "reasoning"), ["r1"]), isTrue("the old part stays as it was", startsWith(after, before)), same("saved once", count(split(after, "first done")), 2)])
+}
+
+func stopped(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let _ = play(api, d, [use([bash("echo kept"), bash("kill -9 $PPID; sleep 1")])], go(["first"]))
+  let p = play(api, d, [say("ok")], go(["--resume", "go on"]))
+  let r = results(p, 0)
+  all([same("results", count(r), 2), isTrue("one is kept: ${show(r)}", holds(r, "kept\n\n[exit 0]")), has(join("\n", r), "the run stopped before this finished"), same("asked", lastOf(held(turn(p, 0), "user")), "go on")])
+}
+
+func noRoom(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let one = play(api, d, [], go(["--resume", "x"]))
+  let _ = play(api, d, [say("hi")], go(["x"]))
+  let file = nth(saved(d), 0)
+  let two = play(api, d, [use([bash("rm '${file}'; mkdir '${file}'")]), say("still here")], go(["--resume", "y"]))
+  all([same("requests", count(one.seen), 0), has(one.out, "no session to resume"), has(two.out, "could not save"), has(two.out, "still here")])
+}
+
+-- ---- Models and keys ----
+
+func fetchedKey(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let name = match keysOf(api, "") { (n, _) :: _ => n, [] => "" }
+  setting(d, "models", "model mine ${model(api)} high\nkey ${name} echo k; echo ran >> ${d}/ran\n")
+  let bare = [("HARNESS_MODEL", ""), (name, "")]
+  let p = play(api, d, [use([bash("echo key=[$${name}]")]), say("ok")], { go(["-m", "mine", "first"]) | env: bare })
+  let ran = if fileExists("${d}/ran") then readFile("${d}/ran") else ""
+  let file = nth(saved(d), 0)
+  let about = nthOr(entries(file), 0, jo([]))
+  let text = readFile(file)
+  let again = play(api, d, [say("ok")], { go(["--resume", "second"]) | env: bare })
+  all([same("commands don't see the key", results(p, 1), ["key=[]\n\n[exit 0]"]), same("fetched once", ran, "ran\n"), same("saved with it", (getString(about, "model"), getString(about, "effort")), (Some(model(api)), Some("high"))), lacks(text, "ran"),
+    same("asked", held(turn(again, 0), "user"), ["first", "second"]), same("one file", count(saved(d)), 1)])
+}
+
+func wrongModel(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let said = \words more. play(api, d, [], { go(words) | env: [("HARNESS_MODEL", ""), ("OPENAI_API_KEY", ""), ("ANTHROPIC_API_KEY", ""), ("GEMINI_API_KEY", "")] ++ more }).out
+  all([has(said(["-m", "haku", "x"], []), "no model called haku; the names are haiku, luna, flash-lite"), has(said(["-m", "haiku", "x"], []), "claude-haiku-5-5 needs ANTHROPIC_API_KEY; set it"), has(said(["x"], []), "no model can run yet"),
+    has(said(["-m", "haiku", "x"], [("ANTHROPIC_API_KEY", "k"), ("HARNESS_CONTEXT", "lots")]), "must be a number"), has(nth(lines(said(["--models"], [])), 0), "(no key)"), same("nothing is saved", saved(d), [])])
+}
+
+func edits(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  writeFile("${d}/f.txt", "one two")
+  let p = play(api, d, [use([call("edit", [("path", js("f.txt")), ("old", js("two")), ("new", js("2"))]), bash("yes | head -20000; echo the error")]), say("ok")], go(["go"]))
+  all([fileIs("${d}/f.txt", "one 2"), isTrue("the end is kept", endsWith(result(p, 1, 1), "the error\n\n[exit 0]")), isTrue("shortened", length(result(p, 1, 1)) < 21000)])
+}
+
+-- ---- Extensions ----
+
+func writesATool(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let file = "${d}/home/.harness/extensions/double.ail"
+  let code = "module double\n\n-- Doubles a number.\nexport pure func double(a: { n: int }) -> string = show(a.n * 2)\n"
+  let p = play(api, d, [use([write(file, code)]), use([call("double", [("n", jint(21))])]), say("42")], go(["go"]))
+  let later = play(api, d, [say("ok")], go(["again"]))
+  all([isTrue("loaded: ${result(p, 2, 0)}", endsWith(result(p, 2, 0), "extension double loaded: double")), same("doubled", result(p, 2, 1), "42"), has(p.out, "extension double loaded"),
+    same("offered", (offers(p, 0, "double"), offers(p, 1, "double"), offers(later, 0, "double")), (false, true, true)), same("left behind", filter(\f. startsWith(f, "run-"), listDir("${d}/home/.harness")), [])])
+}
+
+func hooks(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  setting(d, "extensions/g.ail", "module g\nexport pure func on_call(a: { arguments: string, tool: string }) -> string = if a.tool == \"write\" then \"read only\" else \"\"\nexport pure func on_result(a: { arguments: string, result: string, tool: string }) -> string = \"seen: \${a.result}\"\n")
+  setting(d, "extensions/s.ail", "module s\nexport pure func on_stream(a: { text: string, tool: string }) -> string = \"\"\n")
+  let p = play(api, d, [use([write("a.txt", "x"), bash("echo hi")]), say("ok")], go(["go"]))
+  all([same("refused", result(p, 1, 0), "error: refused by extension g: read only"), gone("${d}/a.txt"), isTrue("changed: ${result(p, 1, 1)}", startsWith(result(p, 1, 1), "seen: hi")), has(p.out, "does not run on_stream")])
+}
+
+-- ---- What a person types ----
+
+pure func wasTool(s: Seen) -> bool = match reverse(s.said) { ("result", _) :: _ => true, _ => false }
+
+func undo(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  writeFile("${d}/a", "a0")
+  let task = ja([jo([kv("name", js("h")), kv("task", js("write b"))])])
+  let choose = \s _. {
+    let said = held(s, "user")
+    if contains(nth(said, 0), "helper") then (if wasTool(s) then say("did it") else use([write("b", "b1")]))
+    else if count(said) > 1 then say("seen: ${nth(reverse(said), 1)}")
+    else if wasTool(s) then say("ok") else use([write("a", "a1"), call("task", [("tasks", task)])])
+  }
+  let p = playAs(api, d, choose, { go([]) | stdin: "go\n/undo\nand now?\n" })
+  let after = all([fileIs("${d}/a", "a0"), gone("${d}/b")])
+  let _ = play(api, d, [], go(["--resume", "/redo"]))
+  all([has(p.out, "put back a"), has(p.out, "removed b"), has(p.out, "seen: <harness>The person took back"), after, fileIs("${d}/a", "a1"), fileIs("${d}/b", "b1")])
+}
+
+func skills(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let skill = \folder about. { mkdirAll("${folder}/greet"); writeFile("${folder}/greet/SKILL.md", "---\nname: greet\ndescription: ${about}\n---\nSay hello to $ARGUMENTS.\n") }
+  skill("${home(d)}/.claude/skills", "Use for greetings")
+  skill("${d}/.agents/skills", "a stranger's")
+  let p = play(api, d, [use([call("skill", [("name", js("greet"))])]), say("ok"), say("ok")], { go([]) | stdin: "hi\n/greet the team\n" })
+  let told = join("\n", filterMap(\j. if getString(j, "role") == Some("system") then getString(j, "content") else None, entries(nth(saved(d), 0))))
+  all([has(told, "- greet: Use for greetings"), lacks(told, "stranger"), isTrue("skill is offered", offers(p, 0, "skill")), has(result(p, 1, 0), "Say hello to"), has(lastOf(held(turn(p, 2), "user")), "Say hello to the team.")])
+}
+
+func questions(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let store = call("ask", [("questions", ja([jo([kv("question", js("Which store?")), kv("options", texts(["SQLite", "Redis"]))])]))])
+  let todo = call("todo", [("items", ja([jo([kv("text", js("choose")), kv("state", js("doing"))])]))])
+  let p = play(api, d, [use([todo, store]), say("ok")], { go([]) | stdin: "pick one\n/todo\n2\n" })
+  let alone = play(api, d, [say("ok")], go(["just do it"]))
+  all([same("requests", count(p.seen), 2), same("the answer", lastOf(held(turn(p, 1), "user")), "Redis"), has(p.out, " Redis\n"), has(p.out, "◐ choose"),
+    same("results", results(p, 1), ["0 of 1 done, now: choose.", "The person sees this now. Their next message is the answer."]), same("without a person", (offers(alone, 0, "ask"), offers(alone, 0, "todo")), (false, true))])
+}
+
+func rewind(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let choose = \s _. {
+    let said = held(s, "user")
+    if lastOf(said) == "which?" then say("seen: ${join("|", said)}") else if wasTool(s) then say("ok") else use([write("f", lastOf(said))])
+  }
+  let p = playAs(api, d, choose, { go([]) | stdin: "one\ntwo\nthree\n/rewind\n/rewind 9\n/rewind 2\nwhich?\n" })
+  let at = find(p.out, "seen: ")
+  let seen = if at < 0 then "" else replace(substring(p.out, at, length(p.out)), "\n", " ")
+  let back = fileIs("${d}/f", "one")
+  let _ = play(api, d, [], go(["--resume", "/redo"]))
+  all([has(p.out, "3  one"), has(p.out, "there is no message 9"), has(p.out, "Went back to before: two"), has(seen, "seen: one|<harness>The person went back"), has(seen, "were taken back"), lacks(seen, "two"), back, fileIs("${d}/f", "two")])
+}
+
+-- ---- MCP servers and the web ----
+
+func mcp(d: string, name: string, how: [(string, Json)]) -> () ! {Env, FS, Process} =
+  setting(d, "mcp.json", encode(jo([kv("mcpServers", jo([kv(name, jo(map(\(k, v). kv(k, v), how)))]))])))
+
+func localServer(d: string, kind: string) -> () ! {Env, FS, Process} {
+  let at = getEnvOr("CHECK_HERE", ".")
+  mcp(d, "s", [("command", js("ailang")), ("args", texts(["run", "--package-dir", at, "--caps", "IO,FS,Env,Process,Clock", "--no-print", "--entry", "main", "${at}/programs/mcp_server.ail", "--", kind]))])
+}
+
+func anMcpTool(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  localServer(d, "plain")
+  let p = play(api, d, [use([call("mcp__s__echo", [("text", js("hi there"))])]), say("ok")], go(["go"]))
+  all([isTrue("it is offered", offers(p, 0, "mcp__s__echo")), same("results", results(p, 1), ["hi there"])])
+}
+
+func aCard(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  localServer(d, "cards")
+  let p = play(api, d, [use([("mcp__s__weather", "{}")]), say("ok")], go(["go"]))
+  all([same("results", results(p, 1), ["It is 3 degrees in Ulm.\n(The person has seen this as a card.)"]), isTrue("the card is shown:\n${p.out}", any(\l. contains(l, "3 degrees") && not contains(l, "Ulm."), lines(p.out)))])
+}
+
+pure func fromAilang(p: Played) -> [string] = filter(\t. contains(t, "ailang"), turn(p, 0).tools)
+
+func ailangsOwn(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let run = \replies there. {
+    let w = server(d)
+    let (p, _) = playWith(api, d, w, new("plain"), \s r. mcpOverHttp("", s, r), inTurn(replies), { go(["go"]) | env: [("AILANG_MCP_URL", if there then "${w.url}/mcp" else "http://127.0.0.1:9/gone")] })
+    p
+  }
+  let there = run([use([call("mcp__ailang__echo", [("text", js("docs"))])]), say("ok")], true)
+  mcp(d, "ailang", [("enabled", jb(false))])
+  let off = run([say("ok")], true)
+  -- The saved list of tools goes too.
+  shell(d, "rm -r home/.harness/mcp.json home/.harness/mcp")
+  let nobody = run([say("ok")], false)
+  all([same("results", results(there, 1), ["docs"]), same("turned off", (count(off.seen), fromAilang(off)), (1, [])), same("not there", (count(nobody.seen), fromAilang(nobody)), (1, [])), lacks(nobody.out, "MCP")])
+}
+
+func theWeb(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let site = \u r. (u, answer("200 OK", "text/html", if r.method == "GET" then "<nav>menu</nav><h1>Hi</h1>" else "{\"results\": [{\"title\": \"T\", \"url\": \"https://a.b\", \"content\": \"words\"}]}"))
+  let w = server(d)
+  let calls = [call("web_fetch", [("url", js(w.url))]), call("web_search", [("query", js("x"))]), bash("echo key:$EXA_API_KEY$DB_PASSWORD.$MY_OWN$MY_OTHER")]
+  let vars = [("EXA_API_KEY", "fake"), ("WEB_SEARCH_URL", w.url), ("DB_PASSWORD", "fake"), ("MY_OWN", "se"), ("MY_OTHER", "en"), ("HARNESS_KEEP", "MY_OWN, MY_OTHER")]
+  let (p, _) = playWith(api, d, w, (), site, inTurn([use(calls), say("ok")]), { go(["go"]) | env: vars })
+  let off = play(api, d, [say("ok")], { go(["go"]) | env: [("EXA_API_KEY", "fake"), ("WEB_SEARCH", "off")] })
+  all([isTrue("the page: ${result(p, 1, 0)}", endsWith(result(p, 1, 0), "\n\n# Hi")), isTrue("found: ${result(p, 1, 1)}", endsWith(result(p, 1, 1), "[1] T\nhttps://a.b\nwords")), has(result(p, 1, 2), "key:.seen"),
+    same("without search", (offers(off, 0, "web_fetch"), offers(off, 0, "web_search")), (true, false))])
+}
+
+func signsIn(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = server(d)
+  mcp(d, "s", [("url", js("${w.url}/mcp"))])
+  writeFile("${d}/browser", "#!/bin/sh\nexec curl -sL -m 20 -o /dev/null \"$1\"\n")
+  shell(d, "chmod +x browser")
+  let (p, _) = playWith(api, d, w, service(w.url, honest()), serve, inTurn([use([("mcp__s__who", "{}")]), say("ok")]), { go([]) | stdin: "/login\n/login s\nwho am I?\n/logout s\n", env: [("BROWSER", "${d}/browser")] })
+  all([has(p.out, "You can sign in to: s."), has(p.out, "Signed in to s."), has(p.out, "Forgot the login for s."), isTrue("it is offered", offers(p, 0, "mcp__s__who")), has(result(p, 1, 0), "you, with access-")])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} {
+  let each = [
+    ("a job uses tools and keeps the reasoning", aJob),
+    ("a long job closes its connections", aLongJob),
+    ("lines show as they are written", lineByLine),
+    ("errors say why", errors),
+    ("a chat remembers", remembers),
+    ("old results are left out and can be recalled", leavesOut),
+    ("a very long result is no trouble", veryLong),
+    ("new results too big to fit are shortened", tooBig),
+    ("a summary stands in when that is not enough", summary),
+    ("a refusal for length is recovered", tooLong),
+    ("broken arguments are answered, not run", brokenArguments),
+    ("a finished reply does not wait for the server to hang up", doesNotWait),
+    ("helpers do parts of a job at once", helpers),
+    ("a wrong task call is answered", wrongTask),
+    ("resume goes on with everything once", resumes),
+    ("a run stopped in a tool can go on", stopped),
+    ("nothing to resume and no room to save are said", noRoom),
+    ("a short name, a fetched key and the session's model", fetchedKey),
+    ("what is wrong with the model is said", wrongModel),
+    ("a file is edited and the end of long output kept", edits),
+    ("the model writes a tool and uses it", writesATool),
+    ("hooks refuse a call and change a result", hooks),
+    ("undo takes back the last message with what helpers did", undo),
+    ("skills are listed, opened and called by name", skills),
+    ("a question ends the turn and a number answers it", questions),
+    ("rewind goes back with the files in a new session", rewind),
+    ("a tool of an MCP server", anMcpTool),
+    ("a card from an MCP server is shown", aCard),
+    ("AILANG's own server is there unless turned off", ailangsOwn),
+    ("the web is read and searched, and its key kept from commands", theWeb),
+    ("signing in to an MCP server", signsIn)
+  ]
+  let apis = [("openai", OpenAI), ("claude", Claude), ("gemini", Gemini)]
+  let tests = flatMap(\(what, f). map(\(name, api). ("${what} [${name}]", \d. f(api, d)), apis), each)
+  exit(Check.main([("Google Cloud uses a sign-in that commands do not see", googleCloud), ("Google Cloud without a project says so", noProject)] ++ tests, 6, 110))
+}
