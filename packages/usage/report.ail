@@ -1,0 +1,96 @@
+module sunholo/usage/report
+
+-- Adds up model calls and prints the sums. Pure.
+import std/datetime (formatInTimezone)
+import std/list (filter, foldl, length as listLength, map, sortBy)
+import std/map as Map
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (compare, join, length, repeat, substring)
+import ./count (Use)
+import ./prices (Price, cost, shown)
+
+export type By = Day | Month | Session | Model | Folder | User deriving (Eq)
+
+-- `unpriced` counts the calls that `cost` leaves out, because the list has no price for their model.
+export type Total = { name: string, calls: int, input: int, cached: int, output: int, cost: int, unpriced: int } deriving (Eq)
+
+-- "2026-12-29" in the time zone, such as "Europe/Copenhagen". An unknown zone counts as UTC.
+export pure func day(at: int, zone: string) -> string ! {}
+ensures { result != "" }
+tests [((0, "UTC"), "no date"), ((1798581272000, "Europe/Copenhagen"), "2026-12-29"), ((1798586000000, "UTC"), "2026-12-29"), ((1798586000000, "Europe/Copenhagen"), "2026-12-30"), ((1798581272000, "Nope/X"), "2026-12-29")] {
+  if at <= 0 then "no date" else match formatInTimezone(at, zone, "%Y-%m-%d") {
+    Ok(d) => if d == "" then "no date" else d,
+    Err(_) => match formatInTimezone(at, "UTC", "%Y-%m-%d") { Ok(d) => if d == "" then "no date" else d, Err(_) => "no date" }
+  }
+}
+
+pure func orNone(s: string) -> string = if s == "" then "(not known)" else s
+
+pure func key(by: By, zone: string, u: Use) -> string = match by {
+  Day => day(u.at, zone),
+  Month => { let d = day(u.at, zone); if length(d) == 10 then substring(d, 0, 7) else d },
+  Session => orNone(u.session),
+  Model => orNone(u.model),
+  Folder => orNone(u.folder),
+  User => orNone(u.user)
+}
+
+pure func zero(name: string) -> Total = { name: name, calls: 0, input: 0, cached: 0, output: 0, cost: 0, unpriced: 0 }
+
+pure func with1(prices: [Price], t: Total, u: Use) -> Total {
+  let c = cost(prices, u)
+  { t | calls: t.calls + 1, input: t.input + u.input, cached: t.cached + u.cached, output: t.output + u.output, cost: t.cost + getOrElse(c, 0), unpriced: t.unpriced + (match c { Some(_) => 0, None => 1 }) }
+}
+
+export pure func total(name: string, prices: [Price], uses: [Use]) -> Total ! {}
+ensures { result.calls == listLength(uses) && result.unpriced <= result.calls }
+= foldl(\t u. with1(prices, t, u), zero(name), uses)
+
+-- Days, months and sessions by name, which is oldest first. The others with the most tokens first.
+export pure func totals(by: By, zone: string, prices: [Price], uses: [Use]) -> [Total] ! {}
+ensures { listLength(result) <= listLength(uses) }
+{
+  let sums = foldl(\m u. {
+    let k = key(by, zone, u)
+    Map.insert(m, k, with1(prices, getOrElse(Map.lookup(m, k), zero(k)), u))
+  }, Map.empty(), uses)
+  let size = \t. t.input + t.output
+  sortBy(\a b. if by == Day || by == Month || by == Session || size(a) == size(b) then compare(a.name, b.name) else size(b) - size(a), Map.values(sums))
+}
+
+-- The calls of these days, with both ends. "" leaves an end open. Calls without a date are in only if both are open.
+export pure func between(from: string, to: string, zone: string, uses: [Use]) -> [Use] ! {}
+ensures { listLength(result) <= listLength(uses) }
+= if from == "" && to == "" then uses else filter(\u. {
+  let d = day(u.at, zone)
+  d != "no date" && (from == "" || compare(d, from) >= 0) && (to == "" || compare(d, to) <= 0)
+}, uses)
+
+pure func thousands(n: int) -> string tests [(999, "999"), (1234567, "1,234,567")] {
+  let s = show(n)
+  if length(s) <= 3 then s else "${thousands(n / 1000)},${substring(s, length(s) - 3, length(s))}"
+}
+
+-- What to show as the cost: "?" if no call had a price, and a + where some had none.
+export pure func money(t: Total) -> string ! {}
+requires { t.cost >= 0 }
+ensures { result != "" }
+= if t.unpriced > 0 && t.unpriced == t.calls then "?" else "${shown(t.cost)}${if t.unpriced > 0 then "+" else ""}"
+
+pure func pad(s: string, to: int) -> string = repeat(" ", if length(s) < to then to - length(s) else 0)
+
+-- A long name keeps its end, which says more in a path.
+pure func short(s: string, most: int) -> string tests [(("/a/long/path", 8), "...path"), (("abc", 8), "abc")] {
+  if length(s) <= most then s else "...${substring(s, length(s) - most + 4, length(s))}"
+}
+
+pure func row(name: string, cells: [string]) -> string = "${short(name, 34)}${pad(short(name, 34), 34)}${join("", map(\c. "${pad(c, 13)}${c}", cells))}"
+
+pure func line(t: Total) -> string = row(t.name, [thousands(t.calls), thousands(t.input), thousands(t.cached), thousands(t.output), money(t)])
+
+pure func title(by: By) -> string = match by { Day => "Day", Month => "Month", Session => "Session", Model => "Model", Folder => "Folder", User => "User" }
+
+export pure func table(by: By, rows: [Total], all: Total) -> [string] ! {}
+ensures { listLength(result) >= 1 }
+= [row(title(by), ["calls", "tokens in", "of it cached", "tokens out", "about"])] ++ map(line, rows) ++ (if listLength(rows) == 1 then [] else [line(all)])

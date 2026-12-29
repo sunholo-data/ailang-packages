@@ -1,0 +1,92 @@
+module sunholo/usage/prices
+
+-- What tokens cost, from a list. Pure. Money is counted in millionths of a millionth of a dollar, so nothing is lost in adding up.
+import std/list (filter, filterMap, foldl, head, length as listLength, map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (endsWith, length, repeat, split, startsWith, stringToInt, substring, trim)
+import ./count (Use)
+
+-- In millionths of a dollar for a million tokens. It holds for calls that send more than `over` tokens.
+export type Price = { model: string, over: int, input: int, cached: int, output: int } deriving (Eq)
+
+-- Checked against the providers' price pages on 2026-12-29 or shortly before. Prices change: a list of your own comes first.
+export pure func known() -> string ! {}
+ensures { result != "" }
+= "# model                    input  cached  output   dollars for a million tokens
+claude-haiku-5-5         0.10   0.01    0.50
+claude-haiku-5-5>100000  0.50   0.05    2.50
+claude-sonnet-5-6        2.00   0.10    10.00
+claude-opus-5-6          4.00   0.20    20.00
+gpt-6-luna               0.10   0.01    0.50
+gemini-3.5-flash-lite    0.30   0.30    2.50
+*:free                   0      0       0
+"
+
+pure func digits(s: string) -> Option[int] = if s == "" then Some(0) else match stringToInt(s) { Some(n) => if n >= 0 && not startsWith(s, "+") && not startsWith(s, "-") then Some(n) else None, None => None }
+
+-- "0.10" dollars as 100000 millionths.
+pure func dollars(s: string) -> Option[int]
+tests [("0.10", Some(100000)), ("4", Some(4000000)), (".5", Some(500000)), ("-1", None), ("1.2.3", None), ("", None), (".", None), ("x", None), ("0.0000001", None)] {
+  match split(s, ".") {
+    [whole] => if whole == "" then None else match digits(whole) { Some(n) => Some(n * 1000000), None => None },
+    [whole, part] => if length(part) > 6 || length(whole) + length(part) == 0 then None else match (digits(whole), digits("${part}${repeat("0", 6 - length(part))}")) { (Some(a), Some(b)) => Some(a * 1000000 + b), _ => None },
+    _ => None
+  }
+}
+
+pure func words(line: string) -> [string] = filter(\w. w != "", split(line, " "))
+
+pure func price(line: string) -> Result[Price, string] = match words(line) {
+  [name, i, c, o] => match (dollars(i), dollars(c), dollars(o), split(name, ">")) {
+    (Some(input), Some(cached), Some(output), [model]) => Ok({ model: model, over: 0, input: input, cached: cached, output: output }),
+    (Some(input), Some(cached), Some(output), [model, n]) => match stringToInt(n) { Some(over) if over > 0 => Ok({ model: model, over: over, input: input, cached: cached, output: output }), _ => Err(line) },
+    _ => Err(line)
+  },
+  _ => Err(line)
+}
+
+-- One line for each model: its name, then dollars for a million tokens of new input, cached input and output. NAME>100000 is for longer calls,
+-- and a name may start or end with *. Lines that are not like that come back in `wrong`.
+export pure func parse(text: string) -> { prices: [Price], wrong: [string] } ! {}
+ensures { text != "" || listLength(result.prices) == 0 }
+{
+  let lines = filter(\l. l != "" && not startsWith(l, "#"), map(trim, split(text, "\n")))
+  let all = map(price, lines)
+  { prices: filterMap(\r. match r { Ok(p) => Some(p), Err(_) => None }, all), wrong: filterMap(\r. match r { Err(l) => Some(l), Ok(_) => None }, all) }
+}
+
+pure func fits(pattern: string, model: string) -> bool
+tests [(("a", "a"), true), (("a", "ab"), false), (("*:free", "openrouter:x:free"), true), (("ollama:*", "ollama:q"), true), (("ollama:*", "x"), false), (("*", "x"), true)] {
+  pattern == model || startsWith(pattern, "*") && endsWith(model, substring(pattern, 1, length(pattern)))
+    || endsWith(pattern, "*") && startsWith(model, substring(pattern, 0, length(pattern) - 1))
+}
+
+-- The first name in the list that fits counts, and of its prices the one for the longest calls that this one reaches.
+export pure func priceOf(prices: [Price], model: string, input: int) -> Option[Price] ! {}
+ensures { match result { Some(p) => p.over == 0 || input > p.over, None => true } }
+{
+  match head(filter(\p. fits(p.model, model), prices)) {
+    None => None,
+    Some(first) => foldl(\best p. if p.model != first.model || p.over > 0 && input <= p.over then best else match best { Some(b) if b.over > p.over => best, _ => Some(p) }, None, prices)
+  }
+}
+
+-- In millionths of a millionth of a dollar. None if the list has no price for the model.
+export pure func cost(prices: [Price], u: Use) -> Option[int] ! {} = match priceOf(prices, u.model, u.input) {
+  Some(p) => Some((u.input - u.cached) * p.input + u.cached * p.cached + u.output * p.output),
+  None => None
+}
+
+-- As dollars, with more places for small sums.
+export pure func shown(cost: int) -> string ! {}
+requires { cost >= 0 }
+ensures { result != "" }
+tests [(0, "$0.00"), (12345000000000, "$12.35"), (1234000000, "$0.0012"), (10000000, "< $0.0001"), (1000000000000, "$1.00"), (999999999999, "$1.00")] {
+  if cost == 0 then "$0.00" else if cost < 100000000 then "< $0.0001" else if cost < 999950000000 then "$0.${padded((cost + 50000000) / 100000000, 4)}" else {
+    let cents = (cost + 5000000000) / 10000000000
+    "$${show(cents / 100)}.${padded(cents % 100, 2)}"
+  }
+}
+
+pure func padded(n: int, to: int) -> string { let s = show(n); "${repeat("0", if length(s) < to then to - length(s) else 0)}${s}" }
