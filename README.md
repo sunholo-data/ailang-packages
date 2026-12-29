@@ -87,7 +87,7 @@ Parts for building a coding agent or any other chat program. Start with `new_har
 | [sunholo/undo](packages/undo/) | Takes back the file changes an agent made for the last message or several, and redoes them | FS | [Guide](packages/undo/AGENT.md) |
 | [sunholo/web_pages](packages/web-pages/) | Reads a web page, a PDF or an Office file as Markdown, and searches with the service you have a key for | Net, Env, FS, Process | [Guide](packages/web-pages/AGENT.md) |
 | [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
-| [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal | Pure | [Guide](packages/tern-surface/AGENT.md) |
+| [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal, clicks and edits, and A2UI cards with working controls | Pure | [Guide](packages/tern-surface/AGENT.md) |
 
 ### Billing Packages (DocParse)
 
