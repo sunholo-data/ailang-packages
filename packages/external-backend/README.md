@@ -57,7 +57,13 @@ type BackendError = ExecFailed(string)
 - `NonZeroExit{code, stderr}` — process ran but reported failure; stderr is captured for inclusion in diagnostics
 - `InvalidJson{stderr, msg}` — process exited 0 but stdout did not parse as JSON; both the decoder message and stderr are surfaced so callers can distinguish "produced rubbish" from "produced warnings then valid output"
 
+### `runJsonWith(env, cmd, args) -> Result[Json, BackendError] ! {Process}`
+
+Like `runJson`, and `env` says which environment variables the backend gets: `baseAnd(["OCR_API_KEY"])` from `sunholo/worker_rpc/env`, or `InheritAll`.
+
 ### `runJson(cmd, args) -> Result[Json, BackendError] ! {Process}`
+
+The backend gets `PATH`, `HOME` and the like, but none of your other environment variables.
 
 Execute a subprocess and decode its stdout as JSON. The single effect is `Process`.
 

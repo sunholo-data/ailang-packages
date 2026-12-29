@@ -1,5 +1,6 @@
 """Runs real processes through pool.runAll. Needs only AILANG: `pytest run_test.py`."""
 import json
+import os
 import pathlib
 import signal
 import subprocess
@@ -8,13 +9,13 @@ import time
 HERE = pathlib.Path(__file__).parent
 
 
-def start(tmp_path, *commands):
+def start(tmp_path, *commands, keep=(), all=False, **env):
     return subprocess.Popen(["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Process,Stream", "--process-allowlist", "sh", "--stream-allow-domains", "none.invalid",
-                             "--no-print", "--entry", "main", "--args-json", json.dumps({"commands": commands}), HERE / "demo.ail"], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             "--no-print", "--entry", "main", "--args-json", json.dumps({"commands": commands, "keep": keep, "all": all}), HERE / "demo.ail"], cwd=tmp_path, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
-def run(tmp_path, *commands):
-    p = start(tmp_path, *commands)
+def run(tmp_path, *commands, **more):
+    p = start(tmp_path, *commands, **more)
     out, err = p.communicate(timeout=60)
     assert p.returncode == 0, err
     return [l for l in out.splitlines() if l.startswith("ended")], [l for l in out.splitlines() if l.startswith("heard")]
@@ -34,6 +35,12 @@ def test_only_so_many_at_once(tmp_path):
         now += 1 if l == "+" else -1
         most = max(most, now)
     assert most == 2 and now == 0
+
+
+def test_a_helper_gets_only_the_variables_named_for_it(tmp_path):
+    see, env = "echo [$MODEL_KEY][$DB_PASSWORD][${PATH:+path}]", {"MODEL_KEY": "k", "DB_PASSWORD": "secret"}
+    assert run(tmp_path, see, keep=["MODEL_KEY"], **env)[0] == ["ended 0 [k][][path]"]
+    assert run(tmp_path, see, all=True, **env)[0] == ["ended 0 [k][secret][path]"]
 
 
 def test_no_line_is_lost(tmp_path):

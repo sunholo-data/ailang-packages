@@ -46,8 +46,9 @@ def test_files_by_line(do):
 
 def test_commands(do):
     said, slow, key = do(("bash", {"command": "echo out; echo err >&2; exit 3"}), ("bash", {"command": "echo first; sleep 20", "timeout": 1}),
-                         ("bash", {"command": "echo [$OPENAI_API_KEY][$OTHER]"}), OPENAI_API_KEY="secret", OTHER="seen")
-    assert said == "out\nerr\n\n[exit 3]" and "first" in slow and "stopped after 1 s" in slow and "[][seen]" in key
+                         ("bash", {"command": "echo [$OPENAI_API_KEY$DB_PASSWORD$GH_TOKEN][$MY_OWN][$GOPATH]"}),
+                         OPENAI_API_KEY="secret", DB_PASSWORD="secret", GH_TOKEN="secret", MY_OWN="seen", GOPATH="/go")
+    assert said == "out\nerr\n\n[exit 3]" and "first" in slow and "stopped after 1 s" in slow and key.startswith("[][seen][/go]\n")
 
 
 def test_finding(do):

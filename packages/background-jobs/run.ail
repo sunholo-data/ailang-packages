@@ -11,11 +11,13 @@ import std/process (exec)
 import std/result (Result, Ok, Err)
 import std/string (join, split, stringToInt, trim)
 import std/bytes (toString)
+import pkg/sunholo/worker_rpc/env (WorkerEnv, InheritAll, baseAnd, cleanCommand, problem)
 import ./job (Job, Request, Command, Helper, Check, Wait, Stop, end, fits, news, parse, row)
 
 -- `dir` holds a folder for each job, and no other program may use it. `owner` is a process id; 0 is no owner, and then
--- jobs run until they end. `hidden` are environment variables a command doesn't get, such as your model keys. A helper gets them.
-export type Place = { dir: string, owner: int, hidden: [string] }
+-- jobs run until they end. `keep` are the environment variables a command gets besides the base ones (PATH, HOME, the language
+-- and so on: baseNames() in worker_rpc/env). It gets no others. A helper that `call` starts gets them all, since it needs a model.
+export type Place = { dir: string, owner: int, keep: [string] }
 
 -- $1 is the job's folder, $2 the owner, the rest the command. The job gets a process group of its own, so that all
 -- it starts can be stopped with it: `setsid` does that on Linux, and `set -m` where there is none.
@@ -68,9 +70,18 @@ func going(dir: string, name: string) -> bool ! {FS} = match load(dir, name) { S
 -- `command` is a program and its arguments; `what` is how it is shown. The name of a job that has ended may be used again.
 export func start(p: Place, name: string, what: string, command: [string]) -> Result[(), string] ! {FS, Process, Clock}
 ensures { match result { Err(why) => why != "", Ok(_) => true } }
-= if not fits(name) then Err("${name} can't be a job's name")
+= startWith(p, baseAnd(p.keep), name, what, command)
+
+func startWith(p: Place, env: WorkerEnv, name: string, what: string, command: [string]) -> Result[(), string] ! {FS, Process, Clock} =
+if not fits(name) then Err("${name} can't be a job's name")
 else if going(p.dir, name) then Err("there is a job called ${name} already; choose another name")
-else {
+else match command {
+  [] => Err("there is no command"),
+  program :: _ => if program == "" then Err("there is no command") else match problem(env, program) { "" => launch(p, env, name, what, command), why => Err(why) }
+}
+
+func launch(p: Place, env: WorkerEnv, name: string, what: string, command: [string]) -> Result[(), string] ! {FS, Process, Clock} {
+  let c = match command { program :: rest => cleanCommand(env, program, rest), [] => { cmd: "false", args: [] } }
   let d = "${p.dir}/${name}"
   remove(d)
   match mkdirAllResult(d) {
@@ -78,7 +89,7 @@ else {
     Ok(_) => {
       let _ = writeFileResult("${d}/what", join(" ", split(what, "\n")))
       let _ = writeFileResult("${d}/began", show(now()))
-      match sh("${if p.hidden == [] then "" else "unset ${join(" ", p.hidden)}\n"}${script()}", [d, show(p.owner)] ++ command) { Ok(_) => Ok(()), Err(e) => Err("could not start it: ${e}") }
+      match sh(script(), [d, show(p.owner), c.cmd] ++ c.args) { Ok(_) => Ok(()), Err(e) => Err("could not start it: ${e}") }
     }
   }
 }
@@ -142,11 +153,11 @@ pure func most() -> int = 8000
 export func call(p: Place, helper: Option[(string, string) -> [string]], arguments: string) -> string ! {FS, Process, Clock}
 ensures { result != "" }
 {
-  let begin = \at name what command. match start(at, name, what, command) { Ok(_) => "Started ${name}. You will be told when it ends.", Err(e) => "error: ${e}" }
+  let begin = \env name what command. match startWith(p, env, name, what, command) { Ok(_) => "Started ${name}. You will be told when it ends.", Err(e) => "error: ${e}" }
   match parse(arguments, match helper { Some(_) => true, None => false }) {
     Err(e) => "error: ${e}",
-    Ok(Command(name, c)) => begin(p, name, c, ["sh", "-c", c]),
-    Ok(Helper(name, t)) => match helper { Some(f) => begin({ p | hidden: [] }, name, "helper: ${t}", f(name, t)), None => "error: there are no helpers" },
+    Ok(Command(name, c)) => begin(baseAnd(p.keep), name, c, ["sh", "-c", c]),
+    Ok(Helper(name, t)) => match helper { Some(f) => begin(InheritAll, name, "helper: ${t}", f(name, t)), None => "error: there are no helpers" },
     Ok(Check(name)) => match load(p.dir, name) {
       None => "error: there is no job called ${name}${names(jobs(p.dir))}",
       Some(j) => {

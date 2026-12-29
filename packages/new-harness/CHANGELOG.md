@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- From `harness_starter` 0.18.0: a new harness gives commands, extensions and MCP servers only the environment variables they need, so no keys.
+  `NAME_KEEP`, such as `TIDY_KEEP="GH_TOKEN"`, adds more. For a harness you already made, make a new one, or see the changelogs of its packages.
+
 ## 0.3.0
 
 - From `harness_starter` 0.17.0: a harness runs on Gemini too.
