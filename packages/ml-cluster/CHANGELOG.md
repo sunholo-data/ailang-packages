@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- New: `kmeansBest` runs `kmeans` from several starts and keeps the lowest inertia.
+- The guide says that `kmeans` makes one start, which can end in a poor grouping.
+- Existing functions give the same results as before.
+- Ships the licence text, and lists its sources in `ailang.toml`.
+
 ## 0.1.2
 
 - NaN or infinite coordinates, and a NaN `eps`, give `None` in every function. They gave ordinary-looking clusters before.

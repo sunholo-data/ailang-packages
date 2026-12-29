@@ -1,0 +1,119 @@
+-- Runs secretbox / jwt_sign / s3_sigv4 / std/crypto on a JSON array of cases; writes a JSON array of results.
+module sunholo/reference_checks/drivers/security
+
+import std/bytes (fromHex, fromInts, fromString, toHex)
+import std/crypto as Crypto
+import std/env (getArgs)
+import std/fs (readFile, writeFile)
+import std/json (Json, JObject, decode, encode, getString, getInt, getArray, get, ja, jo, js, jb, jint, kv)
+import std/list (map)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/secretbox/secretbox (seal, open, encodeBox, decodeBox, encodeBoxHex, decodeBoxHex, openString, deriveSubkey, derivePasswordKeyBytes, formatBoxError)
+import pkg/sunholo/jwt_sign/jwt_sign (signHs256, signHs512, signEdDsa, verifyHs256, verifyHs512, verifyEdDsa, formatJwtError, JwtError, VerifiedJwt)
+import pkg/sunholo/s3_sigv4/sigv4 (Header, Credentials, SigV4Request, signRequest, presignUrl, canonicalRequest, credentialScope, stringToSign, deriveSigningKey, signString, dateStamp)
+
+pure func s(c: Json, k: string) -> string =
+  match getString(c, k) { Some(v) => v, None => "" }
+
+pure func n(c: Json, k: string) -> int =
+  match getInt(c, k) { Some(v) => v, None => 0 }
+
+pure func h(c: Json, k: string) -> bytes =
+  match fromHex(s(c, k)) { Ok(b) => b, Err(_) => fromInts([]) }
+
+pure func good(v: string) -> Json = jo([kv("ok", js(v))])
+pure func bad(v: string) -> Json = jo([kv("err", js(v))])
+
+pure func hexResult(r: Result[bytes, string]) -> Json =
+  match r { Ok(b) => good(toHex(b)), Err(e) => bad(e) }
+
+pure func verdict(r: Result[VerifiedJwt, JwtError]) -> Json =
+  match r { Ok(v) => good(encode(v.claims)), Err(e) => bad(formatJwtError(e)) }
+
+pure func token(r: Result[string, JwtError]) -> Json =
+  match r { Ok(t) => good(t), Err(e) => bad(formatJwtError(e)) }
+
+pure func claims(c: Json) -> Json =
+  match get(c, "claims") { Some(j) => j, None => jo([]) }
+
+pure func pairs(c: Json, k: string) -> [Header] =
+  match getArray(c, k) {
+    None => [],
+    Some(xs) => map(\p. { name: s(p, "name"), value: s(p, "value") }, xs)
+  }
+
+pure func creds(c: Json) -> Credentials = {
+  accessKeyId: s(c, "akid"), secretAccessKey: s(c, "secret"),
+  sessionToken: getString(c, "token")
+}
+
+pure func request(c: Json) -> SigV4Request = {
+  method: s(c, "method"), host: s(c, "host"), path: s(c, "path"),
+  query: pairs(c, "query"), headers: pairs(c, "headers"),
+  payloadHash: s(c, "payloadHash"), region: s(c, "region"),
+  service: s(c, "service"), amzDate: s(c, "date")
+}
+
+pure func runCase(c: Json) -> Json =
+  match s(c, "op") {
+    "box_seal" => match seal(h(c, "key"), h(c, "iv"), h(c, "msg"), h(c, "aad")) {
+      Ok(b) => good(toHex(b.ciphertext)), Err(e) => bad(formatBoxError(e)) },
+    "box_open" => match open(h(c, "key"), { version: 1, nonce: h(c, "iv"), ciphertext: h(c, "ct") }, h(c, "aad")) {
+      Ok(b) => good(toHex(b)), Err(e) => bad(formatBoxError(e)) },
+    "box_open_string" => match openString(h(c, "key"), { version: 1, nonce: h(c, "iv"), ciphertext: h(c, "ct") }, "") {
+      Ok(t) => good(toHex(fromString(t))), Err(e) => bad(formatBoxError(e)) },
+    "box_wire" => match seal(h(c, "key"), h(c, "iv"), h(c, "msg"), h(c, "aad")) {
+      Err(e) => bad(formatBoxError(e)),
+      Ok(b) => match encodeBox(b) { Ok(t) => good(t), Err(e) => bad(formatBoxError(e)) } },
+    "box_wire_open" => match decodeBox(s(c, "wire")) {
+      Err(e) => bad(formatBoxError(e)),
+      Ok(b) => match open(h(c, "key"), b, h(c, "aad")) { Ok(p) => good(toHex(p)), Err(e) => bad(formatBoxError(e)) } },
+    "box_hex_open" => match decodeBoxHex(s(c, "wire")) {
+      Err(e) => bad(formatBoxError(e)),
+      Ok(b) => match open(h(c, "key"), b, h(c, "aad")) { Ok(p) => good(toHex(p)), Err(e) => bad(formatBoxError(e)) } },
+    "box_hkdf" => match deriveSubkey(h(c, "ikm"), h(c, "salt"), h(c, "info"), n(c, "size")) {
+      Ok(b) => good(toHex(b)), Err(e) => bad(formatBoxError(e)) },
+    "box_pbkdf2" => match derivePasswordKeyBytes(h(c, "password"), h(c, "salt"), n(c, "iter"), n(c, "size")) {
+      Ok(b) => good(toHex(b)), Err(e) => bad(formatBoxError(e)) },
+    "std_pbkdf2" => hexResult(Crypto.pbkdf2Sha256(h(c, "password"), h(c, "salt"), n(c, "iter"), n(c, "size"))),
+    "std_gcm_open" => hexResult(Crypto.aesGcmDecrypt(h(c, "key"), h(c, "iv"), h(c, "ct"), h(c, "aad"))),
+    "std_gcm_seal" => hexResult(Crypto.aesGcmEncrypt(h(c, "key"), h(c, "iv"), h(c, "msg"), h(c, "aad"))),
+    "std_hmac256" => good(toHex(Crypto.hmacSha256Bytes(h(c, "msg"), h(c, "key")))),
+    "std_hmac512" => good(toHex(Crypto.hmacSha512Bytes(h(c, "msg"), h(c, "key")))),
+    "std_ed25519" => jo([kv("ok", jb(Crypto.ed25519Verify(h(c, "pk"), h(c, "msg"), h(c, "sig"))))]),
+    "jwt_sign_256" => token(signHs256(h(c, "key"), claims(c))),
+    "jwt_sign_512" => token(signHs512(h(c, "key"), claims(c))),
+    "jwt_sign_ed" => token(signEdDsa(h(c, "key"), claims(c))),
+    "jwt_256" => verdict(verifyHs256(h(c, "key"), s(c, "jws"), n(c, "now"))),
+    "jwt_512" => verdict(verifyHs512(h(c, "key"), s(c, "jws"), n(c, "now"))),
+    "jwt_ed" => verdict(verifyEdDsa(h(c, "key"), s(c, "jws"), n(c, "now"))),
+    "s3_sign" => {
+      let r = signRequest(creds(c), request(c))
+      jo([kv("ok", js(r.signature)), kv("creq", js(r.canonicalRequest)), kv("sts", js(r.stringToSign)), kv("auth", js(r.authorization))])
+    },
+    "s3_parts" => {
+      let (creq, _) = canonicalRequest(s(c, "method"), s(c, "path"), pairs(c, "query"), pairs(c, "headers"), s(c, "payloadHash"))
+      let sts = stringToSign(s(c, "date"), credentialScope(s(c, "date"), s(c, "region"), s(c, "service")), Crypto.sha256Hex(creq))
+      let sk = deriveSigningKey(s(c, "secret"), dateStamp(s(c, "date")), s(c, "region"), s(c, "service"))
+      jo([kv("ok", js(signString(sk, sts))), kv("creq", js(creq)), kv("sts", js(sts))])
+    },
+    "s3_presign" => {
+      let r = presignUrl(creds(c), request(c), "https", n(c, "expires"))
+      jo([kv("ok", js(r.signature)), kv("creq", js(r.canonicalRequest)), kv("url", js(r.url))])
+    },
+    other => bad("unknown op ${other}")
+  }
+
+export func main() -> () ! {FS, Env} =
+  match getArgs() {
+    [input, output] =>
+      match decode(readFile(input)) {
+        Ok(j) => match getArray(jo([kv("cases", j)]), "cases") {
+          Some(cs) => writeFile(output, encode(ja(map(runCase, cs)))),
+          None => writeFile(output, "[]")
+        },
+        Err(e) => writeFile(output, encode(bad(e)))
+      },
+    _ => ()
+  }

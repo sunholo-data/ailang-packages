@@ -1,0 +1,117 @@
+-- cron, timezone, uri, text_metrics, css_select, diff, raster, graph_algo.
+module sunholo/reference_checks/drivers/tools
+
+import std/array as A
+import std/bytes (fromHex, fromInts, toHex)
+import std/env (getArgs)
+import std/json (Json, JNull, ja, jb, jint, jo, js, kv, asString)
+import std/list (map, foldl)
+import std/map as M
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/xml (XmlNode, getAttr, parse as xmlParse)
+import ./num (str, num, flt, items, good, bad, jf, gf, runFile)
+import pkg/sunholo/cron/cron (parse as cronParse, nextNRunsMs)
+import pkg/sunholo/timezone/tz (offsetMsAt, abbrevAt, isDst, startOfDayInTz, endOfDayInTz, isoWeek, quarter, isWeekend, businessDaysBetween, addBusinessDays, convertTz)
+import pkg/sunholo/uri/uri (parse as uriParse, format as uriFormat, resolveRelative, expandTemplate)
+import pkg/sunholo/text_metrics/metrics (levenshtein, normalizedLevenshtein, damerauLevenshtein, hamming, jaro, jaroWinkler)
+import pkg/sunholo/css_select/css_select (parseSelector, selectAll)
+import pkg/sunholo/diff/diff (diffList, applyOps, diffStats, unifiedDiff)
+import pkg/sunholo/raster/types (Image)
+import pkg/sunholo/raster/crc (crc32)
+import pkg/sunholo/raster/ops (grayscale, flipHorizontal, boxBlur)
+import pkg/sunholo/raster/png (encodePng, decodePng)
+import pkg/sunholo/raster/ppm (encodePpm)
+import pkg/sunholo/graph_core/graph (Graph, empty, addNode, addEdge, addUndirectedEdge)
+import pkg/sunholo/graph_algo/algo (shortestPath, bellmanFord, topoSort, hasCycle, connectedComponents, tarjanScc, kruskalMst, pageRank)
+
+pure func ri(r: Result[int, string]) -> Json = match r { Ok(v) => jint(v), Err(e) => js(e) }
+pure func strs(c: Json, k: string) -> [string] = map(\j. match asString(j) { Some(s) => s, None => "" }, items(c, k))
+pure func ints(c: Json, k: string) -> [int] = map(\j. num(jo([kv("v", j)]), "v"), items(c, k))
+pure func hex(c: Json, k: string) -> bytes = match fromHex(str(c, k)) { Ok(b) => b, Err(_) => fromInts([]) }
+
+pure func zone(c: Json) -> Json {
+  let t = num(c, "t")
+  let z = str(c, "tz")
+  match convertTz(t, z) {
+    Err(e) => bad(e),
+    Ok(d) => good(jo([
+      kv("off", ri(offsetMsAt(t, z))), kv("abbr", js(d.abbrev)), kv("dst", match isDst(t, z) { Ok(b) => jb(b), Err(e) => js(e) }),
+      kv("start", ri(startOfDayInTz(t, z))), kv("end", ri(endOfDayInTz(t, z))),
+      kv("local", ja([jint(d.local.year), jint(d.local.month), jint(d.local.day), jint(d.local.hour), jint(d.local.minute), jint(d.local.second)]))]))
+  }
+}
+
+pure func calendar(c: Json) -> Json {
+  let t = num(c, "t")
+  let w = isoWeek(t)
+  good(jo([kv("iso", ja([jint(w.isoYear), jint(w.week), jint(w.weekday)])), kv("q", jint(quarter(t))), kv("we", jb(isWeekend(t))),
+    kv("busdays", jint(businessDaysBetween(t, num(c, "u")))), kv("add", jint(addBusinessDays(t, num(c, "n"))))]))
+}
+
+pure func imgJson(img: Image) -> Json = good(jo([kv("w", jint(img.width)), kv("h", jint(img.height)), kv("hex", js(toHex(fromInts(A.toList(img.rgba)))))]))
+
+pure func raster(c: Json) -> Json {
+  let img = { width: num(c, "w"), height: num(c, "h"), rgba: A.fromList(ints(c, "px")) }
+  match str(c, "fn") {
+    "crc" => good(jint(crc32(hex(c, "hex")))),
+    "decode" => match decodePng(hex(c, "hex")) { Ok(i) => imgJson(i), Err(e) => bad(show(e)) },
+    "encode" => match encodePng(img) { Ok(b) => good(js(toHex(b))), Err(e) => bad(show(e)) },
+    "ppm" => match encodePpm(img) { Ok(b) => good(js(toHex(b))), Err(e) => bad(show(e)) },
+    "gray" => imgJson(grayscale(img)), "flip" => imgJson(flipHorizontal(img)), _ => imgJson(boxBlur(img, num(c, "r")))
+  }
+}
+
+pure func buildGraph(c: Json, directed: bool) -> Graph {
+  let g0 = foldl(\g n. addNode(g, n), empty(directed), strs(c, "nodes"))
+  foldl(\g e. if directed then addEdge(g, str(e, "a"), str(e, "b"), flt(e, "w")) else addUndirectedEdge(g, str(e, "a"), str(e, "b"), flt(e, "w")), g0, items(c, "edges"))
+}
+
+pure func names(xs: [string]) -> Json = ja(map(js, xs))
+pure func dists(m: Map[string, float]) -> Json = jo(map(\(k, v). kv(k, jf(v)), M.toList(m)))
+
+pure func graph(c: Json) -> Json =
+  match str(c, "fn") {
+    "short" => match shortestPath(buildGraph(c, true), str(c, "s"), str(c, "t")) { None => bad("None"), Some((d, p)) => good(jo([kv("d", jf(d)), kv("p", names(p))])) },
+    "bellman" => match bellmanFord(buildGraph(c, true), str(c, "s")) { Err(e) => bad(e), Ok((d, _)) => good(dists(d)) },
+    "topo" => match topoSort(buildGraph(c, true)) { Err(e) => bad(e), Ok(p) => good(names(p)) },
+    "cycle" => good(ja([jb(hasCycle(buildGraph(c, true))), jb(hasCycle(buildGraph(c, false)))])),
+    "comp" => good(ja(map(names, connectedComponents(buildGraph(c, false))))),
+    "scc" => good(ja(map(names, tarjanScc(buildGraph(c, true))))),
+    "mst" => { let (es, w) = kruskalMst(buildGraph(c, false)); good(ja([jf(w), jint(foldl(\n _. n + 1, 0, es))])) },
+    _ => good(dists(pageRank(buildGraph(c, true), 0.85, 200)))
+  }
+
+pure func text(c: Json) -> Json {
+  let a = str(c, "a")
+  let b = str(c, "b")
+  good(ja([jint(levenshtein(a, b)), jf(normalizedLevenshtein(a, b)), jint(damerauLevenshtein(a, b)), jf(jaro(a, b)), jf(jaroWinkler(a, b)),
+    match hamming(a, b) { Some(n) => jint(n), None => JNull }]))
+}
+
+pure func css(c: Json) -> Json =
+  match (parseSelector(str(c, "sel")), xmlParse(str(c, "doc"))) {
+    (Ok(s), Ok(d)) => good(names(map(\n. match getAttr(n, "n") { Some(v) => v, None => "?" }, selectAll(s, d)))),
+    (Err(e), _) => bad(e),
+    (_, Err(e)) => bad("xml: ${e}")
+  }
+
+pure func step(c: Json) -> Json =
+  match str(c, "op") {
+    "cron" => match cronParse(str(c, "e")) { Ok(x) => good(ja(map(jint, nextNRunsMs(x, num(c, "t"), num(c, "n"))))), Err(e) => bad(e) },
+    "zone" => zone(c), "calendar" => calendar(c),
+    "uri" => match uriParse(str(c, "base")) {
+      Err(e) => bad(show(e)),
+      Ok(b) => match resolveRelative(b, str(c, "ref")) { Ok(u) => good(js(uriFormat(u))), Err(e) => bad(show(e)) } },
+    "uri_round" => match uriParse(str(c, "base")) { Ok(b) => good(js(uriFormat(b))), Err(e) => bad(show(e)) },
+    "template" => good(js(expandTemplate(str(c, "tmpl"), M.fromList([("var", "value"), ("hello", "Hello World!"), ("path", "/foo/bar"), ("empty", ""), ("x", "1024"), ("y", "768")])))),
+    "text" => text(c), "css" => css(c), "raster" => raster(c), "graph" => graph(c),
+    "diff" => {
+      let ops = diffList(strs(c, "x"), strs(c, "y"))
+      let st = diffStats(ops)
+      good(ja([match applyOps(strs(c, "x"), ops) { Ok(r) => names(r), Err(e) => js(e) }, jint(st.equal)])) },
+    "udiff" => good(js(unifiedDiff(str(c, "a"), str(c, "b"), "a.txt", "b.txt", num(c, "n")))),
+    o => bad("unknown op ${o}")
+  }
+
+export func main() -> () ! {FS, Env} = runFile(getArgs(), step)

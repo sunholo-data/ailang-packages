@@ -5,11 +5,11 @@ import std/json (
   Json, JBool, JInt, JNull, JNumber, JString,
   asArray, asObject, get, getString, jint, jo, js, kv, decode
 )
-import std/list (length as listLength, map)
-import std/math (intToFloat)
+import std/list (any, drop, length as listLength, map, reverse)
+import std/math (intToFloat, isInf, isNaN)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/string (charAt, concat, intToStr, join as strJoin, length, trim)
+import std/string (charAt, concat, contains, floatToStr, foldChars, fromCharCode, intToStr, join as strJoin, length, replace, split, startsWith, trim)
 import pkg/sunholo/sql_builder/sql (
   Sqlite, BuiltSql, SelectQuery, InsertQuery, UpdateQuery, DeleteQuery, SqlParam,
   buildSelect, buildInsert, buildUpdate, buildDelete, renderLiteral
@@ -70,14 +70,64 @@ requires { path != "" }
 ensures { result.path == path && result.readonly && result.timeoutMs == 10000 && result.busyTimeoutMs == 5000 } =
   { path: path, readonly: true, timeoutMs: 10000, busyTimeoutMs: 5000 }
 
--- Build CLI arguments for sqlite3 -json execution.
-export pure func buildArgs(cfg: DbConfig, sqlScript: string) -> [string] ! {}
-requires { cfg.path != "" && sqlScript != "" }
-ensures { listLength(result) >= 4 } =
+-- Build CLI arguments for sqlite3 -json execution. The SQL is not among them: sqlite3 reads it from standard input,
+-- because every user of the machine can see arguments, and their size is limited. -bail stops at the first error.
+export pure func buildArgs(cfg: DbConfig) -> [string] ! {}
+requires { cfg.path != "" }
+ensures { listLength(result) >= 5 } =
   let timeoutCmd = ".timeout ${intToStr(if cfg.busyTimeoutMs < 0 then 0 else cfg.busyTimeoutMs)}" in
-  let base = ["-json", "-cmd", timeoutCmd] in
+  let base = ["-bail", "-json", "-cmd", timeoutCmd] in
   let modeArgs = if cfg.readonly && cfg.path != ":memory:" then base ++ ["-readonly"] else base in
-  modeArgs ++ [cfg.path, sqlScript]
+  modeArgs ++ [cfg.path]
+
+-- ── Standard Input ──────────────────────────────────────────────────────────
+
+type Scan = { mode: string, atStart: bool, prev: string, out: [string] }
+
+-- One character of SQL. `mode` is what ends the quote or comment we are in, or "" outside of them.
+pure func step(st: Scan, ch: string) -> Scan {
+  let live = st.atStart && (ch == "." || ch == "#") && (st.mode == "" || st.mode == "\n" || st.mode == "*/")
+  let next = if st.mode == "" then
+      (if ch == "'" || ch == "\"" || ch == "`" then ch
+       else if ch == "[" then "]"
+       else if ch == "-" && st.prev == "-" then "\n"
+       else if ch == "*" && st.prev == "/" then "*/"
+       else "")
+    else if st.mode == "*/" then (if ch == "/" && st.prev == "*" then "" else "*/")
+    else if ch == st.mode then ""
+    else st.mode
+  -- A character that opened or closed something can't be half of the next pair, as in /*/ or */*.
+  { mode: next, atStart: ch == "\n", prev: if next == st.mode then ch else "", out: ch :: (if live then " " :: st.out else st.out) }
+}
+
+pure func startsLive(line: string) -> bool = startsWith(line, ".") || startsWith(line, "#")
+
+pure func twoCr(s: string) -> string = replace(s, "\r\n", "\r\r\n")
+
+-- On standard input, sqlite3 takes a line that starts with a dot for a command of its own (.shell runs programs), and one
+-- with # for a comment. A space in front makes it SQL again. Quoted text is left alone, and so is a first line that starts
+-- with a dot. It also drops the CR of a line that ends in CR LF, so there it gets two. NUL would end the text early, so it is an error.
+export pure func stdinScript(sqlScript: string) -> Result[string, SqliteError] ! {}
+requires { sqlScript != "" }
+ensures { match result { Ok(s) => length(s) >= length(sqlScript), Err(_) => contains(sqlScript, fromCharCode(0)) } } =
+  if contains(sqlScript, fromCharCode(0)) then Err(SqlErr("the SQL has a NUL character in it"))
+  else if not any(startsLive, drop(1, split(sqlScript, "\n"))) then Ok(twoCr(sqlScript))
+  else Ok(twoCr(concat(reverse(foldChars(step, { mode: "", atStart: false, prev: "", out: [] }, sqlScript).out))))
+
+-- A value as SQL text. SQLite would not keep a NUL, and has no NaN; both are errors here, never a changed value.
+pure func literal(p: SqlParam) -> Result[string, SqliteError] =
+  match p {
+    PText(s) =>
+      if contains(s, fromCharCode(0)) then Err(SqlErr("a text value has a NUL character in it, which sqlite3 can't return"))
+      else Ok(renderLiteral(p)),
+    PFloat(x) =>
+      if isNaN(x) || isInf(x) then Err(SqlErr("a float value is not finite"))
+      else
+        -- Without a point or an exponent SQLite would store an integer.
+        let t = floatToStr(x) in
+        Ok(if contains(t, ".") || contains(t, "e") then t else "${t}.0"),
+    _ => Ok(renderLiteral(p))
+  }
 
 -- ── Quote-Aware Parameter Rendering & Script Builders ───────────────────────
 
@@ -109,7 +159,11 @@ pure func substLoop(sql: string, len: int, idx: int, mode: int, params: [SqlPara
     else if ch == "?" then
       match params {
         [] => Err(SqlErr("missing SQL parameter for '?' placeholder")),
-        p :: rest => substLoop(sql, len, idx + 1, 0, rest, renderLiteral(p) :: acc)
+        p :: rest =>
+          match literal(p) {
+            Err(e) => Err(e),
+            Ok(text) => substLoop(sql, len, idx + 1, 0, rest, text :: acc)
+          }
       }
     else
       substLoop(sql, len, idx + 1, 0, params, ch :: acc)
@@ -121,7 +175,8 @@ pure func reverseList(xs: [string], acc: [string]) -> [string] =
   }
 
 -- Render a BuiltSql (SQLite dialect) into a self-contained SQL string by replacing '?'
--- placeholders outside single/double quotes with safely escaped sql_builder literals.
+-- placeholders outside single/double quotes with escaped literals. These are not bound parameters:
+-- the sqlite3 program has no way to bind a value from outside. A NUL or a float that is not finite is an error.
 export pure func inlineParams(built: BuiltSql) -> Result[string, SqliteError] ! {}
 requires { built.sql != "" }
 ensures { match result { Ok(s) => length(s) > 0, Err(_) => true } } =

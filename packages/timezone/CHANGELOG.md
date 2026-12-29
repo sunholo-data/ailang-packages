@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- `startOfDayInTz` and `endOfDayInTz` work on days whose midnight or 23:59 is skipped by a clock change. In some zones, such as Sao Paulo until 2018 and the Azores, they returned `Err("invalid calendar date ...")`. The day now starts at the clock change, or ends just before it.
+- `startOfDayInTz` returns the first midnight when clocks go back over it. For Casey in 2010, Guam and Saipan in 1969 it returned the second, which could lie after the moment asked about.
+- Checked with Python `zoneinfo` for 11,538 moments beside clock changes near midnight since 1900, in 355 zones.
+- `parseInTz` is unchanged: `AGENT.md` says when it refuses a skipped time.
+
 ## 0.1.2
 
 - `endOfDayInTz` returns the later 23:59:59.999 when clocks go back over the end of the day. It returned the earlier one, which could lie before the moment asked about. Checked with Python `zoneinfo` for 5,000 moments near clock changes in 518 zones.

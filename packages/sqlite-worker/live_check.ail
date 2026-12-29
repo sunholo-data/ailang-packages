@@ -1,0 +1,78 @@
+-- What the real sqlite3 program stores and returns. Uses a database in memory and one in a new temporary folder:
+--   ailang run --caps Process --entry main live_check.ail
+module sunholo/sqlite_worker/live_check
+
+import std/bytes (toString)
+import std/list (filterMap)
+import std/option (Option, Some, None)
+import std/process (exec)
+import std/result (Result, Ok, Err)
+import std/string (contains, fromCharCode, join, length, repeat, startsWith, trim)
+import pkg/sunholo/sql_builder/sql (Col, Eq, Param, SqlParam, PFloat, PInt, PNull, PText, columns, deleteFrom, deleteWhere, insertInto, selectFrom, updateTable, updateWhere, whereExpr)
+import ./client (execDelete, execInsert, execScript, execTransaction, execUpdate, querySelect)
+import ./query (CellValue, CFloat, CInt, CNull, CText, DbConfig, QueryResult, SqlErr, SqliteError, defaultConfig, readonlyConfig, rowGet)
+
+func sh(script: string, arg: string) -> string ! {Process} =
+  match exec("sh", ["-c", script, "sh", arg]) { Ok(o) => trim(toString(o.stdout)), Err(e) => show(e) }
+
+pure func cell(r: Result[QueryResult, SqliteError], name: string) -> Option[CellValue] =
+  match r { Ok(q) => match q.rows { row :: _ => rowGet(row, name), [] => None }, Err(_) => None }
+
+pure func done(r: Result[QueryResult, SqliteError]) -> bool = match r { Ok(_) => true, Err(_) => false }
+
+pure func said(r: Result[QueryResult, SqliteError], part: string) -> bool = match r { Err(SqlErr(m)) => contains(m, part), _ => false }
+
+-- Writes a value, reads it back by the value itself, and removes it.
+func kept(cfg: DbConfig, p: SqlParam, want: CellValue) -> bool ! {Process} {
+  let here = Eq(Col("v"), Param(p))
+  let put = execInsert(cfg, insertInto("t", [("k", PText("a?b")), ("v", p)]))
+  let got = querySelect(cfg, whereExpr(here, columns([Col("v")], selectFrom("t"))))
+  let gone = execDelete(cfg, deleteWhere(here, deleteFrom("t")))
+  done(put) && cell(got, "v") == Some(want) && done(gone)
+}
+
+func keeps(cfg: DbConfig, texts: [string]) -> bool ! {Process} =
+  match texts { [] => true, t :: rest => if kept(cfg, PText(t), CText(t)) then keeps(cfg, rest) else false }
+
+pure func wrong(name: string, ok: bool) -> Option[string] = if ok then None else Some(name)
+
+export func main() -> string ! {Process}
+ensures { startsWith(result, "OK") }
+{
+  let dir = sh("mktemp -d", "")
+  let db = defaultConfig("${dir}/a b.db")
+  let before = sh("ls -d \"\${TMPDIR:-/tmp}\"/tmp.* 2>/dev/null | wc -l", "")
+  let made = execScript(db, "CREATE TABLE t (k TEXT, v);")
+  let big = "\n.a${repeat("line é x'\r\n", 20000)}"
+  let texts = keeps(db, ["plain", "it's", "", "?", " \n ", ".shell echo x", "a\n.shell echo x\n#y\n/\ngo\n;", "/* -- \"`[", "é漢🙂", "tab\tend\r\n", "a\r\r\nb\rc\r\n.d"])
+  let numbers = kept(db, PInt(9007199254740993), CInt(9007199254740993)) && kept(db, PFloat(0.1), CFloat(0.1))
+  let real = cell(execScript(db, "SELECT typeof(5.0) AS a;"), "a") == Some(CText("real"))
+  let _ = execInsert(db, insertInto("t", [("k", PText("f")), ("v", PFloat(5.0))]))
+  let kind = cell(execScript(db, "SELECT typeof(v) AS a FROM t WHERE k = 'f';"), "a")
+  let _ = execUpdate(db, updateWhere(Eq(Col("k"), Param(PText("f"))), updateTable("t", [("v", PNull)])))
+  let null = cell(querySelect(db, selectFrom("t")), "v")
+  let nul = execInsert(db, insertInto("t", [("v", PText("x${fromCharCode(0)}y"))]))
+  let shell = execScript(db, "SELECT 1 AS n;\n.shell touch \"${dir}/ran\"")
+  let stopped = execScript(db, "INSERT INTO t VALUES ('one', 1); SELECT * FROM missing; INSERT INTO t VALUES ('two', 2);")
+  let undone = execTransaction(db, ["DELETE FROM t;", "SELECT * FROM missing;"])
+  let count = cell(execScript(readonlyConfig(db.path), "SELECT group_concat(k) AS n FROM t"), "n")
+  let ro = execScript(readonlyConfig(db.path), "DELETE FROM t;")
+  let after = sh("ls -d \"\${TMPDIR:-/tmp}\"/tmp.* 2>/dev/null | wc -l", "")
+  let bigKept = kept(db, PText(big), CText(big))
+  let bad = filterMap(\p. match p { (name, ok) => wrong(name, ok) }, [
+    ("create", done(made)),
+    ("texts are kept", texts),
+    ("numbers are kept", numbers),
+    ("a float stays a float", real && kind == Some(CText("real"))),
+    ("null", null == Some(CNull)),
+    ("NUL is refused", said(nul, "NUL")),
+    ("a line with .shell is SQL", said(shell, "syntax error") && sh("ls \"$1\"", dir) == "a b.db"),
+    ("a script stops at its first error", said(stopped, "missing")),
+    ("a failed transaction is undone", said(undone, "missing") && count == Some(CText("f,one"))),
+    ("read only", said(ro, "readonly")),
+    ("no folders left", before == after),
+    ("${show(length(big))} characters are kept", bigKept)
+  ])
+  let _ = sh("rm -rf \"$1\"", dir)
+  if bad == [] then "OK: sqlite3 keeps and returns every value" else "FAIL: ${join("; ", bad)}"
+}
