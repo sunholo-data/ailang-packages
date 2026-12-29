@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+- **Security:** the whole statement, values included, was an argument of `sqlite3`, where every user of the machine could read it with `ps`. It now goes over standard input.
+- **Security:** `sqlite3` got every environment variable of the calling program. It now gets `PATH`, `HOME` and `TMPDIR`.
+- Long statements work: 1.1 MB failed on macOS, and 128 KB is the limit for one argument on Linux. 3 MB is checked.
+- **Breaking:** text with a NUL character is an error. It was removed without a word, so another text was stored.
+- A float without a fraction, such as `5.0`, is stored as a float. It was written as `5`, an integer.
+- `NaN` and infinity are errors that say so.
+- A script stops at its first error (`-bail`), as before.
+- **Breaking:** `buildArgs` takes only the configuration. New: `stdinScript`.
+- **Breaking:** needs a POSIX `sh`, and a `--process-allowlist` has to allow it.
+- `AGENT.md` no longer calls the values parameters: they are quoted text. One statement takes about 25 ms instead of 12.
+- `live_check.ail` checks with the real `sqlite3` what is stored and returned.
+- Uses `sunholo/worker_rpc` 0.2.0. Needs AILANG 1.7.0.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
