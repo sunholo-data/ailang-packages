@@ -9,7 +9,9 @@ Pure ML feature preprocessing built on `sunholo/stats_desc`. Zero effects (`[eff
 ## Modules
 
 - `sunholo/ml_preprocess/scalers` — `StandardScaler`, `MinMaxScaler`, `RobustScaler` (`fit*`/`transform*`/`inverse*`), `ImputeStrategy`/`SimpleImputer`, `OneHotEncoder`, `l2Normalize`.
-- `sunholo/ml_preprocess/pca` — `PcaResult`, `pcaFitTransform(rows, nComponents, maxIter)` (centered sample covariance + deterministic power iteration with Hotelling deflation and sign canonicalization).
+- `sunholo/ml_preprocess/pca` — `PcaResult`, `pcaFitTransform(rows, nComponents, maxIter)` (centered sample covariance + deterministic power iteration with Hotelling deflation and sign canonicalization), `pcaTransform(fit, rows)`.
+
+For held-out data, fit on the training rows only, then use `pcaTransform` on the test rows. If you scale first, scale the test rows with the scaler fitted on the training rows.
 
 ## Validation
 

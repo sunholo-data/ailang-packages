@@ -11,11 +11,14 @@ Pure deterministic ML clustering built on `sunholo/prng`. Zero effects (`[effect
 - `KMeansResult = { centroids: [Array[float]], labels: Array[int], inertia: float, iterations: int, converged: bool }`
 - `DbscanResult = { labels: Array[int], nClusters: int }`
 - `sqDist(a, b) -> Option[float]`
-- `kmeans(points, k, maxIter, seed) -> Option[KMeansResult]` (k-means++ init + Lloyd)
+- `kmeans(points, k, maxIter, seed) -> Option[KMeansResult]` (k-means++ init + Lloyd, one start)
+- `kmeansBest(points, k, maxIter, nStarts, seed) -> Option[KMeansResult]` (lowest inertia of `nStarts` starts)
 - `predictKmeans(centroids, point) -> Option[int]`
 - `dbscan(points, eps, minPts) -> Option[DbscanResult]` (noise labeled `-1`)
 - `silhouetteScore(points, labels) -> Option[float]`
 - `agglomerativeSingle(points, k) -> Option[Array[int]]`
+
+One start of k-means can end in a poor grouping. Use `kmeansBest`, with 10 or 20 starts, unless you choose the starts yourself. More starts help but do not guarantee the best grouping. scikit-learn's `KMeans` also makes one start by default with k-means++ (`n_init="auto"`).
 
 ## Validation
 
