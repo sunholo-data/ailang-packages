@@ -37,4 +37,6 @@ exec ailang run --caps IO,FS,Env,Process,Stream,Clock --no-print --entry main no
 
 All tests in one list must name the same effects.
 
+`program` starts other programs with a clean environment: they get `PATH`, `HOME` and `TMPDIR`, the variables you name, and never your keys. It gives their exit code and what they printed.
+
 It needs macOS or Linux, for `sh`, `ps` and `mktemp`.
