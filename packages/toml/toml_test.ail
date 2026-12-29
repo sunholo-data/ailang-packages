@@ -1,9 +1,11 @@
 module sunholo/toml/toml_test
 
 import std/math (absFloat)
-import std/option (None, Some)
+import std/option (None, Option, Some)
 import std/result (Err, Ok)
-import ./types (TBool, TFloat, TInt, TString, TTable, TArray, asArray, asBool, asFloat, asInt, asString, formatError, getPath, typeName)
+import std/list (all)
+import std/string (contains)
+import ./types (LocalDate, LocalDateTime, LocalTime, OffsetDateTime, TDateTime, asDateTime, TBool, TFloat, TInt, TString, TTable, TArray, TomlValue, asArray, asBool, asFloat, asInt, asString, formatError, getPath, typeName)
 import ./parser (parse)
 import ./format (formatKey, stringify, toJsonString)
 
@@ -111,4 +113,84 @@ pure func roundTripStringCheck(s: string) -> bool {
     Ok(parsed) => parsed == doc,
     Err(_) => false
   }
+}
+
+pure func refused(src: string) -> bool =
+  match parse(src) { Err(_) => true, Ok(_) => false }
+
+pure func valueOf(src: string) -> Option[TomlValue] =
+  match parse("v = ${src}\n") { Ok(doc) => getPath(doc, ["v"]), Err(_) => None }
+
+test "numbers that TOML does not allow are refused" {
+  all(\s. refused("v = ${s}"), [
+    "007", "-01", "1__0", "_1", "1_", ".5", "5.", "1.e3", "1._5", "1e_5", "1e", "0x", "0x_1", "+0xff",
+    "0b12", "0o8", "0XFF", "00.5", "inf_", "9223372036854775808", "0xFFFFFFFFFFFFFFFFFF"
+  ])
+}
+
+test "numbers at the edges of what is allowed" {
+  valueOf("9223372036854775807") == Some(TInt(9223372036854775807))
+  && valueOf("0x7FFF_FFFF_FFFF_FFFF") == Some(TInt(9223372036854775807))
+  && valueOf("+0") == Some(TInt(0))
+  && valueOf("-0.5e+0_1") == Some(TFloat(-5.0))
+}
+
+test "a table is defined once" {
+  all(refused, [
+    "[a]\nx = 1\n[a]\ny = 2",
+    "[a]\nb.c = 1\n[a.b]\nd = 2",
+    "a.b = 1\n[a]\nc = 2",
+    "a = {x = 1}\n[a.b]",
+    "a = {x = 1}\na.y = 2",
+    "a = {b.c = 1, b = 2}",
+    "a = [{x = 1}]\n[[a]]",
+    "a = [{x = 1}]\n[a.b]",
+    "[a.b]\n[a]\nb.c = 1\nb.c = 2",
+    "[[a]]\n[a]",
+    "[a]\n[[a]]"
+  ])
+  && not refused("[a.b]\nx = 1\n[a]\ny = 2\n[[c]]\n[c.d]\n[[c]]\n[c.d]\n")
+}
+
+test "inline tables have no trailing comma, and keys are not multi-line strings" {
+  refused("a = {x = 1,}") && refused("\"\"\"k\"\"\" = 1") && valueOf("{}") == Some(TTable([]))
+}
+
+test "control characters and impossible code points are refused" {
+  all(refused, [
+    "a = \"x\u{0000}\"", "a = 'x\u{0001}'", "# comment \u{007F}", "a = 1 # x\ry", "a = \"\"\"x\ry\"\"\"",
+    "a = \"\\uD800\"", "a = \"\\U00110000\"", "a = \"\\UFFFFFFFF\""
+  ])
+}
+
+test "one or two quotes may stand before the closing three" {
+  valueOf("\"\"\"x\"\"\"\"") == Some(TString("x\""))
+  && valueOf("\"\"\"x\"\"\"\"\"") == Some(TString("x\"\""))
+  && valueOf("''''x'''''") == Some(TString("'x''"))
+  && refused("v = \"\"\"x\"\"\"\"\"\"")
+}
+
+test "dates and times" {
+  valueOf("1979-05-27t07:32:00z") == Some(TDateTime(OffsetDateTime, "1979-05-27T07:32:00Z"))
+  && valueOf("1979-05-27 00:32:00.999-07:00") == Some(TDateTime(OffsetDateTime, "1979-05-27T00:32:00.999-07:00"))
+  && valueOf("1979-05-27T07:32:00") == Some(TDateTime(LocalDateTime, "1979-05-27T07:32:00"))
+  && valueOf("1979-05-27 # day") == Some(TDateTime(LocalDate, "1979-05-27"))
+  && valueOf("[07:32:00, 2000-02-29]") == Some(TArray([TDateTime(LocalTime, "07:32:00"), TDateTime(LocalDate, "2000-02-29")]))
+  && asDateTime(TDateTime(LocalTime, "07:32:00")) == Some("07:32:00")
+  && all(\s. refused("v = ${s}"), [
+    "1900-02-29", "2021-13-01", "2021-00-01", "2021-1-1", "24:00:00", "07:60:00", "07:32", "07:32:00.",
+    "2021-01-01T", "2021-01-01T07:32:00+24:00", "2021-01-01T07:32:00+0100", "07:32:00Z"
+  ])
+}
+
+test "stringify writes only valid TOML" {
+  let doc = TTable([
+    { key: "s", value: TString("a\u{0000}b\u{001B}\u{007F}\tc") },
+    { key: "d", value: TDateTime(LocalDate, "1979-05-27") },
+    { key: "k\u{0007}", value: TBool(true) }
+  ])
+  parse(stringify(doc)) == Ok(doc)
+  && contains(stringify(doc), "a\\u0000b\\u001B\\u007F\\tc")
+  && stringify(TDateTime(LocalDate, "1\nevil = 2")) == "\"1\\nevil = 2\""
+  && toJsonString(doc) != ""
 }
