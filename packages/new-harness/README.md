@@ -20,10 +20,12 @@ new-harness tidy --about "You tidy folders." --without web,mcp
 | `undo` | `/undo`, `/redo` and `/rewind` | [`undo`](../undo) |
 
 Every harness has a chat, streaming Markdown, six tools for files and commands, saved sessions, room for long conversations,
-tools the model writes itself, and Claude or OpenAI. With no parts it is about 250 lines, and with all of them about 380.
+tools the model writes itself, and Claude, Gemini or OpenAI. With no parts it is about 250 lines, and with all of them about 380.
 What you leave out is not in the code or its dependencies, and without `web` and `mcp` it doesn't ask AILANG for `Net` either.
 
 > [!WARNING]
 > The harness runs the model's commands and writes files without asking first.
+
+Those commands get none of your keys from the environment. For a harness called `tidy`, `TIDY_KEEP="GH_TOKEN"` gives them one by name.
 
 It writes to a new folder with the harness's name, fetches the packages and checks that the result compiles.

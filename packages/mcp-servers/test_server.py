@@ -30,7 +30,7 @@ def handle(m, send=None):
     if name == "big":
         return result("é" * a["n"])
     if name == "env":  # never the values
-        return result(json.dumps({"key": "OPENAI_API_KEY" in os.environ, "token": os.environ.get("TOKEN") == "it's $a secret", "args": sys.argv[2:], "cwd": os.path.basename(os.getcwd())}))
+        return result(json.dumps({"kept": "MCP_KEPT" in os.environ, "keys": [n for n in ("OPENAI_API_KEY", "SECRET", "MCP_TOKEN") if n in os.environ], "token": os.environ.get("TOKEN") == "it's $a secret", "args": sys.argv[2:], "cwd": os.path.basename(os.getcwd())}))
     if name == "fail":
         return result("it broke", True)
     if name == "slow":

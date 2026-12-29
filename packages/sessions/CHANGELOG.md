@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- With `sunholo/compaction` 0.2.1.
+
 ## 0.2.0
 
 - Going back to an earlier message, in a new session: `turn` notes each message, `turns` lists them, `rewind` makes the new session.

@@ -6,6 +6,7 @@ import std/datetime (
   localComponentsInTz, makeDate, month, parseFormat, parseInTimezone,
   startOfDay, tzAbbrev, tzOffsetMs, weekday, year
 )
+import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
 import std/string (intToStr, length, padLeft)
 
@@ -115,45 +116,78 @@ ensures { match result { Ok(_) => true, Err(m) => length(m) > 0 } } =
 pure func pad2(n: int) -> string = padLeft(intToStr(n), 2, "0")
 pure func pad4(n: int) -> string = padLeft(intToStr(n), 4, "0")
 
--- Compute local 00:00:00.000 of the calendar day containing tsMs in tzName.
+-- Smallest instant in (lo, hi] whose wall clock has reached wallMs (a local time written as if
+-- it were UTC). The wall clock is before wallMs at lo and not before it at hi.
+pure func firstReaching(lo: int, hi: int, wallMs: int, tzName: string) -> Result[int, string] =
+  if hi - lo <= 1 then Ok(hi)
+  else
+    let mid = lo + (hi - lo) / 2 in
+    match tzOffsetMs(mid, tzName) {
+      Err(e) => Err(e),
+      Ok(off) => if mid + off >= wallMs then firstReaching(lo, mid, wallMs, tzName) else firstReaching(mid, hi, wallMs, tzName)
+    }
+
+-- The moment of the clock change that skips the midnight wallMs. Offsets lie within 16 hours.
+pure func changeOverMidnight(wallMs: int, tzName: string) -> Result[int, string] =
+  firstReaching(wallMs - 57600001, wallMs + 57600000, wallMs, tzName)
+
+-- An instant at which clocks read this time, or None when a clock change skips it.
+-- parseInTimezone refuses or moves a skipped time, depending on the zone and the ailang version.
+pure func readingAt(c: LocalComponents, hour: int, minute: int, second: int, tzName: string) -> Option[int] =
+  let s = "${pad4(c.year)}-${pad2(c.month)}-${pad2(c.day)} ${pad2(hour)}:${pad2(minute)}:${pad2(second)}" in
+  match parseInTimezone(s, "%Y-%m-%d %H:%M:%S", tzName) {
+    Err(_) => None,
+    Ok(t) => match localComponentsInTz(t, tzName) {
+      Ok(d) => if d.day == c.day && d.hour == hour && d.minute == minute && d.second == second then Some(t) else None,
+      Err(_) => None
+    }
+  }
+
+-- When clocks go back, a local time can happen twice. Returns the reading of tsMs's local time
+-- with the UTC offset in force at probeMs, when clocks really show that; else tsMs.
+pure func sameTimeAtOffsetOf(tsMs: int, probeMs: int, tzName: string) -> Result[int, string] =
+  match (localComponentsInTz(tsMs, tzName), tzOffsetMs(probeMs, tzName)) {
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e),
+    (Ok(c), Ok(otherOffset)) =>
+      let other = tsMs + c.offsetMs - otherOffset in
+      match tzOffsetMs(other, tzName) {
+        Err(e) => Err(e),
+        Ok(off) => Ok(if off == otherOffset then other else tsMs)
+      }
+  }
+
+-- Compute the first moment of the calendar day containing tsMs in tzName: the first local
+-- 00:00:00.000, or the clock change when that skips midnight.
 export pure func startOfDayInTz(tsMs: int, tzName: string) -> Result[int, string] ! {}
 requires { tzName != "" }
 ensures { match result { Ok(s) => s <= tsMs + 7200000, Err(m) => length(m) > 0 } } =
   match localComponentsInTz(tsMs, tzName) {
     Err(e) => Err(e),
     Ok(c) =>
-      let s = "${pad4(c.year)}-${pad2(c.month)}-${pad2(c.day)} 00:00:00" in
-      parseInTimezone(s, "%Y-%m-%d %H:%M:%S", tzName)
-  }
-
--- When clocks go back, a local time can happen twice, and parsing gives the first.
--- Returns the second when there is one, else tsMs.
-pure func secondOccurrence(tsMs: int, tzName: string) -> Result[int, string] =
-  match (localComponentsInTz(tsMs, tzName), tzOffsetMs(tsMs + 86400000, tzName)) {
-    (Err(e), _) => Err(e),
-    (_, Err(e)) => Err(e),
-    (Ok(c), Ok(laterOffset)) =>
-      let again = tsMs + c.offsetMs - laterOffset in
-      match localComponentsInTz(again, tzName) {
-        Err(e) => Err(e),
-        Ok(d) => if again > tsMs && d.day == c.day && d.hour == c.hour && d.minute == c.minute && d.second == c.second then Ok(again) else Ok(tsMs)
+      match readingAt(c, 0, 0, 0, tzName) {
+        Some(t) => sameTimeAtOffsetOf(t, t - 86400000, tzName),
+        None => changeOverMidnight(makeDate(c.year, c.month, c.day), tzName)
       }
   }
 
--- Compute the last local 23:59:59.999 of the calendar day containing tsMs in tzName.
+-- Compute the last moment of the calendar day containing tsMs in tzName: the last local
+-- 23:59:59.999, or the millisecond before the clock change when that skips it.
 export pure func endOfDayInTz(tsMs: int, tzName: string) -> Result[int, string] ! {}
 requires { tzName != "" }
 ensures { match result { Ok(e) => e >= tsMs - 7200000, Err(m) => length(m) > 0 } } =
   match localComponentsInTz(tsMs, tzName) {
     Err(e) => Err(e),
     Ok(c) =>
-      let s = "${pad4(c.year)}-${pad2(c.month)}-${pad2(c.day)} 23:59:59" in
-      match parseInTimezone(s, "%Y-%m-%d %H:%M:%S", tzName) {
-        Ok(first) => match secondOccurrence(first, tzName) {
-          Ok(secMs) => Ok(secMs + 999),
+      match readingAt(c, 23, 59, 59, tzName) {
+        Some(t) => match sameTimeAtOffsetOf(t, t + 86400000, tzName) {
+          Ok(last) => Ok(last + 999),
           Err(err) => Err(err)
         },
-        Err(err) => Err(err)
+        None => match changeOverMidnight(makeDate(c.year, c.month, c.day) + 86400000, tzName) {
+          Ok(change) => Ok(change - 1),
+          Err(err) => Err(err)
+        }
       }
   }
 

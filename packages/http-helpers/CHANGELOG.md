@@ -1,5 +1,15 @@
 # sunholo/http_helpers
 
+## 0.3.1
+
+- Fixed: `isRefused` is true for a redirect whose `Location` is malformed, so `isRetryableError` no longer asks to repeat that request.
+
+## 0.3.0
+
+- **Behaviour change:** `isRetryableError` is false when `std/net` refused the request: a blocked address, host, scheme or header, a bad URL, or an answer that was too large. It was true, so callers repeated requests that could never succeed.
+- New `isRefused` tells the two kinds of `HttpNetwork` apart. It reads the message, because `std/net` reports blocked addresses as `Transport`.
+- The licence text and the list of sources (`[attribution]`) are in the package.
+
 ## 0.2.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

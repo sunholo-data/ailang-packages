@@ -5,7 +5,6 @@ import re
 import sys
 
 HERE = pathlib.Path(__file__).parent
-NET = "⟦web|mcp:, Net⟧"
 
 
 def marked(s):
@@ -30,12 +29,12 @@ def marked(s):
         s = s.replace(old, new)
 
     # Effects
-    s = s.replace(", Net, Rand}", NET + "⟦mcp:, Rand⟧}").replace(", Net}", NET + "}")
+    s = s.replace(", Net, Rand}", ", Net⟦mcp:, Rand⟧}")
     # Imports
     whole("web", "import pkg/sunholo/web_pages/web")
     whole("mcp", "import pkg/sunholo/mcp_servers/config", "import pkg/sunholo/mcp_servers/offer", "import pkg/sunholo/mcp_servers/pool", "import pkg/sunholo/mcp_servers/signin")
     whole("skills", "import pkg/sunholo/skills/file", "import pkg/sunholo/skills/folder")
-    whole("helpers", "import pkg/sunholo/subagents/pool", "import pkg/sunholo/subagents/task")
+    whole("helpers", "import pkg/sunholo/subagents/pool", "import pkg/sunholo/subagents/task", "import pkg/sunholo/worker_rpc/env")
     whole("todo", "import pkg/sunholo/todo/list")
     whole("questions", "import pkg/sunholo/questions/ask")
     whole("undo", "import pkg/sunholo/undo/journal", "import pkg/sunholo/undo/store")
@@ -44,7 +43,7 @@ def marked(s):
     swap("file (Extension, changes, commandOf, findTool, withBuiltIns)", "file (Extension, changes, ⟦skills|undo|mcp:commandOf, ⟧findTool, withBuiltIns)")
     swap("file (Session, changesAt, pickTurn, rewindNews, stepsBy, turnRows)", "file (Session, ⟦undo:changesAt, pickTurn, rewindNews, ⟧stepsBy⟦undo:, turnRows⟧)")
     swap("Store (add, folder, keepStep, latest, rewind, turn, turns, useModel)", "Store (add, folder, keepStep, latest, ⟦undo:rewind, turn, turns, ⟧useModel)")
-    swap("import std/list (map, forEachE, foldlE, drop, dropWhile, filter, last, length as listLength)", "import std/list (⟦helpers:map, ⟧forEachE, foldlE, drop, ⟦helpers:dropWhile, ⟧⟦questions:filter, ⟧last, length as listLength)")
+    swap("import std/list (map, forEachE, foldlE, drop, dropWhile, filter, last, length as listLength)", "import std/list (⟦helpers:map, ⟧forEachE, foldlE, drop, ⟦helpers:dropWhile, ⟧filter, last, length as listLength)")
     # The setup
     swap("host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found], search: Option[Search] }", "host: Host⟦undo:, undo: Place⟧⟦skills:, skills: [Skill]⟧⟦questions:, asks: bool⟧⟦mcp:, mcp: Mcp.Place, servers: [Server], found: [Found]⟧⟦web:, search: Option[Search]⟧ }")
     swap("${catalog(s.skills, 600)}", "⟦skills:${catalog(s.skills, 600)}⟧")
@@ -52,10 +51,9 @@ def marked(s):
     whole("skills", '  "skill" => SkillFolder.open')
     whole("todo", '  "todo" => Todo.take')
     whole("questions", '  "ask" => Ask.take')
-    block("undo", "    let action = decodeAction(", "  }\n}\n\n-- The keys")
-    swap("    done.result\n⟧", '    done.result\n⟧⟦!undo:    run(decodeAction(c.name, c.arguments), { edit: "text", seen: "", hidden: hidden() }, noCheck)\n⟧')
-    swap("= modelKeys() ++ Web.keyNames()", "= modelKeys()⟦web: ++ Web.keyNames()⟧")
-    swap("-- The keys that commands, extensions and MCP servers don't", "-- The keys that commands⟦mcp:, extensions and MCP servers⟧⟦!mcp: and extensions⟧ don't")
+    block("undo", "    let action = decodeAction(", "  }\n}\n\n-- The environment variables that")
+    swap("    done.result\n⟧", '    done.result\n⟧⟦!undo:    run(decodeAction(c.name, c.arguments), { edit: "text", seen: "", keep: s.host.keep }, noCheck)\n⟧')
+    swap("that commands, extensions and MCP servers get besides", "that commands⟦mcp:, extensions and MCP servers⟧⟦!mcp: and extensions⟧ get besides")
     block("undo", "-- The file a call changes, so", "-- ---- Extensions")
     swap('  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) } }',
          '  None => ⟦helpers:if c.name == "task" && s.command != "" then help(s, c.arguments) else ⟧⟦mcp:match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => ⟧⟦web:match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => ⟧use(s, c, chat.log)⟦web: }⟧⟦mcp: }⟧')
@@ -98,8 +96,8 @@ def marked(s):
     swap('match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => if', '⟦web:match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => ⟧if')
     swap("\n  }) }\n}\n", "\n  })⟦web: }⟧\n}\n")
     swap('session: "", asks: false,', 'session: "",⟦questions: asks: false,⟧')
-    swap('    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter", page: "" }, servers: [], found: [], search: search,\n',
-         '⟦web|mcp:    ⟦mcp:mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter", page: "" }, servers: [], found: [],⟧⟦web:⟦mcp: ⟧search: search,⟧\n⟧')
+    swap('    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "" }, servers: [], found: [], search: search,\n',
+         '⟦web|mcp:    ⟦mcp:mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "" }, servers: [], found: [],⟧⟦web:⟦mcp: ⟧search: search,⟧\n⟧')
     swap("hooks: [onCall(), onResult()] },\n", "hooks: [onCall(), onResult()] }⟦undo|skills:,⟧\n")
     swap('    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },\n', '⟦undo:    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) }⟦skills:,⟧\n⟧')
     block("skills", "    -- Your own first, so a project can't", "  })⟦web")

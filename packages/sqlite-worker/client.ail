@@ -1,37 +1,112 @@
 -- sunholo/sqlite_worker/client — Thin std/process adapter for sqlite3 -json execution.
 module sunholo/sqlite_worker/client
 
-import std/bytes (toString)
+import std/bytes (fromString, length as byteLength, toString)
 import std/list (length as listLength)
-import std/process (execWith)
+import std/process (ProcessEnvVar, ProcessOutput, cancelProcess, closeProcessStdin, exec, execWith, spawnProcessResult, writeProcessStdin)
 import std/result (Result, Ok, Err)
 import std/string (length, trim)
 import pkg/sunholo/sql_builder/sql (SelectQuery, InsertQuery, UpdateQuery, DeleteQuery)
 import ./query (
   DbConfig, QueryResult, SqliteError, ProcessErr, SqlErr, InvalidConfig,
   buildArgs, buildSelectScript, buildInsertScript, buildUpdateScript, buildDeleteScript,
-  decodeJsonRows, formatSqliteError, wrapTransaction
+  decodeJsonRows, formatSqliteError, stdinScript, wrapTransaction
 )
 
--- Execute a raw SQL script against SQLite in JSON mode with configured timeout.
-export func execScript(cfg: DbConfig, sqlScript: string) -> Result[QueryResult, SqliteError] ! {Process}
-requires { cfg.path != "" && cfg.timeoutMs >= 0 && sqlScript != "" }
-ensures { match result { Ok(qr) => qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
-  let opts = {
-    cmd: "sqlite3",
-    args: buildArgs(cfg, sqlScript),
-    env: [],
+-- Hands $s to sqlite3 on its standard input. printf is part of sh, so the SQL is in no program's arguments. sqlite3 gets
+-- three environment variables, and no keys.
+pure func feed() -> string = "command -v sqlite3 >/dev/null || { echo 'sqlite3 was not found' >&2; exit 127; }
+printf '%s\\n' \"$s\" 2>/dev/null | env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"\${TMPDIR:-/tmp}\" sqlite3 \"$@\""
+
+func start(cfg: DbConfig, script: string, args: [string], env: [ProcessEnvVar]) -> Result[ProcessOutput, SqliteError] ! {Process} =
+  match execWith({
+    cmd: "sh",
+    args: ["-c", script, "sqlite_worker"] ++ args ++ buildArgs(cfg),
+    env: env,
     clearEnv: false,
     cwd: "",
     timeoutMs: cfg.timeoutMs
-  } in
-  match execWith(opts) {
+  }) {
+    Err(pe) => Err(ProcessErr(show(pe))),
+    Ok(out) => Ok(out)
+  }
+
+-- Linux refuses a variable of more than 128 KiB.
+pure func mostInVariable() -> int = 100000
+
+-- Short SQL reaches sh in a variable, which only this user and root can see. Longer SQL goes through a pipe.
+func runSql(cfg: DbConfig, sqlText: string) -> Result[ProcessOutput, SqliteError] ! {Process} {
+  let data = fromString(sqlText)
+  if byteLength(data) <= mostInVariable()
+  then start(cfg, "s=$SQLITE_WORKER_SQL\n${feed()}", [], [{ key: "SQLITE_WORKER_SQL", value: sqlText }])
+  else runLong(cfg, data)
+}
+
+-- std/process runs a program to its end, or writes to one's standard input, not both. So long SQL goes through a named
+-- pipe, in a new folder that only this user can open, and a second small process writes into the pipe.
+func openPipe() -> Result[string, SqliteError] ! {Process} =
+  match exec("sh", ["-c", "umask 077; d=$(mktemp -d) && mkfifo \"$d/sql\" && printf %s \"$d\""]) {
     Err(pe) => Err(ProcessErr(show(pe))),
     Ok(out) =>
-      if out.exitCode != 0 then
-        Err(SqlErr("sqlite3 exited ${show(out.exitCode)}: ${trim(toString(out.stderr))}"))
-      else
-        decodeJsonRows(toString(out.stdout))
+      if out.exitCode == 0 then Ok(toString(out.stdout))
+      else Err(ProcessErr("could not make a pipe: ${trim(toString(out.stderr))}"))
+  }
+
+-- $1 is the folder and $2 the size of the SQL in bytes; the rest are the arguments of sqlite3. SQL that was cut short must
+-- not run: DELETE without its WHERE is a statement too.
+pure func receive() -> string = "LC_ALL=C
+s=$(cat \"$1/sql\"; echo .)
+s=\${s%.}
+rm -rf \"$1\"
+[ \${#s} -eq \"$2\" ] || { echo 'the SQL did not arrive whole; nothing was run' >&2; exit 1; }
+shift 2
+"
+
+func runLong(cfg: DbConfig, data: bytes) -> Result[ProcessOutput, SqliteError] ! {Process} =
+  match openPipe() {
+    Err(e) => Err(e),
+    Ok(dir) =>
+      match spawnProcessResult("sh", ["-c", "exec cat >\"$1/sql\"", "sqlite_worker", dir]) {
+        Err(pe) => {
+          dropPipe(dir)
+          Err(ProcessErr(show(pe)))
+        },
+        Ok(writer) => {
+          let sent = writeProcessStdin(writer, data)
+          closeProcessStdin(writer)
+          let got = match sent {
+            Err(e) => Err(ProcessErr(e)),
+            Ok(_) => start(cfg, "${receive()}${feed()}", [dir, show(byteLength(data))], [])
+          }
+          let _ = cancelProcess(writer)
+          match got { Err(_) => dropPipe(dir), Ok(_) => () }
+          got
+        }
+      }
+  }
+
+func dropPipe(dir: string) -> () ! {Process} {
+  let _ = exec("rm", ["-rf", dir])
+  ()
+}
+
+-- Execute a raw SQL script against SQLite in JSON mode with configured timeout. It stops at the first error.
+export func execScript(cfg: DbConfig, sqlScript: string) -> Result[QueryResult, SqliteError] ! {Process}
+requires { cfg.path != "" && cfg.timeoutMs >= 0 && sqlScript != "" }
+ensures { match result { Ok(qr) => qr.rowCount == listLength(qr.rows), Err(e) => length(formatSqliteError(e)) > 0 } } =
+  match stdinScript(sqlScript) {
+    Err(e) => Err(e),
+    Ok(sqlText) =>
+      match runSql(cfg, sqlText) {
+        Err(e) => Err(e),
+        Ok(out) =>
+          if out.exitCode != 0 then
+            Err(SqlErr("sqlite3 exited ${show(out.exitCode)}: ${trim(toString(out.stderr))}"))
+          else if out.truncated then
+            Err(ProcessErr("the output of sqlite3 was cut off"))
+          else
+            decodeJsonRows(toString(out.stdout))
+      }
   }
 
 -- Render and execute a parameterized sql_builder SelectQuery.

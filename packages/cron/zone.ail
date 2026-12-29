@@ -1,0 +1,117 @@
+-- sunholo/cron/zone — Cron schedules that follow the clock on the wall in an IANA time zone.
+--
+-- When the clocks change:
+--   * a time that is skipped runs once, at the moment the clocks jump
+--   * a time that comes twice runs the first time only
+--   * a schedule that names every hour runs whenever the clock matches, so it keeps its rhythm through both
+-- All moments are UTC Unix milliseconds. "Wall" below is a local time written as if it were UTC.
+module sunholo/cron/zone
+
+import std/datetime (tzOffsetMs)
+import std/list (filter, foldl, length as listLen, reverse as listRev)
+import std/math (maxInt, minInt)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import ./cron (CronExpr, nextRunMs, prevRunMs)
+
+pure func day() -> int = 86400000
+
+-- "" and "Local" would mean UTC and the zone of this computer.
+pure func checked(zone: string) -> Result[int, string] =
+  if zone == "" || zone == "Local" then Err("a time zone needs a name such as Europe/Copenhagen") else tzOffsetMs(0, zone)
+
+pure func offset(zone: string, at: int) -> int =
+  match tzOffsetMs(at, zone) { Ok(ms) => ms, Err(why) => unreachable("the zone was checked before: ${why}") }
+
+-- The first moment in (before, after] with another offset than `before` has.
+pure func jump(zone: string, old: int, before: int, after: int) -> int =
+  if after - before <= 1 then after
+  else
+    let middle = before + (after - before) / 2 in
+    if offset(zone, middle) == old then jump(zone, old, middle, after) else jump(zone, old, before, middle)
+
+-- The moments at which a schedule runs for a wall time.
+pure func moments(everyHour: bool, zone: string, wall: int) -> [int] {
+  let old = offset(zone, wall - day())
+  let new = offset(zone, wall + day())
+  let a = wall - old
+  let b = wall - new
+  if old == new then [a]
+  else match (offset(zone, a) == old, offset(zone, b) == new) {
+    (true, true) => if everyHour then [minInt(a, b), maxInt(a, b)] else [minInt(a, b)],
+    (true, false) => [a],
+    (false, true) => [b],
+    (false, false) => if everyHour then [] else [jump(zone, old, minInt(a, b), maxInt(a, b))]
+  }
+}
+
+-- The smallest and largest offset around a moment. A wall time w comes between w - largest and w - smallest.
+pure func offsets(zone: string, at: int) -> (int, int) {
+  let a = offset(zone, at - day())
+  let b = offset(zone, at)
+  let c = offset(zone, at + day())
+  (minInt(a, minInt(b, c)), maxInt(a, maxInt(b, c)))
+}
+
+pure func isEveryHour(expr: CronExpr) -> bool = listLen(expr.hours) == 24
+
+pure func earlier(best: Option[int], at: int) -> Option[int] = match best { Some(b) => Some(minInt(b, at)), None => Some(at) }
+
+pure func later(best: Option[int], at: int) -> Option[int] = match best { Some(b) => Some(maxInt(b, at)), None => Some(at) }
+
+-- Goes on past the first find for as long as a later wall time could still come at an earlier moment.
+pure func forward(expr: CronExpr, zone: string, after: int, cursor: int, best: Option[int]) -> Option[int] =
+  match nextRunMs(expr, cursor) {
+    None => best,
+    Some(wall) => {
+      let over = match best {
+        None => false,
+        Some(at) => match offsets(zone, at) { (_, high) => wall - high >= at }
+      }
+      if over then best
+      else forward(expr, zone, after, wall, foldl(earlier, best, filter(\at. at > after, moments(isEveryHour(expr), zone, wall))))
+    }
+  }
+
+pure func backward(expr: CronExpr, zone: string, before: int, cursor: int, best: Option[int]) -> Option[int] =
+  match prevRunMs(expr, cursor) {
+    None => best,
+    Some(wall) => {
+      let over = match best {
+        None => false,
+        Some(at) => match offsets(zone, at) { (low, _) => wall - low <= at }
+      }
+      if over then best
+      else backward(expr, zone, before, wall, foldl(later, best, filter(\at. at < before, moments(isEveryHour(expr), zone, wall))))
+    }
+  }
+
+-- The first run strictly after a moment, on the clock of an IANA zone such as "Europe/Copenhagen". None if there is none
+-- in 100 years, Err for an unknown zone.
+export pure func nextRunInZone(expr: CronExpr, zone: string, afterUtcMs: int) -> Result[Option[int], string] ! {}
+ensures { match result { Ok(Some(at)) => at > afterUtcMs, _ => true } } =
+  match checked(zone) {
+    Err(e) => Err(e),
+    Ok(_) => match offsets(zone, afterUtcMs) { (low, _) => Ok(forward(expr, zone, afterUtcMs, afterUtcMs + low - 1, None)) }
+  }
+
+-- The last run strictly before a moment. For "what is due now", ask with now + 1 and compare with the last run you did.
+export pure func prevRunInZone(expr: CronExpr, zone: string, beforeUtcMs: int) -> Result[Option[int], string] ! {}
+ensures { match result { Ok(Some(at)) => at < beforeUtcMs, _ => true } } =
+  match checked(zone) {
+    Err(e) => Err(e),
+    Ok(_) => match offsets(zone, beforeUtcMs) { (_, high) => Ok(backward(expr, zone, beforeUtcMs, beforeUtcMs + high + 1, None)) }
+  }
+
+pure func many(expr: CronExpr, zone: string, after: int, n: int, found: [int]) -> Result[[int], string] =
+  if n <= 0 then Ok(listRev(found))
+  else match nextRunInZone(expr, zone, after) {
+    Err(e) => Err(e),
+    Ok(None) => Ok(listRev(found)),
+    Ok(Some(at)) => many(expr, zone, at, n - 1, at :: found)
+  }
+
+-- Up to n runs after a moment, oldest first.
+export pure func nextNRunsInZone(expr: CronExpr, zone: string, afterUtcMs: int, n: int) -> Result[[int], string] ! {}
+ensures { match result { Ok(runs) => listLen(runs) <= maxInt(n, 0), Err(_) => true } } =
+  match checked(zone) { Err(e) => Err(e), Ok(_) => many(expr, zone, afterUtcMs, n, []) }

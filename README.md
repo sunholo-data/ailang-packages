@@ -68,6 +68,7 @@ Parts for building a coding agent or any other chat program. Start with `new_har
 | [sunholo/harness_starter](packages/harness-starter/) | A small coding agent in one file, to copy and change | IO, FS, Env, Process, Stream, SharedMem, Clock | [Guide](packages/harness-starter/AGENT.md) |
 | [sunholo/new_harness](packages/new-harness/) | Answer a few questions and get a coding agent of your own | IO, FS, Env, Process | [Guide](packages/new-harness/AGENT.md) |
 | [sunholo/anthropic_messages](packages/anthropic-messages/) | Claude's Messages API: streaming, tools, caching, reasoning kept between steps | Stream, SharedMem | [Guide](packages/anthropic-messages/AGENT.md) |
+| [sunholo/gemini_messages](packages/gemini-messages/) | Gemini's Interactions API: streaming, tools, reasoning kept between steps | Stream | [Guide](packages/gemini-messages/AGENT.md) |
 | [sunholo/openai_responses](packages/openai-responses/) | OpenAI's Responses API: streaming, tools, reasoning kept between steps | Stream, SharedMem | [Guide](packages/openai-responses/AGENT.md) |
 | [sunholo/background_jobs](packages/background-jobs/) | Commands and helpers that run while an agent goes on, and tell it when they end | FS, Process, Clock | [Guide](packages/background-jobs/AGENT.md) |
 | [sunholo/coding_tools](packages/coding-tools/) | Read, write, edit, bash, grep and glob, with two ways to edit | FS, Process | [Guide](packages/coding-tools/AGENT.md) |

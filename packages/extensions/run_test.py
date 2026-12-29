@@ -50,11 +50,11 @@ def test_a_tool_is_written_used_changed_and_removed(do):
 
 def test_a_tool_gets_only_the_effects_in_its_type(do):
     read = "import std/fs (readFile)\n" + fn("peek", "a: { path: string }", "readFile(a.path)")
-    env = "import std/env (getEnvOr)\n" + fn("key", "u: ()", '"${getEnvOr("SECRET", "none")}${getEnvOr("OTHER", "")}"', " ! {Env}")
+    env = "import std/env (getEnvOr)\n" + fn("key", "u: ()", '"${getEnvOr("SECRET", "none")}${getEnvOr("DB_PASSWORD", "")}${getEnvOr("OTHER", "")}"', " ! {Env}")
     secret = "import std/ai (call)\n" + fn("think", "a: { q: string }", "call(a.q)", " ! {AI}")
-    loaded, key = do({"a": ext("a", read), "b": ext("b", env), "c": ext("c", secret)}, ("call", "key", "{}"), SECRET="hush", OTHER="seen")
+    loaded, key = do({"a": ext("a", read), "b": ext("b", env), "c": ext("c", secret)}, ("call", "key", "{}"), SECRET="hush", DB_PASSWORD="hush", OTHER="seen")
     assert "extension a was not loaded" in loaded and "Missing effects: FS" in loaded
-    assert "extension b loaded: key (Env)" in loaded and key == "seen"
+    assert "extension b loaded: key (Env)" in loaded and key == "noneseen"
     assert "think uses AI, which extensions may not" in loaded
 
 

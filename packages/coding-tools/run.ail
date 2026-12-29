@@ -9,13 +9,15 @@ import std/option (Option, Some, None)
 import std/process (execWith, ProcessOutput, ProcessError, NotAllowed, NotFound as NoProgram, PermissionDenied, Timeout, OutputLimitExceeded, SpawnFailed, AbnormalExit)
 import std/result (Result, Ok, Err)
 import std/string (split, join, contains, trim, length, startsWith, substring)
+import pkg/sunholo/worker_rpc/env (baseAnd, cleanCommand)
 import ./calls (Action, Read, Write, Edit, EditLines, Bash, Grep, Glob, Bad)
 import ./lines (Applied, Refused, tagOf, edit as editLines)
 import ./text (applyEdit, Edited, NotFound, Ambiguous, Unchanged, clip, numbered, commandLimitMs)
 
 -- `edit` is what schemas was given. For "lines", texts the model has seen are kept in the folder `seen`.
--- `hidden` are variables that commands don't get: modelKeys(), for instance.
-export type Place = { edit: string, seen: string, hidden: [string] }
+-- `keep` are the environment variables that commands get besides the base ones (PATH, HOME, the language and so on: baseNames()
+-- in worker_rpc/env): buildNames(), for instance. They get no others, so no keys and passwords unless you name them.
+export type Place = { edit: string, seen: string, keep: [string] }
 
 pure func parentOf(path: string) -> string tests [("a/b/c.txt", "a/b"), ("c.txt", "."), ("/c", "/")] {
   let up = join("/", reverse(drop(1, reverse(split(path, "/")))))
@@ -37,13 +39,17 @@ export func command(cmd: string, args: [string], ms: int) -> (int, string) ! {Pr
 requires { cmd != "", ms > 0 }
 { outcome(execWith({ cmd: cmd, args: args, env: [], clearEnv: false, cwd: "", timeoutMs: ms })) }
 
--- Model keys are for calling the model, not for commands the model writes.
-export pure func modelKeys() -> [string] ! {}
+-- Where compilers, package managers and the like find their things. None holds a key.
+export pure func buildNames() -> [string] ! {}
 ensures { listLength(result) > 0 }
-= ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OLLAMA_API_KEY"]
+= ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "COLORTERM", "NO_COLOR", "CI",
+  "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "NVM_DIR", "NVM_BIN", "PNPM_HOME", "BUN_INSTALL", "DENO_DIR", "GOPATH", "GOROOT", "GOBIN", "GOCACHE", "GOMODCACHE",
+  "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "ANDROID_HOME", "DOTNET_ROOT", "GEM_HOME", "GEM_PATH", "RBENV_ROOT", "HOMEBREW_PREFIX", "SDKROOT", "DEVELOPER_DIR", "PKG_CONFIG_PATH"]
 
-pure func without(hidden: [string], c: string) -> string tests [((["A", "B"], "ls"), "unset A B\nexec 2>&1\nls"), (([], "ls"), "exec 2>&1\nls")] {
-  "${if hidden == [] then "" else "unset ${join(" ", hidden)}\n"}exec 2>&1\n${c}"
+-- A command the model wrote.
+func written(c: string, keep: [string], ms: int) -> (int, string) ! {Process} {
+  let clean = cleanCommand(baseAnd(keep), "sh", ["-c", "exec 2>&1\n${c}"])
+  command(clean.cmd, clean.args, ms)
 }
 
 -- Text the model has seen, kept by path and tag, so a late edit can be placed or refused.
@@ -97,7 +103,7 @@ requires { at.edit != "lines" || at.seen != "" }
     }
   },
   Bash(c, s) => {
-    let (code, out) = command("sh", ["-c", without(at.hidden, c)], commandLimitMs(s))
+    let (code, out) = written(c, at.keep, commandLimitMs(s))
     "${clip(out, 30000)}\n[exit ${show(code)}]"
   },
   Grep(p, where) => {

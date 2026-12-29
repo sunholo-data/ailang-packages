@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- New: `dropFirstCategory` removes the first category of a one-hot encoder, for models with an intercept.
+- Existing functions give the same results as before.
+
+## 0.2.0
+
+- New: `pcaTransform` projects new rows, such as test rows, onto fitted components.
+- Existing functions give the same results as before.
+- Ships the licence text, and lists its sources in `ailang.toml`.
+
 ## 0.1.2
 
 - `l2Normalize` is right for very large and very small vectors. `[3e200, 4e200]` gave zeros and `[3e-200, 4e-200]` was returned unchanged.

@@ -221,3 +221,93 @@ export pure func bootstrapSplits(n: int, nResamples: int, seed: int) -> Option[[
   if n < 1 || nResamples < 1 then None
   else Some(bootstrapLoop(n, nResamples, fromSeed(seed), []))
 }
+
+-- ---- Grouped splits: rows with the same group name stay on the same side ----
+
+pure func namesInOrder(groups: [string], seen: Map[string, bool], acc: [string]) -> [string] =
+  match groups {
+    [] => reverse(acc),
+    g :: rest => match mapLookup(seen, g) {
+      Some(_) => namesInOrder(rest, seen, acc),
+      None => namesInOrder(rest, mapInsert(seen, g, true), g :: acc)
+    }
+  }
+
+-- The rows of each group, groups in order of first appearance.
+pure func rowsByGroup(groups: [string]) -> [[int]] {
+  let byName = groupByLabel(groups, 0, mapEmpty())
+  listMap(\g. match mapLookup(byName, g) { Some(xs) => reverse(xs), None => [] }, namesInOrder(groups, mapEmpty(), []))
+}
+
+pure func rowsOf(members: Array[[int]], picked: [int], acc: [int]) -> [int] =
+  match picked {
+    [] => reverse(acc),
+    g :: rest => rowsOf(members, rest, appendRev(get(members, g), acc))
+  }
+
+pure func expandSplit(members: Array[[int]], s: Split) -> Split =
+  { train: rowsOf(members, s.train, []), test: rowsOf(members, s.test, []) }
+
+-- Train/test split that keeps each group on one side. groups holds one name per row.
+-- testRatio is the share of groups, so the share of rows differs when groups have unequal sizes.
+-- Returns None if there are fewer than 2 groups or testRatio is not strictly inside (0.0, 1.0).
+export pure func groupTrainTestSplit(groups: [string], testRatio: float, seed: int) -> Option[Split]
+  ensures { match result { Some(s) => listLen(s.train) + listLen(s.test) == listLen(groups), None => true } }
+{
+  let members = rowsByGroup(groups)
+  match trainTestSplit(listLen(members), testRatio, seed) {
+    Some(s) => Some(expandSplit(fromList(members), s)),
+    None => None
+  }
+}
+
+-- K-fold splitter that keeps each group in one fold. Folds hold equal numbers of groups, give or take one.
+-- Returns None if k < 2 or there are fewer than k groups.
+export pure func groupKFold(groups: [string], k: int, seed: int) -> Option[[Split]]
+  ensures { match result { Some(ss) => k >= 2 && listLen(ss) == k, None => true } }
+{
+  let members = rowsByGroup(groups)
+  match kFoldSplit(listLen(members), k, true, seed) {
+    Some(ss) => {
+      let arr = fromList(members)
+      Some(listMap(\s. expandSplit(arr, s), ss))
+    },
+    None => None
+  }
+}
+
+-- Like groupKFold, and spreads the labels evenly: the number of groups with a label differs by at most 1 across folds.
+-- A group whose rows have different labels counts under the label of its first row.
+-- Returns None if groups and labels differ in length, k < 2, or a label has fewer than k groups.
+export pure func stratifiedGroupKFold(groups: [string], labels: [string], k: int, seed: int) -> Option[[Split]]
+  ensures { match result { Some(ss) => k >= 2 && listLen(groups) == listLen(labels) && listLen(ss) == k, None => true } }
+{
+  if listLen(groups) != listLen(labels) then None
+  else {
+    let members = rowsByGroup(groups)
+    let labelArr = fromList(labels)
+    let firstLabel = \rows. match rows { r :: _ => get(labelArr, r), [] => "" }
+    match stratifiedKFold(listMap(firstLabel, members), k, seed) {
+      Some(ss) => {
+        let arr = fromList(members)
+        Some(listMap(\s. expandSplit(arr, s), ss))
+      },
+      None => None
+    }
+  }
+}
+
+-- Bootstrap resamples of whole groups. inBag holds the rows of every drawn group, once per draw.
+-- Returns None if groups is empty or nResamples < 1.
+export pure func groupBootstrapSplits(groups: [string], nResamples: int, seed: int) -> Option[[BootstrapSplit]]
+  ensures { match result { Some(bs) => nResamples >= 1 && listLen(bs) == nResamples, None => groups == [] || nResamples < 1 } }
+{
+  let members = rowsByGroup(groups)
+  match bootstrapSplits(listLen(members), nResamples, seed) {
+    Some(bs) => {
+      let arr = fromList(members)
+      Some(listMap(\b. { inBag: rowsOf(arr, b.inBag, []), outOfBag: rowsOf(arr, b.outOfBag, []) }, bs))
+    },
+    None => None
+  }
+}

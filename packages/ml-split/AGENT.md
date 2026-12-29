@@ -16,6 +16,18 @@ Pure deterministic ML dataset splitting built on `sunholo/prng` (`SplitMix64`). 
 - `stratifiedKFoldInt(labels, k, seed) -> Option[[Split]]`
 - `timeSeriesSplit(n, nSplits, minTrainSize) -> Option[[Split]]`
 - `bootstrapSplits(n, nResamples, seed) -> Option[[BootstrapSplit]]`
+- `groupTrainTestSplit(groups, testRatio, seed) -> Option[Split]`
+- `groupKFold(groups, k, seed) -> Option[[Split]]`
+- `stratifiedGroupKFold(groups, labels, k, seed) -> Option[[Split]]`
+- `groupBootstrapSplits(groups, nResamples, seed) -> Option[[BootstrapSplit]]`
+
+## Rows that belong together
+
+If several rows describe the same person, animal or device, the splits by row can put some of them in training and some in the test, and the score comes out too good. Use the `group...` functions, with one group name per row (`groups: [string]`).
+
+- Sizes count groups, not rows. `testRatio` 0.2 takes 20% of the groups, and folds hold equal numbers of groups.
+- `stratifiedGroupKFold` uses the label of the first row of each group.
+- scikit-learn's `GroupKFold` balances the number of rows unless `shuffle=True`, so its folds differ.
 
 ## Validation
 
@@ -44,6 +56,6 @@ Publications and standards:
 
 Expected values in the tests: written by hand; no other program was run.
 
-AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
+AI agents wrote this code. scikit-learn's `GroupKFold` was read after the grouped splits were written, to describe the difference. The saved logs show no other source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 
 `CREDITS.toml` in the [package directory](https://github.com/sunholo-data/ailang-packages/tree/main/packages/ml-split) holds the same list for programs.
