@@ -2,7 +2,7 @@
 
 Layer 1 pure IANA timezone and calendar utilities (`[effects] max = []`, zero external package dependencies).
 
-Requires AILANG >= 1.8.0 (Core-5 `std/datetime.{formatWith,parseFormat,formatInTimezone,tzOffsetMs,tzAbbrev,localComponentsInTz,parseInTimezone}`). Local development keeps `ailang = ">=1.6.4"` in `ailang.toml`.
+Requires AILANG >= 1.7.0 (`std/datetime.{formatWith,parseFormat,formatInTimezone,tzOffsetMs,tzAbbrev,localComponentsInTz,parseInTimezone}`).
 
 ## Import Paths
 
@@ -20,7 +20,9 @@ import pkg/sunholo/timezone/tz (
 - All functions are **100% pure (`! {}`)** with explicit `tsMs` (Unix epoch ms) and IANA `tzName`.
 - `isDst` compares `tzOffsetMs(tsMs, tzName)` against `min(Jan 1, Jul 1)` offset in the same year, handling Northern Hemisphere, Southern Hemisphere (`Australia/Sydney`), and fixed-offset zones (`Asia/Tokyo`, `Asia/Kolkata`, `UTC`).
 - `isoWeek` follows ISO 8601 (`weekday`: `1=Monday..7=Sunday`, week 1 contains Jan 4 / first Thursday).
-- `businessDaysBetween` and `addBusinessDays` use Monday–Friday (no holiday calendars).
+- `businessDaysBetween` and `addBusinessDays` use Monday–Friday (no holiday calendars). `businessDaysBetween` counts the end date and not the start date; `numpy.busday_count` does the reverse.
+- `isDst` can be wrong in a year when a zone changed its standard offset, such as Kathmandu in 1986 or Lord Howe in 1981.
+- When clocks go back over the end of a day, `endOfDayInTz` returns the later 23:59:59.999. On a day whose midnight or 23:59 was skipped, `startOfDayInTz` and `endOfDayInTz` return `Err("invalid calendar date ...")` in some zones, such as Sao Paulo until 2018, because `std/datetime.parseInTimezone` refuses that time.
 
 ## Validation
 

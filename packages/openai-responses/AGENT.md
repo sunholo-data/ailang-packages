@@ -5,6 +5,7 @@ older API `std/ai` uses, and here tool arguments also stream and hidden reasonin
 
 ## Modules
 
+- `sunholo/openai_responses/transport`: `ask(route, request, hear)`. Effects: `AI`, and those of `hear` (no `Env`, `Stream`, or `SharedMem` needed; host owns key, origin confinement, budget, replay, and OTLP usage reporting).
 - `sunholo/openai_responses/client`: `ask(server, request, hear)`. Effects: `Stream`, and those of `hear`.
 - `sunholo/openai_responses/wire` (pure): `request`, `finished`, `refused`, `pieceOf`, and the types `Finished`,
   `Native`, `Piece`, `Trouble`.

@@ -26,13 +26,38 @@ ENV = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
 CLI = ["ailang", "run", "--package-dir", str(HERE), "--caps", "IO,FS,Env,Process", "--process-allowlist", "sh", "--process-timeout", "3m", "--no-print", "--entry", "main", str(HERE / "cli.ail"), "--"]
 
 
+# The versions it writes may not be published yet. So before `ailang lock`, this points them at the packages here.
+AILANG = r"""#!%s
+import os, pathlib, re, shutil, sys
+if sys.argv[1] == "lock":
+    shutil.copy("ailang.toml", "as_written.toml")
+    f = pathlib.Path("ailang.toml")
+    here = {re.search('name = "(.*?)"', t)[1]: p.parent for p in pathlib.Path(%r).glob("*/ailang.toml") for t in [p.read_text()]}
+    f.write_text(re.sub('^"(sunholo/.*?)" = ".*"', lambda m: f'"{m[1]}" = {{ path = "{here[m[1]]}" }}', f.read_text(), flags=re.M))
+os.execvp("ailang", ["ailang", *sys.argv[1:]])
+"""
+
+
+@pytest.fixture(scope="session")
+def _ailang(tmp_path_factory):
+    f = tmp_path_factory.mktemp("bin") / "ailang-here"
+    f.write_text(AILANG % (sys.executable, str(HERE.parent)))
+    f.chmod(0o755)
+    return str(f)
+
+
+@pytest.fixture(autouse=True)
+def _here(_ailang):
+    ENV["AILANG"] = _ailang
+
+
 def make(folder, *words):
     r = subprocess.run([*CLI, *words], cwd=folder, env={**ENV, "PWD": str(folder)}, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     return r.returncode, r.stdout
 
 
 def packages(folder):
-    return {n.removeprefix("sunholo/"): v for n, v in tomllib.loads((folder / "ailang.toml").read_text())["dependencies"].items()}
+    return {n.removeprefix("sunholo/"): v for n, v in tomllib.loads(next(f for f in (folder / "as_written.toml", folder / "ailang.toml") if f.exists()).read_text())["dependencies"].items()}
 
 
 def test_the_template_is_the_starter_as_it_is_now():

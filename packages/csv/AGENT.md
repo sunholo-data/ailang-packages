@@ -50,7 +50,7 @@ let rows = parseWith(opts, "name;score\nAlice; 9.5\n");
 - `parseRecordsWith(opts: CsvOptions, text: string) -> Result[[Map[string, string]], CsvError] ! {}` — maps first row headers to each data row; short rows pad missing fields with `""`, extra fields are ignored.
 - `needsQuoting(opts: CsvOptions, field: string) -> bool ! {}`
 - `escapeField(opts: CsvOptions, field: string) -> string ! {}`
-- `stringify(rows: [[string]]) -> string ! {}` — RFC 4180 minimal quoting, CRLF (`\r\n`) record terminator (as Python `csv.writer`, except that a row holding one empty field is written as a blank line).
+- `stringify(rows: [[string]]) -> string ! {}` — RFC 4180 minimal quoting, CRLF (`\r\n`) record terminator (as Python `csv.writer`).
 - `stringifyWith(opts: CsvOptions, rows: [[string]]) -> string ! {}`
 - `inferCellType(cell: string) -> ColumnType ! {}` — non-finite float tokens (`"NaN"`, `"Inf"`) classify as `InferString`.
 - `inferColumnType(cells: [string]) -> ColumnType ! {}`

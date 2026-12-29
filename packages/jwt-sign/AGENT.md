@@ -2,7 +2,7 @@
 
 Layer 1 pure JWT signing & strict verification (`[effects] max = []`, zero external package dependencies).
 
-**Requires AILANG >=1.8.0 (Core-6 `std/crypto` + Core-5 `std/json.decodeStrict`)** — all functions are 100% pure (`! {}`) with explicit keys and `nowSec: int` timestamps (zero hidden `Clock` or `Rand` effects).
+**Requires AILANG >=1.7.0** — all functions are 100% pure (`! {}`) with explicit keys and `nowSec: int` timestamps (zero hidden `Clock` or `Rand` effects).
 
 ## Import Paths
 
@@ -27,6 +27,7 @@ import pkg/sunholo/jwt_sign/jwt_sign (
 ## Security Properties
 
 - **Algorithm pinning**: `verifyHs256`, `verifyHs512`, and `verifyEdDsa` each require the decoded header `alg` to match the exact expected algorithm; `alg: "none"`, `"RS256"`, or mismatched algorithms (e.g., an `HS256` token presented to `verifyEdDsa`) return `Err(UnsupportedAlg(_))`.
+- **Key length**: HMAC keys must be at least as long as the hash (RFC 7518 §3.2): 32 bytes for HS256, 64 for HS512. Shorter ones give `Err(InvalidFormat(_))`, on signing and on verifying. Use random bytes, for example `openssl rand -base64 64`, not a password: length alone does not make a password safe.
 - **Constant-time HMAC verification**: `verifyHs256` and `verifyHs512` compare canonical base64url MACs via `std/crypto.constantTimeEqual`.
 - **Strict JSON decoding**: headers and claims are decoded via Core-5 `std/json.decodeStrict`, rejecting duplicate object keys/claims at any nesting depth, trailing garbage, invalid UTF-8, and non-RFC-8259 syntax.
 - **Canonical base64url**: `base64UrlDecode` enforces RFC 4648 §5 unpadded encoding and rejects padding (`=`), whitespace, and non-canonical trailing bits.
@@ -58,6 +59,7 @@ Publications and standards:
 
 - Jones, M., Bradley, J. & Sakimura, N. (2015). JSON Web Signature (JWS). RFC 7515, IETF. <https://www.rfc-editor.org/rfc/rfc7515> — Signing format; example A.1 in the tests.
 - Jones, M., Bradley, J. & Sakimura, N. (2015). JSON Web Token (JWT). RFC 7519, IETF. <https://www.rfc-editor.org/rfc/rfc7519> — exp, nbf and iat claims.
+- Jones, M. (2015). JSON Web Algorithms (JWA). RFC 7518, IETF. <https://www.rfc-editor.org/rfc/rfc7518> — Smallest HMAC key (3.2).
 - Liusvaara, I. (2017). CFRG Elliptic Curve Diffie-Hellman (ECDH) and Signatures in JSON Object Signing and Encryption (JOSE). RFC 8037, IETF. <https://www.rfc-editor.org/rfc/rfc8037> — EdDSA; examples A.1 and A.4 in the tests.
 - Josefsson, S. (2006). The Base16, Base32, and Base64 Data Encodings. RFC 4648, IETF. <https://www.rfc-editor.org/rfc/rfc4648> — base64url.
 

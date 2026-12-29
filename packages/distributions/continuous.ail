@@ -2,7 +2,7 @@
 -- and Core-1 std/math. All functions are pure (! {}) and total.
 module sunholo/distributions/continuous
 
-import std/math (PI, absFloat, exp, expm1, isNaN, lgamma, log, log1p)
+import std/math (PI, exp, expm1, isNaN, lgamma, log, log1p, sqrt)
 import std/option (None, Option, Some)
 import pkg/sunholo/special_math/gamma (incBeta, incGammaP, incGammaQ, lbeta)
 import pkg/sunholo/special_math/normal (normalCdf, normalInvCdf)
@@ -124,6 +124,25 @@ export pure func pdf(d: ContinuousDist, x: float) -> float
   if isNaN(lp) then lp else exp(lp)
 }
 
+-- incBeta(a, b, x) where y = 1 - x is known more exactly than a subtraction gives it. Near 1,
+-- x has lost its digits but y has not.
+pure func incBetaXY(a: float, b: float, x: float, y: float) -> float =
+  if x <= 0.5 then incBeta(a, b, x)
+  else {
+    let upper = incBeta(b, a, y)
+    if upper < 0.5 then 1.0 - upper else incBeta(a, b, x)
+  }
+
+-- (d1*x / (d1*x + d2), d2 / (d1*x + d2)), also when d1*x is infinite.
+pure func fRatios(d1: float, d2: float, x: float) -> (float, float) = {
+  let r = d2 / (d1 * x)
+  if r <= 1.0 then (1.0 / (1.0 + r), r / (1.0 + r))
+  else {
+    let s = (d1 * x) / d2
+    (s / (1.0 + s), 1.0 / (1.0 + s))
+  }
+}
+
 -- Cumulative distribution function F(x) = P(X <= x).
 export pure func cdf(d: ContinuousDist, x: float) -> float
   ensures { if !isValidContinuous(d) then isNaN(result) else if result == result then result >= 0.0 && result <= 1.0 else true }
@@ -141,13 +160,13 @@ export pure func cdf(d: ContinuousDist, x: float) -> float
       FDist(d1, d2) =>
         if x <= 0.0 then 0.0
         else {
-          let dx = d1 * x
-          incBeta(0.5 * d1, 0.5 * d2, dx / (dx + d2))
+          let (u, v) = fRatios(d1, d2, x)
+          incBetaXY(0.5 * d1, 0.5 * d2, u, v)
         },
       Exponential(rate) => if x <= 0.0 then 0.0 else clampUnit(-expm1(-rate * x)),
       Gamma(shape, rate) => if x <= 0.0 then 0.0 else incGammaP(shape, rate * x),
       Beta(a, b) =>
-        if x <= 0.0 then 0.0 else if x >= 1.0 then 1.0 else incBeta(a, b, x),
+        if x <= 0.0 then 0.0 else if x >= 1.0 then 1.0 else incBetaXY(a, b, x, 1.0 - x),
       Uniform(lo, hi) =>
         if x <= lo then 0.0 else if x >= hi then 1.0 else (x - lo) / (hi - lo),
       LogNormal(mu, sigma) =>
@@ -172,13 +191,13 @@ export pure func sf(d: ContinuousDist, x: float) -> float
       FDist(d1, d2) =>
         if x <= 0.0 then 1.0
         else {
-          let dx = d1 * x
-          incBeta(0.5 * d2, 0.5 * d1, d2 / (dx + d2))
+          let (u, v) = fRatios(d1, d2, x)
+          incBetaXY(0.5 * d2, 0.5 * d1, v, u)
         },
       Exponential(rate) => if x <= 0.0 then 1.0 else clampUnit(exp(-rate * x)),
       Gamma(shape, rate) => if x <= 0.0 then 1.0 else incGammaQ(shape, rate * x),
       Beta(a, b) =>
-        if x <= 0.0 then 1.0 else if x >= 1.0 then 0.0 else incBeta(b, a, 1.0 - x),
+        if x <= 0.0 then 1.0 else if x >= 1.0 then 0.0 else incBetaXY(b, a, 1.0 - x, x),
       Uniform(lo, hi) =>
         if x <= lo then 1.0 else if x >= hi then 0.0 else (hi - x) / (hi - lo),
       LogNormal(mu, sigma) =>
@@ -186,26 +205,59 @@ export pure func sf(d: ContinuousDist, x: float) -> float
     }
 }
 
--- Adaptive bracketing + bisection quantile solver for monotonic CDFs.
-pure func expandHi(d: ContinuousDist, p: float, hi: float, itersLeft: int) -> float =
-  if itersLeft <= 0 || cdf(d, hi) >= p then hi
-  else expandHi(d, p, if hi <= 0.0 then 1.0 else hi * 2.0, itersLeft - 1)
+-- Bisection for a quantile above 0. below(x) says that x lies below the quantile. It works on
+-- the relative width, so small quantiles get as many digits as large ones: far apart, the
+-- bounds are halved on a log scale; close together, in the ordinary way.
+pure func searchLoop(below: float -> bool, lo: float, hi: float, itersLeft: int) -> float = {
+  let mid = if hi > 4.0 * lo then sqrt(lo) * sqrt(hi) else lo + 0.5 * (hi - lo)
+  if itersLeft <= 0 || mid <= lo || mid >= hi then hi
+  else if below(mid) then searchLoop(below, mid, hi, itersLeft - 1)
+  else searchLoop(below, lo, mid, itersLeft - 1)
+}
 
-pure func expandLo(d: ContinuousDist, p: float, lo: float, itersLeft: int) -> float =
-  if itersLeft <= 0 || cdf(d, lo) <= p then lo
-  else expandLo(d, p, if lo >= 0.0 then -1.0 else lo * 2.0, itersLeft - 1)
+pure func expandHi(below: float -> bool, hi: float, itersLeft: int) -> float =
+  if itersLeft <= 0 then posInf()
+  else if below(hi) then expandHi(below, hi * 2.0, itersLeft - 1)
+  else hi
 
-pure func bisectCdf(d: ContinuousDist, p: float, lo: float, hi: float, itersLeft: int) -> float =
-  if itersLeft <= 0 || hi - lo <= 1.0e-13 * (1.0 + absFloat(lo) + absFloat(hi)) then 0.5 * (lo + hi)
+-- 0.0 when the quantile is smaller than about 1e-300, infinity when it is above about 9e307.
+pure func searchPositive(below: float -> bool, startHi: float) -> float = {
+  let tiny = 1.0e-300
+  let hi = expandHi(below, startHi, 1024)
+  if not below(tiny) then 0.0
+  else if hi == posInf() then hi
+  else searchLoop(below, tiny, hi, 200)
+}
+
+-- Compare in the smaller tail, where the probability has the most digits.
+pure func isBelow(d: ContinuousDist, p: float, x: float) -> bool =
+  if p <= 0.5 then cdf(d, x) < p else sf(d, x) > 1.0 - p
+
+pure func positiveQuantile(d: ContinuousDist, p: float) -> float =
+  if p == 0.0 then 0.0
+  else if p == 1.0 then posInf()
+  else searchPositive(\x. isBelow(d, p, x), 1.0)
+
+-- Above one half, find the distance to 1 instead: it can be far smaller than 1e-16.
+pure func betaQuantile(a: float, b: float, p: float) -> float =
+  if p == 0.0 then 0.0
+  else if p == 1.0 then 1.0
+  else if not isBelow(Beta(a, b), p, 0.5) then searchPositive(\x. isBelow(Beta(a, b), p, x), 0.5)
   else {
-    let mid = 0.5 * (lo + hi)
-    if cdf(d, mid) < p then bisectCdf(d, p, mid, hi, itersLeft - 1)
-    else bisectCdf(d, p, lo, mid, itersLeft - 1)
+    let mirror = Beta(b, a)
+    1.0 - searchPositive(\y. if p <= 0.5 then sf(mirror, y) > p else cdf(mirror, y) < 1.0 - p, 0.5)
   }
+
+-- The upper quantile t > 0 for the tail probability q < 0.5. Near the middle the tail has no
+-- digits left to compare, so use the mass between 0 and t, which is 0.5 - q.
+pure func studentUpper(df: float, middle: float, q: float) -> float =
+  searchPositive(\t. if middle < 0.25
+    then 0.5 * incBetaXY(0.5, 0.5 * df, (t * t) / (df + t * t), df / (df + t * t)) < middle
+    else sf(StudentT(df), t) > q, 1.0)
 
 -- Inverse CDF (quantile function) F^(-1)(p) for p in [0, 1].
 -- Uses exact closed forms for Normal, Exponential, Uniform, LogNormal;
--- adaptive bracketing + bisection for StudentT, Chi2, FDist, Gamma, Beta.
+-- bisection to full relative precision for StudentT, Chi2, FDist, Gamma, Beta.
 export pure func quantile(d: ContinuousDist, p: float) -> float
   ensures { if !isValidContinuous(d) || isNaN(p) || p < 0.0 || p > 1.0 then isNaN(result) else true }
 {
@@ -218,25 +270,15 @@ export pure func quantile(d: ContinuousDist, p: float) -> float
       Uniform(lo, hi) => lo + p * (hi - lo),
       LogNormal(mu, sigma) =>
         if p == 0.0 then 0.0 else if p == 1.0 then posInf() else exp(mu + sigma * normalInvCdf(p)),
-      Beta(_, _) =>
-        if p == 0.0 then 0.0 else if p == 1.0 then 1.0 else bisectCdf(d, p, 0.0, 1.0, 120),
-      StudentT(_) =>
+      Beta(a, b) => betaQuantile(a, b, p),
+      StudentT(df) =>
         if p == 0.0 then negInf()
         else if p == 1.0 then posInf()
         else if p == 0.5 then 0.0
-        else if p > 0.5 then bisectCdf(d, p, 0.0, expandHi(d, p, 1.0, 200), 120)
-        else bisectCdf(d, p, expandLo(d, p, -1.0, 200), 0.0, 120),
-      Chi2(_) =>
-        if p == 0.0 then 0.0
-        else if p == 1.0 then posInf()
-        else bisectCdf(d, p, 0.0, expandHi(d, p, 1.0, 200), 120),
-      FDist(_, _) =>
-        if p == 0.0 then 0.0
-        else if p == 1.0 then posInf()
-        else bisectCdf(d, p, 0.0, expandHi(d, p, 1.0, 200), 120),
-      Gamma(_, _) =>
-        if p == 0.0 then 0.0
-        else if p == 1.0 then posInf()
-        else bisectCdf(d, p, 0.0, expandHi(d, p, 1.0, 200), 120)
+        else if p > 0.5 then studentUpper(df, p - 0.5, 1.0 - p)
+        else -studentUpper(df, 0.5 - p, p),
+      Chi2(_) => positiveQuantile(d, p),
+      FDist(_, _) => positiveQuantile(d, p),
+      Gamma(_, _) => positiveQuantile(d, p)
     }
 }

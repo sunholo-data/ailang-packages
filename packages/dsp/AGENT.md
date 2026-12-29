@@ -2,7 +2,7 @@
 
 Pure digital signal processing over `Array[float]`. Zero external package dependencies and zero effects (`[effects] max = []`).
 
-> Requires AILANG `>=1.7.0` (Core-1 `std/math`: uses `hypot` and `isFinite`; `ailang.toml` keeps `>=1.6.4` during local dev against `v1.6.4-72-g0a89e37ef`).
+> Requires AILANG `>=1.7.0` (`std/math`: `hypot` and `isFinite`).
 
 ## Modules
 
@@ -18,7 +18,7 @@ Pure digital signal processing over `Array[float]`. Zero external package depend
 import pkg/sunholo/dsp/conv (ConvMode, Full, Same, Valid, convolve, correlate, filterFir)
 ```
 
-Mode lengths follow NumPy: `Full` (`na + nb - 1`), `Same` (`max(na, nb)`), `Valid` (`max(na, nb) - min(na, nb) + 1`). `correlate(a, b, mode)` computes `convolve(a, reverse(b), mode)`.
+Mode lengths follow NumPy: `Full` (`na + nb - 1`), `Same` (`max(na, nb)`), `Valid` (`max(na, nb) - min(na, nb) + 1`). `correlate(a, b, mode)` gives the values of `numpy.correlate(a, b, mode)`: `convolve(a, reverse(b), mode)`, except that `Same` starts one sample later when `a` is the shorter signal and its length is even.
 
 ### `sunholo/dsp/biquad`
 
@@ -69,7 +69,7 @@ Publications and standards:
 
 - Bristow-Johnson, R. Cookbook formulae for audio equalizer biquad filter coefficients. W3C Working Group Note edition, edited by R. Toy and D. Schepers. <https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html> — Biquad coefficients.
 
-Expected values in the tests: formulas the writing agent coded itself in plain Python, not the credited programs.
+Expected values in the tests: formulas the writing agent coded itself in plain Python; `correlate` with the shorter signal first comes from NumPy 2.6.0.
 
 AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 

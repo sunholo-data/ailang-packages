@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added `sunholo/anthropic_messages/transport` (`ask(route, request, hear) -> Result[Finished, Trouble] ! {AI, e}`)
+  over `std/ai/transport` — sends only protocol headers (`anthropic-version`, `anthropic-beta`), leaves auth
+  to the host, requires zero `Env`, `Stream`, or `SharedMem` capabilities, and reports normalized usage via
+  `reportUsage`. Existing `client.ask` is unchanged.
+
 ## 0.2.0
 
 Needs AILANG 1.7.0, for its event loop that carries state.

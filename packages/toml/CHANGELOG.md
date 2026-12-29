@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+- `parse` refuses documents that TOML 1.0 forbids and that 0.1.1 accepted. Among them: a table defined twice (its keys were merged), adding to an inline table or array, `007`, `1__0`, `.5`, `5.`, integers beyond 64 bits (hexadecimal ones wrapped round), a trailing comma in an inline table, raw control characters, and escapes that are not Unicode characters.
+- Dates and times are read as the new value `TDateTime(kind, text)`, with `asDateTime` and `DateTimeKind`. Code that matches every case of `TomlValue` needs one more.
+- Multi-line strings may end in one or two extra quotes.
+- `stringify` and `formatKey` escape control characters; before, their output could be invalid TOML.
+- Checked with toml-test 1.0: 460 of 460 invalid and 205 of 205 valid documents, leaving out the documents that are not UTF-8.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.

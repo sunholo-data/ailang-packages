@@ -22,7 +22,7 @@ let top = fuzzyTopK("martha", ["zebra", "marhta", "martha"], 2);
 - `damerauLevenshtein(a: string, b: string) -> int` (Optimal String Alignment / restricted DL)
 - `hamming(a: string, b: string) -> Option[int]` (`None` on length mismatch)
 - `jaro(a: string, b: string) -> float` (`[0.0, 1.0]`)
-- `jaroWinkler(a: string, b: string) -> float` (`prefixScale = 0.1`, max prefix 4)
+- `jaroWinkler(a: string, b: string) -> float` (`prefixScale = 0.1`, max prefix 4). The prefix bonus is always added. RapidFuzz and Winkler's own program add it only when the Jaro score is above 0.7, so lower scores differ from theirs.
 - `jaroWinklerWith(a: string, b: string, prefixScale: float) -> float` (`0.0 <= prefixScale <= 0.25`)
 - `ngramJaccard(a: string, b: string, n: int) -> float`
 - `diceCoefficient(a: string, b: string, n: int) -> float`

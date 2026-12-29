@@ -2,7 +2,7 @@
 
 Layer 3 pure raster image codec & pixel ops package (`[effects] max = []`, zero external package dependencies).
 
-Requires AILANG >=1.8.0 (Core-3 std/bytes + std/deflate). Local development keeps `ailang = ">=1.6.4"` in `ailang.toml`.
+Requires AILANG >=1.7.0 (`std/bytes` and `std/deflate`).
 
 ## Import Paths
 

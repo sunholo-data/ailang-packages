@@ -1,10 +1,12 @@
 -- Pure TOML 1.0 recursive-descent parser with 1-based line/column error reporting.
 module sunholo/toml/parser
 
-import std/list (length as listLen, reverse)
+import std/list (all, reverse)
+import std/map (Map, empty, insert, lookup)
+import std/option (None, Option, Some)
 import std/result (Err, Ok, Result)
-import std/string (charAt, charCode, fromCharCode, join as strJoin, length, replace, stringToFloat, stringToInt, substring)
-import ./types (TBool, TFloat, TInt, TArray, TString, TTable, TomlEntry, TomlError, TomlValue)
+import std/string (charAt, charCode, chars, contains, fromCharCode, join as strJoin, length, replace, split, startsWith, stringToFloat, stringToInt, substring, toUpper)
+import ./types (DateTimeKind, LocalDate, LocalDateTime, LocalTime, OffsetDateTime, TBool, TDateTime, TFloat, TInt, TArray, TString, TTable, TomlEntry, TomlError, TomlValue)
 
 type Cursor = {
   src: string,
@@ -77,6 +79,15 @@ pure func parseHexDigits(c: Cursor, count: int, acc: int) -> Result[(int, Cursor
     else parseHexDigits(advance(c), count - 1, acc * 16 + hv)
   }
 
+-- Unicode scalar values only: no surrogates, nothing above U+10FFFF.
+pure func parseCodePoint(c: Cursor, count: int) -> Result[(string, Cursor), TomlError] =
+  match parseHexDigits(c, count, 0) {
+    Err(e) => Err(e),
+    Ok((cp, c1)) =>
+      if cp > 1114111 || (cp >= 55296 && cp <= 57343) then Err(errAt(c, "not a Unicode character"))
+      else Ok((fromCharCode(cp), c1))
+  }
+
 pure func parseEscape(c: Cursor) -> Result[(string, Cursor), TomlError] {
   let ch = peek(c)
   let c1 = advance(c)
@@ -87,13 +98,9 @@ pure func parseEscape(c: Cursor) -> Result[(string, Cursor), TomlError] {
   else if ch == "r" then Ok(("\r", c1))
   else if ch == "\"" then Ok(("\"", c1))
   else if ch == "\\" then Ok(("\\", c1))
-  else if ch == "u" then match parseHexDigits(c1, 4, 0) {
-    Ok((cp, c2)) => Ok((fromCharCode(cp), c2)),
-    Err(e) => Err(e)
-  } else if ch == "U" then match parseHexDigits(c1, 8, 0) {
-    Ok((cp, c2)) => Ok((fromCharCode(cp), c2)),
-    Err(e) => Err(e)
-  } else Err(errAt(c, "unsupported escape sequence '\\${ch}'"))
+  else if ch == "u" then parseCodePoint(c1, 4)
+  else if ch == "U" then parseCodePoint(c1, 8)
+  else Err(errAt(c, "unsupported escape sequence '\\${ch}'"))
 }
 
 pure func parseBasicStringBody(c: Cursor, acc: [string]) -> Result[(string, Cursor), TomlError] {
@@ -118,11 +125,21 @@ pure func trimLeadingNewline(c: Cursor) -> Cursor =
   else if peek(c) == "\n" then advance(c)
   else c
 
+pure func countRun(c: Cursor, quote: string, n: int) -> int =
+  if n < 5 && peekAt(c, n) == quote then countRun(c, quote, n + 1) else n
+
+-- Three quotes end the string. One or two more, directly before them, belong to it.
+pure func closeMultiline(c: Cursor, quote: string, acc: [string]) -> (string, Cursor) {
+  let run = countRun(c, quote, 0)
+  let extra = substring("${quote}${quote}", 0, run - 3)
+  (strJoin("", reverse(extra :: acc)), advanceN(c, run))
+}
+
 pure func parseMultiBasicBody(c: Cursor, acc: [string]) -> Result[(string, Cursor), TomlError] {
   let ch = peek(c)
   if ch == "" then Err(errAt(c, "unterminated multiline basic string"))
   else if ch == "\"" && peekAt(c, 1) == "\"" && peekAt(c, 2) == "\"" then
-    Ok((strJoin("", reverse(acc)), advanceN(c, 3)))
+    Ok(closeMultiline(c, "\"", acc))
   else if ch == "\\" then {
     let c1 = advance(c)
     let cWs = skipWs(c1)
@@ -145,7 +162,7 @@ pure func parseMultiLiteralBody(c: Cursor, acc: [string]) -> Result[(string, Cur
   let ch = peek(c)
   if ch == "" then Err(errAt(c, "unterminated multiline literal string"))
   else if ch == "'" && peekAt(c, 1) == "'" && peekAt(c, 2) == "'" then
-    Ok((strJoin("", reverse(acc)), advanceN(c, 3)))
+    Ok(closeMultiline(c, "'", acc))
   else if ch == "\r" && peekAt(c, 1) == "\n" then
     parseMultiLiteralBody(advanceN(c, 2), "\n" :: acc)
   else parseMultiLiteralBody(advance(c), ch :: acc)
@@ -183,48 +200,144 @@ pure func parseRadixInt(digits: string, base: int, i: int, acc: int) -> Result[i
       else if base == 2 && isBinDigit(ch) then charCode(ch) - 48
       else -1
     if v < 0 then Err("invalid base-${show(base)} digit '${ch}'")
+    else if acc > (9223372036854775807 - v) / base then Err("integer does not fit in 64 bits")
     else parseRadixInt(digits, base, i + 1, acc * base + v)
   }
 
+-- Digits with single underscores between them, as in "1_000".
+pure func isDigitRun(ok: string -> bool, s: string) -> bool =
+  all(\part. part != "" && all(ok, chars(part)), split(s, "_"))
+
+pure func dropSign(s: string) -> string =
+  if startsWith(s, "+") || startsWith(s, "-") then substring(s, 1, length(s)) else s
+
+-- "0", or a digit run without a leading zero.
+pure func isDecimal(s: string) -> bool =
+  isDigitRun(isDigit, s) && (s == "0" || not startsWith(s, "0"))
+
+pure func isFloatText(s: string) -> bool =
+  match split(replace(dropSign(s), "E", "e"), "e") {
+    [mantissa] => contains(mantissa, ".") && isMantissa(mantissa),
+    [mantissa, exponent] => isMantissa(mantissa) && isDigitRun(isDigit, dropSign(exponent)),
+    _ => false
+  }
+
+pure func isMantissa(s: string) -> bool =
+  match split(s, ".") {
+    [whole] => isDecimal(whole),
+    [whole, fraction] => isDecimal(whole) && isDigitRun(isDigit, fraction),
+    _ => false
+  }
+
+pure func parseRadixText(raw: string) -> Result[int, string] {
+  let digits = substring(raw, 2, length(raw))
+  let base = if startsWith(raw, "0x") then 16 else if startsWith(raw, "0o") then 8 else 2
+  if isDigitRun(isHexDigit, digits) then parseRadixInt(replace(digits, "_", ""), base, 0, 0)
+  else Err("invalid integer '${raw}'")
+}
+
+-- Exactly `n` digits with a value from lo to hi.
+pure func isField(s: string, n: int, lo: int, hi: int) -> bool =
+  length(s) == n && all(isDigit, chars(s)) && (match stringToInt(s) {
+    Some(v) => v >= lo && v <= hi,
+    None => false
+  })
+
+pure func daysInMonth(year: int, month: int) -> int =
+  if month == 2 then
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) then 29 else 28
+  else if month == 4 || month == 6 || month == 9 || month == 11 then 30
+  else 31
+
+pure func isDate(s: string) -> bool =
+  match split(s, "-") {
+    [y, m, d] => isField(y, 4, 0, 9999) && isField(m, 2, 1, 12) && (match (stringToInt(y), stringToInt(m)) {
+      (Some(year), Some(month)) => isField(d, 2, 1, daysInMonth(year, month)),
+      _ => false
+    }),
+    _ => false
+  }
+
+-- RFC 3339: a second can be 60, a leap second.
+pure func isTime(s: string) -> bool =
+  match split(s, ":") {
+    [h, m, rest] => isField(h, 2, 0, 23) && isField(m, 2, 0, 59) && (match split(rest, ".") {
+      [sec] => isField(sec, 2, 0, 60),
+      [sec, fraction] => isField(sec, 2, 0, 60) && fraction != "" && all(isDigit, chars(fraction)),
+      _ => false
+    }),
+    _ => false
+  }
+
+pure func isOffset(s: string) -> bool =
+  s == "Z" || ((startsWith(s, "+") || startsWith(s, "-")) && (match split(substring(s, 1, length(s)), ":") {
+    [h, m] => isField(h, 2, 0, 23) && isField(m, 2, 0, 59),
+    _ => false
+  }))
+
+pure func offsetStart(s: string, i: int) -> int =
+  if i >= length(s) then i
+  else if contains("Z+-", charAt(s, i)) then i
+  else offsetStart(s, i + 1)
+
+-- raw is upper case, with "T" between date and time.
+pure func classifyDateTime(raw: string) -> Option[DateTimeKind] =
+  match split(raw, "T") {
+    [one] => if isDate(one) then Some(LocalDate) else if isTime(one) then Some(LocalTime) else None,
+    [date, time] => {
+      let at = offsetStart(time, 0)
+      if not isDate(date) || not isTime(substring(time, 0, at)) then None
+      else if at == length(time) then Some(LocalDateTime)
+      else if isOffset(substring(time, at, length(time))) then Some(OffsetDateTime)
+      else None
+    },
+    _ => None
+  }
+
+-- A space may stand between date and time, so the token can go on after one.
+pure func readDateTimeToken(c: Cursor) -> (string, Cursor) {
+  let (first, c1) = readBareToken(c, [])
+  if isDate(first) && peek(c1) == " " && isDigit(peekAt(c1, 1)) then {
+    let (time, c2) = readBareToken(advance(c1), [])
+    ("${first}T${toUpper(time)}", c2)
+  } else (toUpper(first), c1)
+}
+
+pure func looksLikeDateTime(raw: string) -> bool =
+  length(raw) >= 5 && isDigit(charAt(raw, 0)) && (charAt(raw, 4) == "-" || charAt(raw, 2) == ":")
+
 pure func parseNumberOrBool(c: Cursor) -> Result[(TomlValue, Cursor), TomlError] {
   let (raw, c1) = readBareToken(c, [])
+  let isRadix = startsWith(raw, "0x") || startsWith(raw, "0o") || startsWith(raw, "0b")
   if raw == "" then Err(errAt(c, "expected value"))
   else if raw == "true" then Ok((TBool(true), c1))
   else if raw == "false" then Ok((TBool(false), c1))
   else if raw == "inf" || raw == "+inf" then Ok((TFloat(1.0 / 0.0), c1))
   else if raw == "-inf" then Ok((TFloat(-1.0 / 0.0), c1))
   else if raw == "nan" || raw == "+nan" || raw == "-nan" then Ok((TFloat(0.0 / 0.0), c1))
-  else {
-    let clean = replace(raw, "_", "")
-    let isHex = length(clean) > 2 && charAt(clean, 0) == "0" && charAt(clean, 1) == "x"
-    let isOct = length(clean) > 2 && charAt(clean, 0) == "0" && charAt(clean, 1) == "o"
-    let isBin = length(clean) > 2 && charAt(clean, 0) == "0" && charAt(clean, 1) == "b"
-    if isHex then match parseRadixInt(substring(clean, 2, length(clean)), 16, 0, 0) {
-      Ok(n) => Ok((TInt(n), c1)),
-      Err(m) => Err(errAt(c, m))
-    } else if isOct then match parseRadixInt(substring(clean, 2, length(clean)), 8, 0, 0) {
-      Ok(n) => Ok((TInt(n), c1)),
-      Err(m) => Err(errAt(c, m))
-    } else if isBin then match parseRadixInt(substring(clean, 2, length(clean)), 2, 0, 0) {
-      Ok(n) => Ok((TInt(n), c1)),
-      Err(m) => Err(errAt(c, m))
-    } else {
-      let hasFloatMark = length(replace(replace(replace(clean, ".", ""), "e", ""), "E", "")) != length(clean)
-      if hasFloatMark then match stringToFloat(clean) {
-        Some(f) => Ok((TFloat(f), c1)),
-        None => Err(errAt(c, "invalid float '${raw}'"))
-      } else match stringToInt(clean) {
-        Some(n) => Ok((TInt(n), c1)),
-        None => Err(errAt(c, "invalid value '${raw}'"))
-      }
+  else if isRadix then match parseRadixText(raw) {
+    Ok(n) => Ok((TInt(n), c1)),
+    Err(m) => Err(errAt(c, m))
+  } else if looksLikeDateTime(raw) then {
+    let (text, c2) = readDateTimeToken(c)
+    match classifyDateTime(text) {
+      Some(kind) => Ok((TDateTime(kind, text), c2)),
+      None => Err(errAt(c, "invalid date or time '${text}'"))
     }
-  }
+  } else if isDecimal(dropSign(raw)) then match stringToInt(replace(raw, "_", "")) {
+    Some(n) => Ok((TInt(n), c1)),
+    None => Err(errAt(c, "integer does not fit in 64 bits"))
+  } else if isFloatText(raw) then match stringToFloat(replace(raw, "_", "")) {
+    Some(f) => Ok((TFloat(f), c1)),
+    None => Err(errAt(c, "invalid float '${raw}'"))
+  } else Err(errAt(c, "invalid value '${raw}'"))
 }
 
 pure func parseSimpleKey(c: Cursor) -> Result[(string, Cursor), TomlError] {
   let c0 = skipWs(c)
   let ch = peek(c0)
-  if ch == "\"" || ch == "'" then parseString(c0)
+  if ch == "\"" then parseBasicStringBody(advance(c0), [])
+  else if ch == "'" then parseLiteralStringBody(advance(c0), [])
   else if isBareKeyChar(ch) then {
     let (k, c1) = readBareKey(c0, [])
     Ok((k, c1))
@@ -262,22 +375,103 @@ pure func parseArrayLoop(c: Cursor, acc: [TomlValue]) -> Result[(TomlValue, Curs
   }
 }
 
-pure func parseInlineTableLoop(c: Cursor, entries: [TomlEntry]) -> Result[(TomlValue, Cursor), TomlError] {
+-- How a table or key came to exist. TOML lets each be defined once, and what may be added
+-- later depends on how that happened.
+type Origin =
+  | Implied              -- named only as a parent in a header such as [a.b]
+  | Header               -- its own [header]
+  | DottedIn(string)     -- a dotted key in that section, which may add more keys to it
+  | Fixed                -- a value, including an inline table or array: nothing may be added
+  | TableList(int)       -- [[header]], with the number of tables so far
+
+type Defs = { seen: Map[string, Origin], at: string }
+
+pure func childPath(parent: string, key: string) -> string = "${parent}/${show(length(key))}:${key}"
+
+pure func defineAs(d: Defs, path: string, o: Origin) -> Defs =
+  { seen: insert(d.seen, path, o), at: path }
+
+pure func alreadyDefined(c: Cursor, key: string) -> TomlError = errAt(c, "'${key}' is already defined")
+
+-- Walk the parents of a header. The result's `at` is the table that holds the last key.
+pure func enterParent(d: Defs, key: string, c: Cursor) -> Result[Defs, TomlError] {
+  let path = childPath(d.at, key)
+  match lookup(d.seen, path) {
+    None => Ok(defineAs(d, path, Implied)),
+    Some(TableList(n)) => Ok({ d | at: "${path}#${show(n)}" }),
+    Some(Fixed) => Err(alreadyDefined(c, key)),
+    Some(_) => Ok({ d | at: path })
+  }
+}
+
+pure func defineHeader(d: Defs, keys: [string], isList: bool, c: Cursor) -> Result[Defs, TomlError] =
+  match keys {
+    [] => Err(errAt(c, "empty header")),
+    [key] => {
+      let path = childPath(d.at, key)
+      match (isList, lookup(d.seen, path)) {
+        (false, None) => Ok(defineAs(d, path, Header)),
+        (false, Some(Implied)) => Ok(defineAs(d, path, Header)),
+        (true, None) => Ok({ defineAs(d, path, TableList(1)) | at: "${path}#1" }),
+        (true, Some(TableList(n))) => Ok({ defineAs(d, path, TableList(n + 1)) | at: "${path}#${show(n + 1)}" }),
+        _ => Err(alreadyDefined(c, key))
+      }
+    },
+    key :: rest => match enterParent(d, key, c) {
+      Err(e) => Err(e),
+      Ok(next) => defineHeader(next, rest, isList, c)
+    }
+  }
+
+-- Define a key, dotted or not, in `section`.
+pure func defineKey(d: Defs, section: string, keys: [string], c: Cursor) -> Result[Defs, TomlError] =
+  match keys {
+    [] => Err(errAt(c, "empty key path")),
+    [key] => {
+      let path = childPath(d.at, key)
+      match lookup(d.seen, path) {
+        None => Ok({ defineAs(d, path, Fixed) | at: section }),
+        Some(_) => Err(errAt(c, "duplicate key '${key}'"))
+      }
+    },
+    key :: rest => {
+      let path = childPath(d.at, key)
+      let mayAdd = match lookup(d.seen, path) {
+        None => true,
+        Some(Implied) => true,
+        Some(DottedIn(s)) => s == section,
+        Some(_) => false
+      }
+      if mayAdd then defineKey(defineAs(d, path, DottedIn(section)), section, rest, c)
+      else Err(alreadyDefined(c, key))
+    }
+  }
+
+pure func noDefs() -> Defs = { seen: empty(), at: "" }
+
+pure func parseInlineTable(c: Cursor) -> Result[(TomlValue, Cursor), TomlError] {
   let c0 = skipWs(c)
-  if peek(c0) == "}" then Ok((TTable(entries), advance(c0)))
-  else match parseKeyPath(c0, []) {
+  if peek(c0) == "}" then Ok((TTable([]), advance(c0)))
+  else parseInlineTableLoop(c0, [], noDefs())
+}
+
+-- At a key: a comma must be followed by one.
+pure func parseInlineTableLoop(c: Cursor, entries: [TomlEntry], defs: Defs) -> Result[(TomlValue, Cursor), TomlError] {
+  let c0 = skipWs(c)
+  match parseKeyPath(c0, []) {
     Err(e) => Err(e),
     Ok((path, c1)) => {
       let c2 = skipWs(c1)
       if peek(c2) != "=" then Err(errAt(c2, "expected '=' in inline table"))
-      else match parseValue(skipWs(advance(c2))) {
-        Err(e) => Err(e),
-        Ok((v, c3)) => match setAtPath(entries, path, v, c0) {
+      else match (defineKey(defs, "", path, c0), parseValue(skipWs(advance(c2)))) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(nextDefs), Ok((v, c3))) => match setAtPath(entries, path, v, c0) {
           Err(e) => Err(e),
           Ok(nextEntries) => {
             let c4 = skipWs(c3)
             let ch = peek(c4)
-            if ch == "," then parseInlineTableLoop(advance(c4), nextEntries)
+            if ch == "," then parseInlineTableLoop(advance(c4), nextEntries, nextDefs)
             else if ch == "}" then Ok((TTable(nextEntries), advance(c4)))
             else Err(errAt(c4, "expected ',' or '}' in inline table"))
           }
@@ -294,7 +488,7 @@ pure func parseValue(c: Cursor) -> Result[(TomlValue, Cursor), TomlError] {
     Ok((s, c1)) => Ok((TString(s), c1)),
     Err(e) => Err(e)
   } else if ch == "[" then parseArrayLoop(advance(c0), [])
-  else if ch == "{" then parseInlineTableLoop(advance(c0), [])
+  else if ch == "{" then parseInlineTable(advance(c0))
   else parseNumberOrBool(c0)
 }
 
@@ -430,51 +624,25 @@ pure func concatPaths(a: [string], b: [string]) -> [string] =
     x :: rest => x :: concatPaths(rest, b)
   }
 
-pure func parseDoc(c: Cursor, curSection: [string], root: [TomlEntry]) -> Result[TomlValue, TomlError] {
+-- `section` is the path of the current header, `defs.at` the same place in the definitions.
+pure func parseDoc(c: Cursor, section: [string], root: [TomlEntry], defs: Defs) -> Result[TomlValue, TomlError] {
   let c0 = skipWsAndNewlines(c)
   let ch = peek(c0)
   if ch == "" then Ok(TTable(root))
-  else if ch == "[" then {
-    if peekAt(c0, 1) == "[" then match parseKeyPath(advanceN(c0, 2), []) {
-      Err(e) => Err(e),
-      Ok((path, c1)) => {
-        let c2 = skipWs(c1)
-        if peek(c2) != "]" || peekAt(c2, 1) != "]" then
-          Err(errAt(c2, "expected ']]' to close array-of-tables header"))
-        else match expectEndOfLine(advanceN(c2, 2)) {
-          Err(e) => Err(e),
-          Ok(c3) => match appendArrayTable(root, path, c0) {
-            Err(e) => Err(e),
-            Ok(nextRoot) => parseDoc(c3, path, nextRoot)
-          }
-        }
-      }
-    } else match parseKeyPath(advance(c0), []) {
-      Err(e) => Err(e),
-      Ok((path, c1)) => {
-        let c2 = skipWs(c1)
-        if peek(c2) != "]" then Err(errAt(c2, "expected ']' to close table header"))
-        else match expectEndOfLine(advance(c2)) {
-          Err(e) => Err(e),
-          Ok(c3) => match ensureTable(root, path, c0) {
-            Err(e) => Err(e),
-            Ok(nextRoot) => parseDoc(c3, path, nextRoot)
-          }
-        }
-      }
-    }
-  } else match parseKeyPath(c0, []) {
+  else if ch == "[" then parseHeader(c0, root, defs)
+  else match parseKeyPath(c0, []) {
     Err(e) => Err(e),
     Ok((keyPath, c1)) => {
       let c2 = skipWs(c1)
       if peek(c2) != "=" then Err(errAt(c2, "expected '=' after key"))
-      else match parseValue(skipWs(advance(c2))) {
-        Err(e) => Err(e),
-        Ok((val, c3)) => match expectEndOfLine(c3) {
+      else match (defineKey(defs, defs.at, keyPath, c0), parseValue(skipWs(advance(c2)))) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(nextDefs), Ok((val, c3))) => match expectEndOfLine(c3) {
           Err(e) => Err(e),
-          Ok(c4) => match setAtPath(root, concatPaths(curSection, keyPath), val, c0) {
+          Ok(c4) => match setAtPath(root, concatPaths(section, keyPath), val, c0) {
             Err(e) => Err(e),
-            Ok(nextRoot) => parseDoc(c4, curSection, nextRoot)
+            Ok(nextRoot) => parseDoc(c4, section, nextRoot, nextDefs)
           }
         }
       }
@@ -482,10 +650,48 @@ pure func parseDoc(c: Cursor, curSection: [string], root: [TomlEntry]) -> Result
   }
 }
 
+pure func parseHeader(c: Cursor, root: [TomlEntry], defs: Defs) -> Result[TomlValue, TomlError] {
+  let isList = peekAt(c, 1) == "["
+  let width = if isList then 2 else 1
+  match parseKeyPath(advanceN(c, width), []) {
+    Err(e) => Err(e),
+    Ok((path, c1)) => {
+      let c2 = skipWs(c1)
+      if peek(c2) != "]" || (isList && peekAt(c2, 1) != "]") then
+        Err(errAt(c2, if isList then "expected ']]' to close array-of-tables header" else "expected ']' to close table header"))
+      else match (expectEndOfLine(advanceN(c2, width)), defineHeader({ defs | at: "" }, path, isList, c)) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(c3), Ok(nextDefs)) => match if isList then appendArrayTable(root, path, c) else ensureTable(root, path, c) {
+          Err(e) => Err(e),
+          Ok(nextRoot) => parseDoc(c3, path, nextRoot, nextDefs)
+        }
+      }
+    }
+  }
+}
+
+-- No part of a document may hold a raw control character other than tab and line breaks, and
+-- a carriage return only as part of one.
+pure func findControl(cs: [string], line: int, col: int) -> Option[TomlError] =
+  match cs {
+    [] => None,
+    "\n" :: rest => findControl(rest, line + 1, 1),
+    "\r" :: "\n" :: rest => findControl(rest, line + 1, 1),
+    ch :: rest => {
+      let code = charCode(ch)
+      if (code < 32 && code != 9) || code == 127 then Some({ line: line, col: col, message: "control character is not allowed" })
+      else findControl(rest, line, col + 1)
+    }
+  }
+
 -- Parse a TOML 1.0 document into a root `TTable` value.
 -- Returns structured `TomlError` with 1-based line and column on syntax errors.
 export pure func parse(text: string) -> Result[TomlValue, TomlError]
   ensures { match result { Ok(TTable(_)) => true, Ok(_) => false, Err(e) => e.line >= 1 && e.col >= 1 } }
 {
-  parseDoc(makeCursor(text), [], [])
+  match findControl(chars(text), 1, 1) {
+    Some(e) => Err(e),
+    None => parseDoc(makeCursor(text), [], [], noDefs())
+  }
 }

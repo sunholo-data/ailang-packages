@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- `correlate` in `Same` mode gives the values of `numpy.correlate` when the first signal is the shorter one and its length is even. It started one sample too early. Checked with NumPy 2.6.0 for all lengths from 1 to 11 in all three modes.
+- `AGENT.md`: corrected the AILANG version note.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

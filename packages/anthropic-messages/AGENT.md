@@ -5,6 +5,7 @@ cached, and hidden reasoning is kept between steps. For Claude 4.6 and later; Ha
 
 ## Modules
 
+- `sunholo/anthropic_messages/transport`: `ask(route, request, hear)`. Effects: `AI`, and those of `hear` (no `Env`, `Stream`, or `SharedMem` needed; sends only protocol headers, leaves auth/origin/budget/replay/OTLP to host).
 - `sunholo/anthropic_messages/client`: `ask(server, request, hear)`. Effects: `Stream`, and those of `hear`.
 - `sunholo/anthropic_messages/wire` (pure): `request`, `finished`, `refused`, `pieceOf`, and the types `Finished`,
   `Native`, `Piece`, `Trouble`.

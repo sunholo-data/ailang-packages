@@ -65,6 +65,12 @@ import pkg/sunholo/stats_desc/corr (
 
 Wrappers suffixed with `List`: `meanList`, `weightedMeanList`, `varianceList`, `sampleVarianceList`, `stdDevList`, `sampleStdDevList`, `skewnessList`, `sampleSkewnessList`, `kurtosisList`, `quantileList`, `medianList`, `iqrList`, `madList`, `covarianceList`, `popCovarianceList`, `pearsonCorrList`, `spearmanCorrList`, `kendallTauList`, `ranksList`, `histogramBinsList`, `describeList`.
 
+## NaN
+
+- `ranks` gives NaN for every element if any value is NaN, as SciPy's `rankdata` does.
+- `pearsonCorr`, `spearmanCorr` and `kendallTau` give `None`.
+- The other functions pass NaN on, as `Some(NaN)`.
+
 ## Tolerances
 
 - Tests agree within `1e-12` (`1e-15` for exact rational values) with Python 3 values: `statistics` for variance, standard deviation and covariance, and separately written Python formulas for the rest.

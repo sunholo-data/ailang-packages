@@ -3,9 +3,9 @@
 -- All functions are pure (! {}) and total on invalid/mismatched inputs (returning None).
 module sunholo/stats_desc/corr
 
-import std/array (fromList, get, length, updateMany)
-import std/list (reverse, sortBy)
-import std/math (intToFloat, sqrt)
+import std/array (fromList, get, length, make, toList, updateMany)
+import std/list (any, reverse, sortBy)
+import std/math (absFloat, intToFloat, isFinite, isNaN, sqrt)
 import std/option (None, Option, Some)
 
 -- Clamp a correlation coefficient into [-1.0, 1.0] to eliminate tiny float overshoot.
@@ -57,8 +57,27 @@ export pure func popCovariance(xs: Array[float], ys: Array[float]) -> Option[flo
   }
 }
 
+-- Largest |x - m|; NaN and infinity come through as they are.
+pure func maxDevLoop(xs: Array[float], m: float, i: int, n: int, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let d = absFloat(get(xs, i) - m)
+    maxDevLoop(xs, m, i + 1, n, if d > acc || isNaN(d) then d else acc)
+  }
+
+-- Deviations are divided by the largest one, so that squares neither overflow nor vanish.
+pure func scaledSumsLoop(xs: Array[float], ys: Array[float], i: int, n: int, mx: float, my: float, sx: float, sy: float, sxy: float, sxx: float, syy: float) -> (float, float, float) =
+  if i >= n then (sxy, sxx, syy)
+  else {
+    let dx = (get(xs, i) - mx) / sx
+    let dy = (get(ys, i) - my) / sy
+    scaledSumsLoop(xs, ys, i + 1, n, mx, my, sx, sy, sxy + dx * dy, sxx + dx * dx, syy + dy * dy)
+  }
+
+pure func hasNaN(xs: Array[float]) -> bool = any(isNaN, toList(xs))
+
 -- Pearson product-moment correlation coefficient in [-1.0, 1.0].
--- Returns None if lengths differ, N < 2, or either series has zero variance.
+-- Returns None if lengths differ, N < 2, either series has zero variance, or a value is NaN or infinite.
 export pure func pearsonCorr(xs: Array[float], ys: Array[float]) -> Option[float]
   ensures { match result { Some(r) => r >= -1.0 && r <= 1.0 && length(xs) >= 2 && length(xs) == length(ys), None => true } }
 {
@@ -68,10 +87,13 @@ export pure func pearsonCorr(xs: Array[float], ys: Array[float]) -> Option[float
     let nf = intToFloat(n)
     let mx = sumLoop(xs, 0, n, 0.0) / nf
     let my = sumLoop(ys, 0, n, 0.0) / nf
-    let (sxy, sxx, syy) = covSumsLoop(xs, ys, 0, n, mx, my, 0.0, 0.0, 0.0)
-    let denom = sqrt(sxx * syy)
-    if denom <= 0.0 then None
-    else Some(clampCorr(sxy / denom))
+    let sx = maxDevLoop(xs, mx, 0, n, 0.0)
+    let sy = maxDevLoop(ys, my, 0, n, 0.0)
+    if not (isFinite(sx) && isFinite(sy)) || sx <= 0.0 || sy <= 0.0 then None
+    else {
+      let (sxy, sxx, syy) = scaledSumsLoop(xs, ys, 0, n, mx, my, sx, sy, 0.0, 0.0, 0.0)
+      Some(clampCorr(sxy / sqrt(sxx * syy)))
+    }
   }
 }
 
@@ -110,12 +132,14 @@ pure func buildRankWrites(sorted: Array[(float, int)], i: int, n: int, acc: [(in
   }
 
 -- Compute 1-based fractional ranks with average ties.
+-- NaN has no rank, so if any value is NaN every rank is NaN, as in SciPy rankdata.
 -- Same tie rule as SciPy rankdata(method='average') and R rank(ties.method='average').
 export pure func ranks(xs: Array[float]) -> Array[float]
   ensures { length(result) == length(xs) }
 {
   let n = length(xs)
   if n == 0 then fromList([])
+  else if hasNaN(xs) then make(n, 0.0 / 0.0)
   else {
     let sorted = fromList(sortBy(cmpPair, indexedPairsLoop(xs, 0, n, [])))
     let writes = buildRankWrites(sorted, 0, n, [])
@@ -128,7 +152,7 @@ pure func zerosList(remaining: int, acc: [float]) -> [float] =
   if remaining <= 0 then acc else zerosList(remaining - 1, 0.0 :: acc)
 
 -- Spearman rank correlation coefficient in [-1.0, 1.0] (using average-tie ranks).
--- Returns None if lengths differ, N < 2, or either series is constant.
+-- Returns None if lengths differ, N < 2, either series is constant, or a value is NaN.
 export pure func spearmanCorr(xs: Array[float], ys: Array[float]) -> Option[float]
   ensures { match result { Some(r) => r >= -1.0 && r <= 1.0 && length(xs) >= 2 && length(xs) == length(ys), None => true } }
 {
@@ -162,12 +186,12 @@ pure func kendallOuter(xs: Array[float], ys: Array[float], i: int, n: int, c: in
 
 -- Kendall's tau-b rank correlation coefficient (adjusts for ties).
 -- Tau-b, the variant SciPy kendalltau computes by default.
--- Returns None if lengths differ, N < 2, or all x (or all y) values are tied.
+-- Returns None if lengths differ, N < 2, all x (or all y) values are tied, or a value is NaN.
 export pure func kendallTau(xs: Array[float], ys: Array[float]) -> Option[float]
   ensures { match result { Some(r) => r >= -1.0 && r <= 1.0 && length(xs) >= 2 && length(xs) == length(ys), None => true } }
 {
   let n = length(xs)
-  if n < 2 || n != length(ys) then None
+  if n < 2 || n != length(ys) || hasNaN(xs) || hasNaN(ys) then None
   else {
     let (c, d, tx, ty) = kendallOuter(xs, ys, 0, n, 0, 0, 0, 0)
     let n0 = (n * (n - 1)) / 2

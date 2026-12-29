@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- **AIC and BIC of `fitWls` change.** They left out the term for the weights, `sum(log(w))`, so they were wrong unless all weights were 1. Comparing models that share the same weights gave the right order before too. They now agree with statsmodels 0.15.0 in 25 random fits, apart from the next point.
+- `AGENT.md` says that AIC and BIC count the error variance as a parameter, which statsmodels does not, and what a weight of 0 does.
+
 ## 0.1.2
 
 Version 0.1.1 was withdrawn for revision.

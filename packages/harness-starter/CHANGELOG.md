@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.16.0
+
+- `/login NAME` signs in to a remote MCP server through the browser, and `/logout NAME` forgets it.
+- Breaking: `main` needs the capability `Rand`.
+
 ## 0.15.0
 
 - Needs AILANG 1.7.0. With the new versions of the packages for OpenAI, Claude, MCP servers and helpers, which keep their state in the

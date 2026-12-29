@@ -24,6 +24,10 @@ let svg = renderSvg(spec)
 let custom = renderSvgWith({ defaultSvgOptions() | pointRadius: 5.0 }, spec)
 ```
 
+## Several series on one chart
+
+Layers that draw bars or boxes on the same category stand side by side and share the width of the category. Histogram layers are drawn over each other, half transparent.
+
 ## Validation
 
 ```bash

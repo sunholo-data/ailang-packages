@@ -1,27 +1,37 @@
 """Real servers, local and remote. Needs only AILANG: `pytest run_test.py`."""
+import importlib.util
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 
 import pytest
 
 HERE = pathlib.Path(__file__).parent
 SERVER = [sys.executable, str(HERE / "test_server.py"), "stdio"]
-CAPS = "IO,FS,Env,Process,Stream,SharedMem,Clock,Net"
+CAPS = "IO,FS,Env,Process,Stream,SharedMem,Clock,Net,Rand"
+
+
+do_said = []  # what a login says
 
 
 @pytest.fixture
 def do(tmp_path):
-    def go(servers, *calls):
+    def go(servers, *calls, login=""):
         (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
-        args = json.dumps({"config": str(tmp_path / "mcp.json"), "dir": str(tmp_path / "state"), "calls": [{"name": f"mcp__{n}", "arguments": json.dumps(a)} for n, a in calls]})
+        args = json.dumps({"config": str(tmp_path / "mcp.json"), "dir": str(tmp_path / "state"), "login": login, "calls": [{"name": f"mcp__{n}", "arguments": json.dumps(a)} for n, a in calls]})
         # A clean environment: a test must never see a real key.
         env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "OPENAI_API_KEY": "fake", "SECRET": "it's $a secret", "MCP_TOKEN": "fake-token"}
         p = subprocess.run(["ailang", "run", "--package-dir", HERE, "--caps", CAPS, "--net-allow-http", "--net-allow-localhost", "--no-print", "--entry", "main", "--args-json", args, HERE / "demo.ail"], env=env, capture_output=True, text=True, timeout=60)
         assert p.returncode == 0, p.stderr
-        first, *rest = map(json.loads, p.stdout.splitlines())
+        out = p.stdout.splitlines()
+        while out and not out[0].startswith('{'):
+            do_said.append(out.pop(0))
+        first, *rest = map(json.loads, out)
         return first, rest
     return go
 
@@ -94,4 +104,86 @@ def test_a_remote_server(do, web):
 
 def test_a_remote_server_that_wants_a_login(do, web):
     said, _ = do({"w": {"url": web}})
-    assert said["tools"] == [] and "wants a login" in said["bad"][0]
+    assert said["tools"] == [] and "wants you to sign in" in said["bad"][0]
+
+
+# ---- Signing in: how it works is tested in mcp_login, whose fake service this uses ----
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE.parent / f"mcp-login/{name}.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def signed_in(do, st, **more):
+    s = {"s": {"url": st.url, **more}}
+    do_said.clear()
+    do(s, login="in")
+    address, done = do_said
+    assert done == "False".lower()
+    r = urllib.request.build_opener(type("Stop", (urllib.request.HTTPRedirectHandler,), {"redirect_request": lambda *_: None}))
+    with pytest.raises(urllib.error.HTTPError) as e:
+        r.open(address)
+    do_said.clear()
+    first, _ = do(s, login=e.value.headers["Location"])
+    assert do_said == ["done"]
+    return s, first
+
+
+def test_a_server_that_wants_a_login(do):
+    st = _load("test_service").serve()
+    first, _ = do({"s": {"url": st.url}})
+    assert first == {"tools": [], "bad": ["MCP server s: it wants you to sign in. The person can do that with /login s"]}
+    s, first = signed_in(do, st)
+    assert first == {"tools": ["mcp__s__who"], "bad": []}  # though it had failed a moment ago
+    _, [a, b] = do(s, ("s__who", {}), ("s__who", {}))
+    assert a == b == f"you, with {next(iter(st.access))}"
+    do_said.clear()
+    first, _ = do(s, login="out")
+    assert do_said == ["true"] and first["tools"] == []
+
+
+def test_a_login_is_renewed_in_the_middle(do):
+    st = _load("test_service").serve(lasts=2, says=3600)  # it ends sooner than the service says
+    s, _ = signed_in(do, st)
+    old = next(iter(st.access))
+    time.sleep(2)
+    st.odd["lasts"] = 3600
+    _, [out] = do(s, ("s__who", {}))
+    assert out.startswith("you, with access-") and old not in out
+    st.access.clear(), st.refresh.clear()
+    _, [out] = do(s, ("s__who", {}))
+    assert out == "error: the MCP server s can't be used: it wants you to sign in. The person can do that with /login s"
+
+
+def test_an_id_of_ones_own(do):
+    st = _load("test_service").serve()
+    st.clients["me"] = {"redirect_uris": ["http://127.0.0.1:47222/callback"], "client_secret": "it's $a secret"}
+    _, first = signed_in(do, st, oauth={"clientId": "me", "clientSecret": "${SECRET}", "callbackPort": 47222})
+    assert first["tools"] == ["mcp__s__who"] and ("POST", "/register") not in st.log
+
+
+def test_a_key_in_the_settings_needs_no_login(do, tmp_path):
+    st = _load("test_service").serve()
+    s = {"s": {"url": st.url, "headers": {"authorization": "Bearer wrong"}}, "l": local(tmp_path)}
+    do_said.clear()
+    first, _ = do(s, login="in")
+    assert "needs no login" in do_said[0] and "program on this machine" in do_said[1]
+    assert first["bad"] == ["MCP server s: it doesn't accept the key in its `headers`"]
+
+
+def test_a_login_that_ends_between_two_calls(do):
+    st = _load("test_service").serve()
+    s, _ = signed_in(do, st)
+    st.uses.clear()
+    st.odd["uses"] = 3  # two messages to connect, and one call
+    _, out = do(s, ("s__who", {}), ("s__who", {}), ("s__who", {}))
+    assert len(set(out)) == 3 and all(o.startswith("you, with access-") for o in out)
+
+
+def test_a_key_in_the_settings_comes_before_a_login(do):
+    st = _load("test_service").serve()
+    signed_in(do, st)
+    st.access["mine"] = time.time() + 99
+    assert do({"s": {"url": st.url, "headers": {"Authorization": "Bearer mine"}}}, ("s__who", {}))[1] == ["you, with mine"]

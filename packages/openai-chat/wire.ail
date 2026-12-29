@@ -1,0 +1,528 @@
+module sunholo/openai_chat/wire
+
+-- OpenAI-compatible Chat Completions wire codec (OpenAI, OpenRouter, DeepSeek,
+-- Ollama /v1). Pure (! {}); client.ail performs transport over std/ai/transport.
+import std/ai (Message, ToolCall, ToolSchema)
+import std/json (Json, decode, encode, getString, getInt, getArray, getObject, jo, ja, kv, js, jb, jint)
+import std/list (map, foldl, filter, filterMap, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (length, substring, trim, contains, startsWith, indexOf)
+
+-- Vendor dialect options for Chat Completions endpoints.
+export type Dialect = OpenAI | OpenRouter | DeepSeek | OllamaV1 deriving (Eq)
+
+-- Native assistant message preserved across tool turns (e.g. DeepSeek
+-- reasoning_content or Ollama reasoning). Keep Finished.native beside the id of
+-- the step's first tool call and replay it on subsequent turns.
+export type Native = { call: string, items: [Json] }
+
+-- Normalized step result shared with sunholo/openai_responses and
+-- sunholo/anthropic_messages. tokensOut excludes thinking (disjoint accounting).
+export type Finished = {
+  content: string,
+  calls: [ToolCall],
+  finish: string,
+  native: [Json],
+  tokensIn: int,
+  cached: int,
+  thinking: int,
+  tokensOut: int
+}
+
+-- Structured error with retryability hint.
+export type Trouble = { why: string, retryable: bool } deriving (Eq)
+
+-- Incremental streaming event emitted as chunks arrive.
+export type Piece = Text(string) | ToolNamed(int, string) | ToolArguments(int, string) deriving (Eq)
+
+-- Accumulated partial tool call during SSE chunk folding.
+export type StreamToolAcc = { idx: int, id: string, name: string, args: string }
+
+-- Pure accumulator threaded through postSseFold.
+export type StreamState = {
+  content: string,
+  reasoning: string,
+  finish: string,
+  tools: [StreamToolAcc],
+  tokensIn: int,
+  cached: int,
+  thinking: int,
+  tokensOut: int,
+  done: bool
+}
+
+export pure func emptyStream() -> StreamState ! {}
+ensures { result.done == false && result.tokensIn == 0 && result.tokensOut == 0 }
+= {
+  content: "",
+  reasoning: "",
+  finish: "",
+  tools: [],
+  tokensIn: 0,
+  cached: 0,
+  thinking: 0,
+  tokensOut: 0,
+  done: false
+}
+
+export pure func defaultPath(d: Dialect) -> string ! {}
+ensures { startsWith(result, "/") && not contains(result, "..") }
+= match d {
+  OpenAI => "/chat/completions",
+  OpenRouter => "/chat/completions",
+  DeepSeek => "/chat/completions",
+  OllamaV1 => "/chat/completions"
+}
+
+export pure func dialectName(d: Dialect) -> string ! {}
+ensures { result != "" }
+= match d {
+  OpenAI => "openai",
+  OpenRouter => "openrouter",
+  DeepSeek => "deepseek",
+  OllamaV1 => "ollama"
+}
+
+pure func clip(s: string, most: int) -> string =
+  if length(s) <= most then s else "${substring(s, 0, most)} ..."
+
+pure func at(j: Json, key: string) -> Json =
+  getOrElse(getObject(j, key), jo([]))
+
+pure func strAt(j: Json, key: string) -> string =
+  getOrElse(getString(j, key), "")
+
+pure func intAt(j: Json, key: string) -> int =
+  getOrElse(getInt(j, key), 0)
+
+pure func firstItem(xs: [Json]) -> Option[Json] = match xs {
+  x :: _ => Some(x),
+  [] => None
+}
+
+pure func clampNonNeg(n: int) -> int
+ensures { result >= 0 }
+= if n < 0 then 0 else n
+
+pure func encodeToolCall(c: ToolCall) -> Json =
+  jo([
+    kv("id", js(c.id)),
+    kv("type", js("function")),
+    kv("function", jo([
+      kv("name", js(c.name)),
+      kv("arguments", js(c.arguments))
+    ]))
+  ])
+
+pure func nativeFor(calls: [ToolCall], native: [Native]) -> Option[Json] = match calls {
+  [] => None,
+  c :: _ => match filter(\n. n.call == c.id, native) {
+    n :: _ => firstItem(n.items),
+    [] => None
+  }
+}
+
+pure func encodeMessage(m: Message, native: [Native]) -> Json = match m.role {
+  "system" => jo([kv("role", js("system")), kv("content", js(m.content))]),
+  "tool" => jo([
+    kv("role", js("tool")),
+    kv("tool_call_id", js(m.tool_call_id)),
+    kv("content", js(m.content))
+  ]),
+  "assistant" => match nativeFor(m.tool_calls, native) {
+    Some(raw) => raw,
+    None => match m.tool_calls {
+      [] => jo([kv("role", js("assistant")), kv("content", js(m.content))]),
+      cs => jo([
+        kv("role", js("assistant")),
+        kv("content", js(m.content)),
+        kv("tool_calls", ja(map(encodeToolCall, cs)))
+      ])
+    }
+  },
+  _ => jo([kv("role", js("user")), kv("content", js(m.content))])
+}
+
+pure func encodeTool(t: ToolSchema) -> Json =
+  jo([
+    kv("type", js("function")),
+    kv("function", jo([
+      kv("name", js(t.name)),
+      kv("description", js(t.description)),
+      kv("parameters", match decode(t.parameters) { Ok(p) => p, Err(_) => jo([kv("type", js("object"))]) })
+    ]))
+  ])
+
+pure func reasoningFields(dialect: Dialect, effort: string) -> [{ key: string, value: Json }] =
+  if effort == "" then []
+  else match dialect {
+    OpenRouter => [
+      kv("reasoning", jo([kv("effort", js(effort))])),
+      kv("include_reasoning", jb(true))
+    ],
+    OpenAI => [
+      kv("reasoning_effort", js(if effort == "off" then "none" else effort))
+    ],
+    _ => [
+      kv("reasoning_effort", js(effort))
+    ]
+  }
+
+pure func providerFields(dialect: Dialect, providerRouting: string) -> [{ key: string, value: Json }] =
+  match dialect {
+    OpenRouter => if trim(providerRouting) == "" then [] else match decode(providerRouting) {
+      Ok(p) => [kv("provider", p)],
+      Err(_) => []
+    },
+    _ => []
+  }
+
+-- Build a streaming Chat Completions request body.
+-- providerRouting is a JSON object string used only for OpenRouter's `provider` field.
+export pure func request(
+  model: string,
+  dialect: Dialect,
+  effort: string,
+  providerRouting: string,
+  messages: [Message],
+  native: [Native],
+  tools: [ToolSchema]
+) -> string ! {}
+ensures { contains(result, "\"stream\":true") }
+{
+  let toolFields = match tools {
+    [] => [],
+    ts => [kv("tools", ja(map(encodeTool, ts)))]
+  }
+  encode(jo([
+    kv("model", js(model)),
+    kv("messages", ja(map(\m. encodeMessage(m, native), messages))),
+    kv("stream", jb(true)),
+    kv("stream_options", jo([kv("include_usage", jb(true))]))
+  ] ++ toolFields ++ reasoningFields(dialect, effort) ++ providerFields(dialect, providerRouting)))
+}
+
+export pure func isDone(data: string) -> bool ! {}
+ensures { not result || contains(data, "[DONE]") }
+= trim(data) == "[DONE]"
+
+-- Recover Hermes-style <tool_call>{"name":...,"arguments":...}</tool_call>
+-- blocks that some Ollama /v1 thinking models emit inside text or reasoning.
+-- Mirrors Go pkg/ai/openai/step.go ExtractHermesToolCalls.
+pure func extractHermesLoop(s: string, nextIdx: int, acc: [ToolCall]) -> [ToolCall] {
+  let openTag = "<tool_call>"
+  let closeTag = "</tool_call>"
+  match indexOf(s, openTag) {
+    None => reverse(acc),
+    Some(openPos) => {
+      let afterOpen = substring(s, openPos + length(openTag), length(s))
+      match indexOf(afterOpen, closeTag) {
+        None => reverse(acc),
+        Some(closePos) => {
+          let inner = trim(substring(afterOpen, 0, closePos))
+          let rest = substring(afterOpen, closePos + length(closeTag), length(afterOpen))
+          let parsed = match decode(inner) {
+            Err(_) => None,
+            Ok(j) => {
+              let name = strAt(j, "name")
+              if name == "" then None
+              else {
+                let argsJson = match getObject(j, "arguments") {
+                  Some(obj) => encode(obj),
+                  None => match getString(j, "arguments") {
+                    Some(rawStr) => if trim(rawStr) == "" then "{}" else rawStr,
+                    None => "{}"
+                  }
+                }
+                Some({ id: "hermes_${show(nextIdx)}", name: name, arguments: argsJson })
+              }
+            }
+          }
+          match parsed {
+            Some(tc) => extractHermesLoop(rest, nextIdx + 1, tc :: acc),
+            None => extractHermesLoop(rest, nextIdx + 1, acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+export pure func parseHermesToolCalls(s: string) -> [ToolCall] ! {}
+ensures { match result { [] => true, _ => contains(s, "<tool_call>") } }
+= if not contains(s, "<tool_call>") then [] else extractHermesLoop(s, 0, [])
+
+pure func refusalTrouble(dialect: Dialect, finishReason: string, refusalText: string) -> Option[Trouble] {
+  let hasRefusal = trim(refusalText) != ""
+  let isFilter = finishReason == "content_filter" || finishReason == "refusal"
+  if not hasRefusal && not isFilter then None
+  else {
+    let who = dialectName(dialect)
+    let msg =
+      if finishReason != "" && hasRefusal then "${who}: model refused (finish_reason=${finishReason}, refusal=${refusalText})"
+      else if finishReason != "" then "${who}: model refused (finish_reason=${finishReason})"
+      else "${who}: model refused (${refusalText})"
+    Some({ why: msg, retryable: false })
+  }
+}
+
+pure func normalizeFinish(raw: string, calls: [ToolCall]) -> string =
+  match (raw, calls) {
+    ("stop", _ :: _) => "tool_calls",
+    ("", []) => "stop",
+    ("", _ :: _) => "tool_calls",
+    ("function_call", _) => "tool_calls",
+    (other, _) => other
+  }
+
+pure func buildNativeMessage(content: string, reasoning: string, calls: [ToolCall], dialect: Dialect) -> Json {
+  let reasonField =
+    if reasoning == "" then []
+    else match dialect {
+      OllamaV1 => [kv("reasoning", js(reasoning))],
+      _ => [kv("reasoning_content", js(reasoning))]
+    }
+  let callField = match calls {
+    [] => [],
+    cs => [kv("tool_calls", ja(map(encodeToolCall, cs)))]
+  }
+  jo([kv("role", js("assistant")), kv("content", js(content))] ++ reasonField ++ callField)
+}
+
+pure func mergeToolDelta(tools: [StreamToolAcc], idx: int, id: string, name: string, args: string) -> [StreamToolAcc] {
+  let existing = filter(\t. t.idx == idx, tools)
+  match existing {
+    [] => tools ++ [{ idx: idx, id: id, name: name, args: args }],
+    _ => map(\t.
+      if t.idx == idx then {
+        idx: t.idx,
+        id: if id != "" then id else t.id,
+        name: if name != "" then name else t.name,
+        args: "${t.args}${args}"
+      } else t,
+      tools)
+  }
+}
+
+pure func toolPiecesFromDelta(tc: Json) -> [Piece] {
+  let idx = intAt(tc, "index")
+  let fn = at(tc, "function")
+  let name = strAt(fn, "name")
+  let args = strAt(fn, "arguments")
+  let pName = if name != "" then [ToolNamed(idx, name)] else []
+  let pArgs = if args != "" then [ToolArguments(idx, args)] else []
+  pName ++ pArgs
+}
+
+pure func applyToolDelta(acc: (StreamState, [Piece]), tc: Json) -> (StreamState, [Piece]) {
+  let (st, pieces) = acc
+  let idx = intAt(tc, "index")
+  let id = strAt(tc, "id")
+  let fn = at(tc, "function")
+  let name = strAt(fn, "name")
+  let args = strAt(fn, "arguments")
+  let nextTools = mergeToolDelta(st.tools, idx, id, name, args)
+  let nextPieces = pieces ++ toolPiecesFromDelta(tc)
+  ({ st | tools: nextTools }, nextPieces)
+}
+
+pure func firstChoice(j: Json) -> Option[Json] =
+  match getArray(j, "choices") {
+    Some(c :: _) => Some(c),
+    _ => None
+  }
+
+pure func reasoningOf(obj: Json) -> string {
+  let rc = strAt(obj, "reasoning_content")
+  if rc != "" then rc else strAt(obj, "reasoning")
+}
+
+-- Extract the first incremental piece from a decoded Chat Completions SSE chunk.
+export pure func pieceOf(j: Json) -> Option[Piece] ! {}
+ensures { result == None || getArray(j, "choices") != None }
+= match firstChoice(j) {
+  None => None,
+  Some(choice) => {
+    let delta = at(choice, "delta")
+    let text = strAt(delta, "content")
+    if text != "" then Some(Text(text))
+    else match getArray(delta, "tool_calls") {
+      Some(tc :: _) => match toolPiecesFromDelta(tc) {
+        p :: _ => Some(p),
+        [] => None
+      },
+      _ => None
+    }
+  }
+}
+
+pure func applyUsage(st: StreamState, j: Json) -> StreamState =
+  match getObject(j, "usage") {
+    None => st,
+    Some(usage) => {
+      let promptTokens = intAt(usage, "prompt_tokens")
+      let completionTokens = intAt(usage, "completion_tokens")
+      let cached = intAt(at(usage, "prompt_tokens_details"), "cached_tokens")
+      let thinking = intAt(at(usage, "completion_tokens_details"), "reasoning_tokens")
+      let tokensOut = clampNonNeg(completionTokens - thinking)
+      { st | tokensIn: promptTokens, cached: cached, thinking: thinking, tokensOut: tokensOut }
+    }
+  }
+
+-- Fold one raw SSE `data:` payload into the running StreamState and return any
+-- incremental Piece values to deliver to `hear`.
+export pure func foldChunk(st: StreamState, data: string) -> (StreamState, [Piece]) ! {}
+ensures { match result { (next, _) => next.tokensOut >= 0 && (not isDone(data) || next.done) } }
+= if isDone(data) then ({ st | done: true }, [])
+  else match decode(data) {
+    Err(_) => (st, []),
+    Ok(j) => {
+      let stWithUsage = applyUsage(st, j)
+      match firstChoice(j) {
+        None => (stWithUsage, []),
+        Some(choice) => {
+          let delta = at(choice, "delta")
+          let text = strAt(delta, "content")
+          let reason = reasoningOf(delta)
+          let finishReason = strAt(choice, "finish_reason")
+          let st1 = {
+            stWithUsage |
+            content: "${stWithUsage.content}${text}",
+            reasoning: "${stWithUsage.reasoning}${reason}",
+            finish: if finishReason != "" then finishReason else stWithUsage.finish
+          }
+          let textPieces = if text != "" then [Text(text)] else []
+          let toolDeltas = getOrElse(getArray(delta, "tool_calls"), [])
+          foldl(applyToolDelta, (st1, textPieces), toolDeltas)
+        }
+      }
+    }
+  }
+
+pure func materializeTool(t: StreamToolAcc) -> ToolCall = {
+  id: if t.id != "" then t.id else "call_${show(t.idx)}",
+  name: t.name,
+  arguments: if trim(t.args) == "" then "{}" else t.args
+}
+
+pure func finalizeResult(
+  dialect: Dialect,
+  content: string,
+  reasoning: string,
+  rawFinish: string,
+  refusalText: string,
+  nativeCalls: [ToolCall],
+  tokensIn: int,
+  cached: int,
+  thinking: int,
+  tokensOut: int
+) -> Result[Finished, Trouble]
+ensures { match result { Ok(f) => f.finish != "" && f.tokensOut >= 0, Err(t) => t.why != "" } }
+= match refusalTrouble(dialect, rawFinish, refusalText) {
+  Some(tr) => Err(tr),
+  None => {
+    let calls = match (nativeCalls, dialect) {
+      ([], OllamaV1) => match parseHermesToolCalls(content) {
+        [] => parseHermesToolCalls(reasoning),
+        found => found
+      },
+      (cs, _) => cs
+    }
+    let finish = normalizeFinish(rawFinish, calls)
+    let nativeMsg = buildNativeMessage(content, reasoning, calls, dialect)
+    Ok({
+      content: content,
+      calls: calls,
+      finish: finish,
+      native: [nativeMsg],
+      tokensIn: tokensIn,
+      cached: cached,
+      thinking: thinking,
+      tokensOut: clampNonNeg(tokensOut)
+    })
+  }
+}
+
+-- Convert a completed SSE StreamState into Finished or Trouble.
+export pure func finishStream(st: StreamState, dialect: Dialect) -> Result[Finished, Trouble] ! {}
+ensures { match result { Ok(f) => f.finish != "" && f.tokensOut >= 0, Err(t) => t.why != "" } }
+= {
+  let nativeCalls = map(materializeTool, st.tools)
+  finalizeResult(
+    dialect,
+    st.content,
+    st.reasoning,
+    st.finish,
+    "",
+    nativeCalls,
+    st.tokensIn,
+    st.cached,
+    st.thinking,
+    st.tokensOut
+  )
+}
+
+pure func decodeMessageToolCall(tc: Json) -> Option[ToolCall] {
+  let fn = at(tc, "function")
+  let name = strAt(fn, "name")
+  if name == "" then None
+  else {
+    let rawArgs = strAt(fn, "arguments")
+    Some({
+      id: strAt(tc, "id"),
+      name: name,
+      arguments: if trim(rawArgs) == "" then "{}" else rawArgs
+    })
+  }
+}
+
+-- Parse a non-streaming Chat Completions JSON response body.
+export pure func finishedResponse(body: string, dialect: Dialect) -> Result[Finished, Trouble] ! {}
+ensures { match result { Ok(f) => f.finish != "" && f.tokensOut >= 0, Err(t) => t.why != "" } }
+= match decode(body) {
+  Err(e) => Err({ why: "${dialectName(dialect)}: unreadable response: ${e}", retryable: true }),
+  Ok(j) => match firstChoice(j) {
+    None => Err({ why: "${dialectName(dialect)}: response missing choices", retryable: true }),
+    Some(choice) => {
+      let msg = at(choice, "message")
+      let content = strAt(msg, "content")
+      let reasoning = reasoningOf(msg)
+      let refusal = strAt(msg, "refusal")
+      let rawFinish = strAt(choice, "finish_reason")
+      let nativeCalls = filterMap(decodeMessageToolCall, getOrElse(getArray(msg, "tool_calls"), []))
+      let usage = at(j, "usage")
+      let promptTokens = intAt(usage, "prompt_tokens")
+      let completionTokens = intAt(usage, "completion_tokens")
+      let cached = intAt(at(usage, "prompt_tokens_details"), "cached_tokens")
+      let thinking = intAt(at(usage, "completion_tokens_details"), "reasoning_tokens")
+      finalizeResult(
+        dialect,
+        content,
+        reasoning,
+        rawFinish,
+        refusal,
+        nativeCalls,
+        promptTokens,
+        cached,
+        thinking,
+        clampNonNeg(completionTokens - thinking)
+      )
+    }
+  }
+}
+
+-- Classify an HTTP error reply from a Chat Completions endpoint.
+export pure func refused(status: int, body: string) -> Trouble ! {}
+ensures { result.why != "" }
+tests [
+  ((401, "{\"error\":{\"message\":\"bad key\",\"code\":\"invalid_api_key\"}}"), { why: "openai_chat: HTTP 401: bad key", retryable: false }),
+  ((429, "{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}"), { why: "openai_chat: HTTP 429: slow down", retryable: true }),
+  ((429, "{\"error\":{\"message\":\"no credit\",\"code\":\"insufficient_quota\"}}"), { why: "openai_chat: HTTP 429: no credit", retryable: false }),
+  ((502, "<html>"), { why: "openai_chat: HTTP 502: <html>", retryable: true })
+] {
+  let e = match decode(body) { Ok(j) => at(j, "error"), Err(_) => jo([]) }
+  let msg = getOrElse(getString(e, "message"), clip(body, 300))
+  let retryable = (status == 408 || status == 429 || status >= 500) && getString(e, "code") != Some("insufficient_quota")
+  { why: "openai_chat: HTTP ${show(status)}: ${msg}", retryable: retryable }
+}

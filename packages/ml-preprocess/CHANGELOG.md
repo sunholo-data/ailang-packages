@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2
+
+- `l2Normalize` is right for very large and very small vectors. `[3e200, 4e200]` gave zeros and `[3e-200, 4e-200]` was returned unchanged.
+- `pcaFitTransform` iterates until the component itself stops moving. It stopped early, with errors up to 4e-6. A larger `maxIter` is now used if it is needed.
+- `pcaFitTransform` works for data on a small scale. Below about 1e-8 it returned its starting vector.
+- Uses `stats_desc` 0.2.0, so both can be installed together.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
