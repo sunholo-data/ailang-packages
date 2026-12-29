@@ -20,6 +20,7 @@ Searching needs a key from one of these services. The first one with a key is us
 | `tavily` | `TAVILY_API_KEY` |
 
 PDFs need `pdftotext` and `pdftohtml`, from [poppler](https://poppler.freedesktop.org). Word, Excel, PowerPoint, OpenDocument, RTF and e-book
-files need nothing more. All are read on your machine, without a model.
+files need nothing more. Scanned PDFs need [uv](https://docs.astral.sh/uv), and a harness that turns that on. All are read on your machine, without a
+model, by [`documents`](../documents).
 
-It doesn't run a page's scripts, sign in, or read scanned PDFs. The model is told so when it meets one.
+It doesn't run a page's scripts or sign in. The model is told so when it meets such a page.

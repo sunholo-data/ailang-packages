@@ -1,0 +1,157 @@
+module sunholo/harness_tests/documents
+
+-- Real files. poppler reads the PDFs, and draws the scans. Only the last test uses the real OCR, which uv fetches: the others have
+-- a `uv` of their own, which writes down how it was started.
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (asString, decode, encode, ja, jint, jo, js, kv)
+import std/list (length as count, map, nthOr, range)
+import std/option (getOrElse)
+import std/result (Err, Ok)
+import std/string (join, length, lines, repeat, split, startsWith, stringToInt, substring, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, sh, start)
+import sunholo/harness_tests/services/files (pdf, scanned, word)
+
+-- ---- Reading them ----
+
+type Go = { ocr: string, keep: string, env: [(string, string)] }
+
+func readAll(d: string, go: Go, reads: [(string, int)]) -> [string] ! {Env, FS, Process} {
+  let given = jo([kv("ocr", js(go.ocr)), kv("keep", js(go.keep)), kv("reads", ja(map(\(p, n). jo([kv("path", js(p)), kv("from", jint(n))]), reads)))])
+  let r = start(d, go.env, "ailang", ailang(getEnvOr("CHECK_HERE", "."), "programs/documents.ail", "IO,FS,Process", given), 90000)
+  if r.code != 0 then ["code ${show(r.code)}: ${r.err}"] else map(\l. match decode(l) { Ok(j) => getOrElse(asString(j), l), Err(e) => e }, lines(trim(r.out)))
+}
+
+func one(d: string, go: Go, path: string) -> string ! {Env, FS, Process} = nthOr(readAll(d, go, [(path, 1)]), 0, "(nothing)")
+
+-- A `uv` that finds the words "piece N" in the N-th picture. `first` is shell code that it runs before.
+func ownUv(d: string, first: string) -> Go ! {Env, FS, Process} {
+  mkdirAll("${d}/bin")
+  writeFile("${d}/bin/uv", "#!/bin/sh
+echo \"$*\" >> '${d}/args'
+env > '${d}/env'
+${first}
+echo x >> '${d}/pictures'
+n=$(($(wc -l < '${d}/pictures')))
+printf '{\"ocr\":{\"items\":[{\"text\":\"piece %s\",\"x\":1,\"y\":2,\"w\":3,\"h\":4}]},\"blocks\":[]}' $n
+")
+  let _ = sh(d, "chmod +x bin/uv", [])
+  { ocr: "", keep: "", env: [("PATH", "${d}/bin:${getEnvOr("PATH", "")}"), ("OPENAI_API_KEY", "fake-secret")] }
+}
+
+func started(d: string) -> [string] ! {FS} = if fileExists("${d}/args") then lines(trim(readFile("${d}/args"))) else []
+
+-- ---- Tests ----
+
+func plain() -> Go = { ocr: "off", keep: "", env: [] }
+
+func office(d: string) -> string ! {Env, FS, Process} {
+  word("${d}/a letter.DOCX", ["Dear reader"])
+  word("${d}/-rf.docx", ["Odd name"])
+  writeFile("${d}/bad.docx", "not a zip")
+  writeFile("${d}/a.txt", "x")
+  let r = readAll(d, plain(), [("a letter.DOCX", 1), ("${d}/a letter.DOCX", 1), ("-rf.docx", 1), ("bad.docx", 1), ("none.pdf", 1), ("a.txt", 1), ("a letter.DOCX", 50)])
+  all([has(nthOr(r, 0, ""), "Dear reader"), has(nthOr(r, 1, ""), "Dear reader"), has(nthOr(r, 2, ""), "Odd name"),
+    isTrue("the broken one is refused: ${nthOr(r, 3, "")}", startsWith(nthOr(r, 3, ""), "error: could not read bad.docx: ")),
+    isTrue("the missing one is refused: ${nthOr(r, 4, "")}", startsWith(nthOr(r, 4, ""), "error: could not read none.pdf: ")),
+    same("a text file", nthOr(r, 5, ""), "NOT OURS"), same("past its end", nthOr(r, 6, ""), "[There is nothing from line 50 on.]")])
+}
+
+func papers(d: string) -> string ! {Env, FS, Process} {
+  let go = ownUv(d, "")
+  writeFile("${d}/a.pdf", pdf(["Hello from page one", "Hello from page two"]))
+  writeFile("${d}/bad.pdf", "%PDF-1.7 no")
+  writeFile("${d}/-raw.pdf", pdf(["Its name is odd"]))
+  let r = readAll(d, go, [("a.pdf", 1), ("bad.pdf", 1), ("-raw.pdf", 1)])
+  all([has(nthOr(r, 2, ""), "Its name is odd"), has(nthOr(r, 0, ""), "Hello from page one"), has(nthOr(r, 0, ""), "Hello from page two"), has(nthOr(r, 1, ""), "error: could not read bad.pdf"), same("OCR started", started(d), [])])
+}
+
+func scans(d: string) -> string ! {Env, FS, Process} {
+  let go = ownUv(d, "")
+  let made = scanned(d, ["one", "two"])
+  let _ = sh(d, "mv scan.pdf ./-scan.pdf", [])
+  let text = one(d, go, "-scan.pdf")
+  all([made, has(text, "may have mistakes"), has(text, "## Page 1\n\npiece 1\n\n## Page 2\n\npiece 2"), same("times", count(started(d)), 2),
+    has(join("\n", started(d)), "--with rapidocr-onnxruntime==1.4.4 --with pillow==13.0.0"), has(join("\n", started(d)), "--exclude-newer 20"),
+    lacks(readFile("${d}/env"), "fake-secret"), has(readFile("${d}/env"), "HOME=")])
+}
+
+func partly(d: string) -> string ! {Env, FS, Process} {
+  let go = ownUv(d, "")
+  let made = scanned(d, ["one"])
+  writeFile("${d}/text.pdf", pdf(["This page has text of its own", "And so does this one"]))
+  let _ = sh(d, "pdfunite text.pdf scan.pdf both.pdf", [])
+  let read = one(d, go, "both.pdf")
+  let off = one(d, { go | ocr: "off", keep: "${d}/kept" }, "both.pdf")
+  all([made, has(read, "text of its own"), has(read, "## Page 3\n\npiece 1"), has(off, "text of its own"), has(off, "[Page 3 not read, as it is a picture: reading pictures of text is turned off]"),
+    isTrue("what is not whole is not kept", not fileExists("${d}/kept"))])
+}
+
+func pictures(d: string) -> string ! {Env, FS, Process} {
+  let go = ownUv(d, "")
+  writeFile("${d}/a.png", "x")
+  all([has(one(d, go, "a.png"), "read from a picture and may have mistakes.]\n\npiece 1"), has(one(d, { go | ocr: "off" }, "a.png"), "error: could not read a.png: reading pictures of text is turned off")])
+}
+
+func keeping(d: string) -> string ! {Env, FS, Process} {
+  let go = { ownUv(d, "") | keep: "${d}/kept" }
+  writeFile("${d}/a.png", "x")
+  let first = one(d, go, "a.png")
+  let again = one(d, go, "a.png")
+  writeFile("${d}/a.png", "y")
+  let changed = one(d, go, "a.png")
+  all([has(first, "piece 1"), has(again, "piece 1"), has(changed, "piece 2"), same("kept", count(listDir("${d}/kept")), 2)])
+}
+
+-- The first time there is nothing in uv's store yet.
+func fetching(d: string) -> string ! {Env, FS, Process} {
+  let go = ownUv(d, "case \"$*\" in *--offline*) echo 'not in the cache' >&2; exit 1 ;; esac")
+  writeFile("${d}/a.png", "x")
+  let text = one(d, go, "a.png")
+  all([has(text, "piece 1"), same("times", count(started(d)), 2), has(nthOr(started(d), 0, ""), "--offline"), lacks(nthOr(started(d), 1, ""), "--offline")])
+}
+
+func failing(d: string) -> string ! {Env, FS, Process} {
+  let broken = ownUv(d, "echo 'ERR: no such thing' >&2; exit 1")
+  let made = scanned(d, ["one", "two", "three"])
+  let said = one(d, { broken | keep: "${d}/kept" }, "scan.pdf")
+  let times = count(started(d))
+  let odd = one(d, ownUv(d, "echo '{\"blocks\":[]}'; exit 0"), "scan.pdf")
+  let none = one(d, ownUv(d, "echo '{\"ocr\":{\"items\":[]}}'; exit 0"), "scan.pdf")
+  let gone = one(d, ownUv(d, "exit 127"), "scan.pdf")
+  all([made, has(said, "error: could not read scan.pdf: its pages are pictures: the program for it failed: ERR: no such thing"), same("it stops at the first page", times, 1),
+    isTrue("a failure is not kept", not fileExists("${d}/kept")), has(odd, "printed something else"), has(none, "no text was found on them"), has(gone, "it needs uv (https://docs.astral.sh/uv)")])
+}
+
+func inParts(d: string) -> string ! {Env, FS, Process} {
+  word("${d}/long.docx", map(\n. "line ${show(n)} ${repeat("x", 60)}", range(1, 1001)))
+  let first = one(d, plain(), "long.docx")
+  let next = nthOr(split(nthOr(split(first, "Go on with offset: "), 1, ""), "]"), 0, "0")
+  let rest = nthOr(readAll(d, plain(), [("long.docx", getOrElse(stringToInt(next), 1))]), 0, "")
+  let last = trim(nthOr(split(first, "\n\n[There is more."), 0, ""))
+  let shown = nthOr(split(substring(last, length(last) - 80, length(last)), "line "), 1, "")
+  let n = getOrElse(stringToInt(nthOr(split(shown, " "), 0, "")), 0)
+  all([isTrue("it is cut", length(first) < 51000), isTrue("line ${show(n)} was the last", n > 100), has(rest, "\nline ${show(n + 1)} "), lacks(rest, "\nline ${show(n)} "), has(rest, "line 1000 "), lacks(rest, "There is more")])
+}
+
+-- Needs uv, and the network the first time.
+func forReal(d: string) -> string ! {Env, FS, Process} {
+  let made = scanned(d, ["The blue teapot is 21 years old"])
+  all([made, has(one(d, { ocr: "", keep: "", env: [] }, "scan.pdf"), "The blue teapot is 21 years old")])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("office files, and what is no document", office),
+  ("a long one comes in parts", inParts),
+  ("pdfs with text", papers),
+  ("a scan, and what the ocr gets", scans),
+  ("a pdf that is partly a scan", partly),
+  ("a picture", pictures),
+  ("a document is kept until it changes", keeping),
+  ("the ocr is fetched if it is not there", fetching),
+  ("an ocr that fails", failing),
+  ("the real ocr", forReal)
+], 6, 90))
