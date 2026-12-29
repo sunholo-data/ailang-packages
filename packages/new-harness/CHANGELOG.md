@@ -2,7 +2,7 @@
 
 ## 0.6.3
 
-- New harnesses get `coding_tools` 0.2.1 and `skills` 0.1.1: a folder that can't be read no longer ends them.
+- New harnesses get `coding_tools` 0.2.1, `extensions` 0.2.1 and `skills` 0.1.1: a folder that can't be read no longer ends them.
 
 ## 0.6.2
 
