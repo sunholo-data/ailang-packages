@@ -1,0 +1,88 @@
+module sunholo/harness_tests/sessions
+
+-- Real session files.
+import std/fs (fileExists, listDir, readFile, removeFile, writeFile)
+import std/io (exit)
+import std/json (Json, JObject, decode, getString, js)
+import std/list (contains, drop, filter, length as count, map, nthOr)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (endsWith, join, lines, trim)
+import pkg/sunholo/compaction/log (Said, message)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/sessions/file (About, Turn, messages, pickTurn)
+import pkg/sunholo/sessions/store (add, create, createAt, latest, load, note, rewind, turn, turns, useModel)
+
+pure func about(cwd: string) -> About = { model: "m", effort: "", cwd: cwd }
+
+pure func said[a](r: Result[a, string]) -> string = match r { Ok(_) => "ok", Err(e) => e }
+
+func make(dir: string, cwd: string, id: int) -> string ! {FS} = match create(dir, 1000 + id, id, about(cwd), []) {
+  Ok(p) => all(map(\x. if x == "ok" then "" else x, [said(add(p, Said(message("user", "from ${cwd}")))), said(useModel(p, "m2", "high")), said(note(p, "mine", js("x")))])),
+  Err(e) => e
+}
+
+func found(dir: string, cwd: string) -> string ! {FS} = match latest(dir, cwd) {
+  None => "none",
+  Some(p) => match load(p) { Ok(s) => "${s.about.model} ${s.about.effort} ${join("|", map(\m. m.content, messages(s)))}", Err(e) => e }
+}
+
+pure func sessionsIn(names: [string]) -> [string] = filter(\n. endsWith(n, ".jsonl"), names)
+
+func newest(d: string) -> string ! {FS} {
+  let dir = "${d}/not/there/yet"
+  let none = found(dir, "/w")
+  let made = all([make(dir, "/a-b/c", 1), make(dir, "/a/b-c", 2)])
+  all([made, same("before there is one", none, "none"), same("the first", found(dir, "/a-b/c"), "m2 high from /a-b/c"), same("the second", found(dir, "/a/b-c"), "m2 high from /a/b-c"),
+    same("a folder that looks alike", found(dir, "/a/b/c"), "none"), same("files", count(sessionsIn(listDir(dir))), 2)])
+}
+
+pure func firstKey(line: string) -> string = match decode(line) { Ok(JObject(kv :: _)) => kv.key, Ok(_) => "no object", Err(e) => e }
+
+func eachLine(d: string) -> string ! {FS} {
+  let made = make(d, "/w", 1)
+  let ls = lines(trim(readFile("${d}/1001-1.jsonl")))
+  let first = match decode(nthOr(ls, 0, "")) { Ok(j) => map(\k. getString(j, k), ["model", "effort", "cwd"]), Err(_) => [] }
+  all([made, same("the files", sessionsIn(listDir(d)), ["1001-1.jsonl"]), same("the first line", first, [Some("m"), Some(""), Some("/w")]), same("the others", map(firstKey, drop(1, ls)), ["role", "model", "mine"])])
+}
+
+func notOver(d: string) -> string ! {FS} {
+  let p = "${d}/s.jsonl"
+  writeFile(p, "precious\n")
+  all([has(said(createAt(p, about("/w"), [])), "already a session"), same("the old one", readFile(p), "precious\n")])
+}
+
+func noFolder(d: string) -> string ! {FS} {
+  writeFile("${d}/file", "")
+  has(said(createAt("${d}/file/s.jsonl", about("/w"), [])), "could not")
+}
+
+func back(p: string, n: int) -> string ! {FS} = match turns(p) {
+  Err(e) => e,
+  Ok(ts) => match pickTurn(ts, show(n)) { Ok(t) => match rewind(p, "${p}.new", t) { Ok(at) => "ok ${at}", Err(e) => e }, Err(e) => e }
+}
+
+func goingBack(d: string) -> string ! {FS} {
+  let p = "${d}/s.jsonl"
+  let new = "${p}.new"
+  let made = [said(createAt(p, about("/w"), [])), said(turn(p, "one", 0)), said(add(p, Said(message("user", "one")))), said(turn(p, "two", 0)), said(add(p, Said(message("user", "two"))))]
+  let old = readFile(p)
+  let first = back(p, 1)
+  let part = readFile(new)
+  let twice = back(p, 2)
+  removeFile(new)
+  let second = back(p, 2)
+  all([same("made", made, ["ok", "ok", "ok", "ok", "ok"]), same("back by one", first, "ok ${new}"), same("the old session", readFile(p), old),
+    same("the new one", part, "${join("\n", [nthOr(lines(old), 0, ""), nthOr(lines(old), 1, ""), nthOr(lines(old), 2, "")])}\n"), lacks(part, "\"two\""),
+    has(twice, "already a session"), same("back by two", second, "ok ${new}"), same("lines left", count(lines(trim(readFile(new)))), 1),
+    has(back(p, 3), "no message 3"), has(back("${d}/none", 1), "could not read")])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("the newest session of this folder is found", newest),
+  ("each line is JSON", eachLine),
+  ("an old session is never overwritten", notOver),
+  ("a folder that can't be made is an error", noFolder),
+  ("going back makes a new session and leaves the old one", goingBack)
+], 6, 60))

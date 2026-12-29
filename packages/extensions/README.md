@@ -25,4 +25,4 @@ Some names are hooks: `on_call` can refuse a tool call, `on_result` can change a
 ailang install sunholo/extensions
 ```
 
-`uvx pytest run_test.py` tests it with real extension files.
+`harness-tests/run extensions` in the repository tests it with real extension files.

@@ -1,0 +1,89 @@
+module sunholo/harness_tests/coding_tools
+
+-- The tools on real files. The calls are made by a program of its own, as the tools work in its folder.
+import std/env (getEnvOr)
+import std/fs (mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (Json, asString, decode, encode, ja, jint, jo, js, kv)
+import std/list (filter, map, nthOr)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (endsWith, lines, startsWith, substring, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, start)
+
+type Call = { name: string, given: [{ key: string, value: Json }] }
+
+pure func call(name: string, given: [{ key: string, value: Json }]) -> Call = { name: name, given: given }
+
+pure func bash(command: string) -> Call = call("bash", [kv("command", js(command))])
+
+pure func write(path: string, text: string) -> Call = call("write", [kv("path", js(path)), kv("content", js(text))])
+
+func work(d: string) -> string ! {FS} {
+  mkdirAll("${d}/work")
+  "${d}/work"
+}
+
+-- What each call says. `how` is how files are edited: "text" or "lines".
+func do(d: string, how: string, env: [(string, string)], calls: [Call]) -> [string] ! {Env, FS, Process} {
+  let given = jo([kv("edit", js(how)), kv("seen", js("${d}/seen")), kv("calls", ja(map(\c. jo([kv("name", js(c.name)), kv("arguments", js(encode(jo(c.given))))]), calls)))])
+  let r = start(work(d), env, "ailang", ailang(getEnvOr("CHECK_HERE", "."), "programs/coding_tools.ail", "IO,FS,Process", given), 60000)
+  if r.code != 0 then ["code ${show(r.code)}: ${r.err}"] else map(\l. match decode(l) { Ok(j) => (match asString(j) { Some(s) => s, None => l }), Err(e) => e }, filter(\l. l != "", lines(r.out)))
+}
+
+pure func nth(said: [string], n: int) -> string = nthOr(said, n, "(it said nothing)")
+
+func byText(d: string) -> string ! {Env, FS, Process} {
+  let f = kv("path", js("a/b.txt"))
+  let said = do(d, "text", [], [write("a/b.txt", "one\ntwo\none"), call("read", [f, kv("offset", jint(2)), kv("limit", jint(1))]), call("edit", [f, kv("old", js("two")), kv("new", js("2"))]),
+    call("edit", [f, kv("old", js("one")), kv("new", js("1"))]), call("read", [kv("path", js("none"))])])
+  all([has(nth(said, 0), "wrote 11 characters"), same("read", nth(said, 1), "2\ttwo\n[lines 2-2 of 3]"), has(nth(said, 2), "edited"), has(nth(said, 3), "occurs 2 times"),
+    isTrue("an error: ${nth(said, 4)}", startsWith(nth(said, 4), "error")), same("the file", readFile("${work(d)}/a/b.txt"), "one\n2\none")])
+}
+
+func byLine(d: string) -> string ! {Env, FS, Process} {
+  let file = "${work(d)}/f.txt"
+  writeFile(file, "a\nb\nc")
+  let shown = nth(do(d, "lines", [], [call("read", [kv("path", js("f.txt"))])]), 0)
+  let tag = substring(shown, 7, 11)
+  -- The file moves on, but the lines to change are still there.
+  writeFile(file, "new\na\nb\nc")
+  let edit = call("edit", [kv("path", js("f.txt")), kv("tag", js(tag)), kv("changes", ja([jo([kv("first", jint(2)), kv("last", jint(2)), kv("text", js("B"))])]))])
+  let first = nth(do(d, "lines", [], [edit]), 0)
+  let after = readFile(file)
+  let again = nth(do(d, "lines", [], [edit]), 0)
+  all([isTrue("a tag: ${shown}", startsWith(shown, "[f.txt#${tag}]\n1\ta")), has(first, "it now reads"), same("edited", after, "new\na\nB\nc"),
+    isTrue("refused: ${again}", startsWith(again, "error: the file has changed")), same("left alone", readFile(file), "new\na\nB\nc")])
+}
+
+func commands(d: string) -> string ! {Env, FS, Process} {
+  let said = do(d, "text", [("OPENAI_API_KEY", "secret"), ("DB_PASSWORD", "secret"), ("GH_TOKEN", "secret"), ("MY_OWN", "seen"), ("GOPATH", "/go")],
+    [bash("echo out; echo err >&2; exit 3"), call("bash", [kv("command", js("echo first; sleep 20")), kv("timeout", jint(1))]), bash("echo [$OPENAI_API_KEY$DB_PASSWORD$GH_TOKEN][$MY_OWN][$GOPATH]")])
+  all([same("both outputs and the code", nth(said, 0), "out\nerr\n\n[exit 3]"), has(nth(said, 1), "first"), has(nth(said, 1), "stopped after 1 s"), isTrue("no key: ${nth(said, 2)}", startsWith(nth(said, 2), "[][seen][/go]\n"))])
+}
+
+func finding(d: string) -> string ! {Env, FS, Process} {
+  let w = work(d)
+  mkdirAll("${w}/src")
+  mkdirAll("${w}/.git")
+  writeFile("${w}/src/a.py", "x = 1\ny -r\n")
+  writeFile("${w}/.git/b.py", "x = 1\n")
+  let p = \s. kv("pattern", js(s))
+  let said = map(trim, do(d, "text", [], [call("grep", [p("x = [0-9]")]), call("grep", [p("nothing")]), call("glob", [p("*.py")]), call("grep", [p("-r"), kv("path", js("src"))])]))
+  same("found", said, ["./src/a.py:1:x = 1", "no matches", "./src/a.py", "src/a.py:2:y -r"])
+}
+
+func checking(d: string) -> string ! {Env, FS, Process} {
+  let said = do(d, "text", [], [write("m.ail", "module m\nexport pure func f() -> int = 1\n"), write("n.ail", "module n\nexport pure func f() -> int = \"x\"\n"), write("n.txt", "x")])
+  all([isTrue("passes: ${nth(said, 0)}", endsWith(nth(said, 0), "ailang check passed")), has(nth(said, 1), "ailang check failed"), lacks(nth(said, 2), "check")])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("files by exact text", byText),
+  ("files by line", byLine),
+  ("commands", commands),
+  ("finding", finding),
+  ("saving runs the check", checking)
+], 6, 60))
