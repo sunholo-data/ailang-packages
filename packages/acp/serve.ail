@@ -1,0 +1,171 @@
+module sunholo/acp/serve
+
+-- The connection: reads what the client asks from standard input, and answers on standard output, where nothing else may be
+-- printed. Each turn is a program of yours, so the client is heard while it works, and stopping it is stopping that program.
+import std/io (flush, println)
+import std/json (Json, jo, js, kv)
+import std/list (any, filter, forEachE, map)
+import std/option (Option, Some, None, isSome)
+import std/result (Result, Ok, Err)
+import std/stream (AllSourcesClosed, ProcessExited, SourceText, StreamEvent, StreamSource, asyncExecProcessLines, asyncReadStdinLines, cancelProcessSource, selectEventsFold)
+import ./message (Asked, Broke, Cancel, Close, Create, Ending, Ignored, Initialize, Prompt, Reopen, Request, Stopped, Update, Wish, Wrong, answer, ended, noSession, notNow, read, refuse, update, welcome)
+
+export type About = { name: string, title: string, version: string }
+
+-- What your harness does.
+--   create: makes a session and gives its id.
+--   reopen: finds one by its id, and gives what was said in it. The id is the client's, so check it before it becomes a path.
+--   turn:   the command for what the person said. It starts in your process's own folder, so go to the session's (`cwd`) in it.
+--   start:  what to remember between the lines of a turn.
+--   hear:   a line that command printed. Gives what to remember next, and what the client is told.
+--   finish: the command has ended, with this code.
+--   close:  the client is done with the session.
+export type Harness[m, e] = {
+  create: Wish -> Result[string, string] ! {e},
+  reopen: (string, Wish) -> Result[[Update], string] ! {e},
+  turn: (string, Wish, string) -> { command: string, args: [string] },
+  start: Wish -> m,
+  hear: (m, string) -> (m, [Update]),
+  finish: (m, int) -> ([Update], Ending),
+  close: string -> () ! {e}
+}
+
+type Turn[m] = { session: string, id: Json, source: StreamSource, name: string, mind: m }
+
+type Open = { id: string, wish: Wish }
+
+-- `ready`: the client has said hello. `n` numbers the turns.
+type State[m] = { ready: bool, open: [Open], turns: [Turn[m]], n: int }
+
+func say(line: string) -> () ! {IO} {
+  println(line)
+  flush()
+}
+
+func tell(session: string, us: [Update]) -> () ! {IO} = forEachE(\u. say(update(session, u)), us)
+
+pure func isOpen(s: State[m], id: string) -> bool = any(\o. o.id == id, s.open)
+
+pure func shut(s: State[m], id: string) -> State[m] = { s | open: filter(\o. o.id != id, s.open) }
+
+pure func opened(s: State[m], id: string, w: Wish) -> State[m] { let s2 = shut(s, id)
+  { s2 | open: { id: id, wish: w } :: s2.open } }
+
+pure func without(s: State[m], name: string) -> State[m] = { s | turns: filter(\t. t.name != name, s.turns) }
+
+pure func turnOf(s: State[m], session: string) -> Option[Turn[m]] = match filter(\t. t.session == session, s.turns) { t :: _ => Some(t), [] => None }
+
+-- Ends a session's turn, if one runs. The client gets the answer it still waits for.
+func stop(s: State[m], session: string) -> State[m] ! {IO, Stream, Process} = match turnOf(s, session) {
+  None => s,
+  Some(t) => {
+    let _ = cancelProcessSource(t.source)
+    say(ended(t.id, Stopped))
+    without(s, t.name)
+  }
+}
+
+func asked[m, e](h: Harness[m, e], a: About, s: State[m], id: Json, r: Request) -> State[m] ! {IO, Stream, Process, e} = match r {
+  Initialize => {
+    say(answer(id, welcome(a.name, a.title, a.version)))
+    { s | ready: true }
+  },
+  Cancel(session) => stop(s, session),
+  _ => if not s.ready then {
+    say(refuse(id, notNow(), "initialize comes first"))
+    s
+  } else match r {
+    Create(w) => match h.create(w) {
+      Err(why) => {
+        say(ended(id, Broke(why)))
+        s
+      },
+      Ok(session) => {
+        say(answer(id, jo([kv("sessionId", js(session))])))
+        opened(s, session, w)
+      }
+    },
+    Reopen(o) => if isSome(turnOf(s, o.id)) then {
+      say(refuse(id, notNow(), "a turn is running in this session"))
+      s
+    } else match h.reopen(o.id, o.wish) {
+      Err(why) => {
+        say(refuse(id, noSession(), why))
+        s
+      },
+      Ok(before) => {
+        if o.tell then tell(o.id, before) else ()
+        say(answer(id, jo([])))
+        opened(s, o.id, o.wish)
+      }
+    },
+    Prompt(p) => match (filter(\o. o.id == p.id, s.open), turnOf(s, p.id)) {
+      ([], _) => {
+        say(refuse(id, noSession(), "there is no session ${p.id}"))
+        s
+      },
+      (_, Some(_)) => {
+        say(refuse(id, notNow(), "a turn is running in this session"))
+        s
+      },
+      (o :: _, None) => {
+        let c = h.turn(p.id, o.wish, p.text)
+        let name = "turn-${show(s.n)}"
+        { s | n: s.n + 1, turns: { session: p.id, id: id, source: asyncExecProcessLines(c.command, c.args, name, 1), name: name, mind: h.start(o.wish) } :: s.turns }
+      }
+    },
+    Close(session) => if not isOpen(s, session) then {
+      say(refuse(id, noSession(), "there is no session ${session}"))
+      s
+    } else {
+      let s2 = stop(s, session)
+      h.close(session)
+      say(answer(id, jo([])))
+      shut(s2, session)
+    },
+    _ => s
+  }
+}
+
+-- False ends this round of listening, which is needed when there is another program to listen to, or one less.
+func hear[m, e](h: Harness[m, e], a: About, s: State[m], ev: StreamEvent) -> (State[m], bool) ! {IO, Stream, Process, e} = match ev {
+  SourceText("client", line) => match read(line) {
+    Ignored => (s, true),
+    Wrong(w) => {
+      say(refuse(w.id, w.code, w.why))
+      (s, true)
+    },
+    Asked(q) => {
+      let s2 = asked(h, a, s, q.id, q.request)
+      (s2, map(\t. t.name, s.turns) == map(\t. t.name, s2.turns))
+    }
+  },
+  SourceText(name, line) => match filter(\t. t.name == name, s.turns) {
+    t :: _ => {
+      let (mind, us) = h.hear(t.mind, line)
+      tell(t.session, us)
+      ({ s | turns: map(\o. if o.name == name then { o | mind: mind } else o, s.turns) }, true)
+    },
+    [] => (s, true)
+  },
+  ProcessExited(name, code) => match filter(\t. t.name == name, s.turns) {
+    t :: _ => {
+      let (us, how) = h.finish(t.mind, code)
+      tell(t.session, us)
+      say(ended(t.id, how))
+      (without(s, name), false)
+    },
+    [] => (s, true)
+  },
+  _ => (s, true)
+}
+
+-- 0 is the limit your program was started with. A wait that reaches it begins again, as an editor may be open for days.
+func listen[m, e](h: Harness[m, e], a: About, client: StreamSource, s: State[m]) -> () ! {IO, Stream, Process, e} =
+  match selectEventsFold(client :: map(\t. t.source, s.turns), { idleTimeoutMs: 0, maxDurationMs: 0 }, s, \now ev. hear(h, a, now, ev)) {
+    (s2, AllSourcesClosed) => forEachE(\o. h.close(o.id), s2.open),
+    (s2, _) => listen(h, a, client, s2)
+  }
+
+-- Returns when the client has gone and the turns it started have ended.
+export func serve[m, e](a: About, h: Harness[m, e]) -> () ! {IO, Stream, Process, e} = listen(h, a, asyncReadStdinLines("client", 1), { ready: false, open: [], turns: [], n: 1 })
