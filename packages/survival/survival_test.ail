@@ -1,9 +1,11 @@
 module sunholo/survival/survival_test
 
-import std/array (fromList, get, length)
-import std/math (absFloat, exp)
+import std/array (fromList, get, length, make)
+import std/math (absFloat, exp, intToFloat)
 import std/option (None, Some)
-import ./survival (SurvObs, clampUnit, coxPh1d, kaplanMeier, kaplanMeierWith, logRankTest)
+import std/list (all, map, range, zip)
+import pkg/sunholo/ndarray/matrix (Matrix)
+import ./survival (Breslow, CoxModel, Efron, SurvObs, clampUnit, coxPh, coxPh1d, kaplanMeier, kaplanMeierWith, logRankTest, medianInterval, survivalAt)
 
 pure func near(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
 
@@ -156,4 +158,99 @@ pure func coxShiftCheck(shift: float) -> bool {
     Some(r) => r.converged && near(r.beta, 1.3816517380779674, 1.0e-8) && near(r.hazardRatio, exp(r.beta), 1.0e-12),
     None => false
   }
+}
+
+pure func seven() -> Array[SurvObs] = fromList([
+  { time: 2.0, event: true }, { time: 3.0, event: false }, { time: 5.0, event: true }, { time: 5.0, event: true },
+  { time: 7.0, event: false }, { time: 9.0, event: true }, { time: 12.0, event: true }
+])
+
+test "survivalAt reads the step at or before a time" {
+  let at = \t. match kaplanMeier(seven()) {
+    Some(km) => match survivalAt(km, t) { Some(e) => e.survival, None => -1.0 },
+    None => -2.0
+  }
+  -- By hand: 6/7, then times 3/5, then times 1/2, then 0
+  at(0.0) == 1.0 && at(1.999) == 1.0 && near(at(2.0), 6.0 / 7.0, 1.0e-15) && near(at(4.9), 6.0 / 7.0, 1.0e-15)
+  && near(at(5.0), 18.0 / 35.0, 1.0e-15) && near(at(9.5), 9.0 / 35.0, 1.0e-15) && at(12.0) == 0.0 && at(99.0) == 0.0
+  && at(-1.0) == -1.0 && at(0.0 / 0.0) == -1.0
+}
+
+test "medianInterval takes the first time each limit reaches one half" {
+  -- Limits from the test above. Lower: 0.33 on day 2. Upper: 0.98, 0.81, 0.66, then 0 on day 12
+  assert match kaplanMeier(seven()) { Some(km) => medianInterval(km) == (Some(2.0), Some(12.0)), None => false }
+  let oneDeathAmong = \n. fromList(map(\i. { time: 1.0, event: i == 0 }, range(0, n)))
+  -- By hand, for 10: exp(-exp(log(0.10536) + 1.96 * 1.0005)) = 0.473, already below one half
+  assert match kaplanMeier(oneDeathAmong(10)) { Some(km) => medianInterval(km) == (Some(1.0), None), None => false }
+  -- For 40: exp(-exp(log(0.025318) + 1.96 * 1.0000)) = 0.836
+  assert match kaplanMeier(oneDeathAmong(40)) { Some(km) => medianInterval(km) == (None, None), None => false }
+}
+
+-- Twelve made-up people with tied deaths on days 8, 12, 20; a 0/1 covariate and an age.
+pure func twelve() -> Array[SurvObs] = fromList(map(\(t, e). { time: t, event: e == 1 },
+  zip([5.0, 8.0, 8.0, 12.0, 12.0, 12.0, 15.0, 20.0, 20.0, 26.0, 30.0, 30.0], [1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 0])))
+
+pure func twelveX() -> Matrix = { rows: 12, cols: 2, data: fromList([
+  1.0, 62.0, 1.0, 55.0, 0.0, 71.0, 1.0, 48.0, 0.0, 66.0, 1.0, 59.0,
+  0.0, 50.0, 1.0, 45.0, 0.0, 68.0, 0.0, 52.0, 0.0, 41.0, 1.0, 57.0
+]) }
+
+pure func closeAll(xs: Array[float], want: [float], tol: float) -> bool =
+  length(xs) == length(fromList(want)) && all(\(i, w). near(get(xs, i), w, tol), zip(range(0, length(xs)), want))
+
+test "coxPh with Efron ties agrees with statsmodels 0.15.0 and lifelines 0.30.3" {
+  assert match coxPh(twelve(), twelveX(), Efron) {
+    Some(m) => m.converged
+      && closeAll(m.coefs, [0.5915366569237815, 0.03142596677439641], 1.0e-11)
+      && closeAll(m.stdErrors, [0.6926689981719054, 0.04045299691446559], 1.0e-11)
+      && closeAll(m.pValues, [0.39310712318120755, 0.43724645484546787], 1.0e-11)
+      && closeAll(m.covariance.data, [0.4797903410284712, 0.005378202029575594, 0.005378202029575625, 0.0016364449593617627], 1.0e-11)
+      && near(m.logLik, -16.325855208816098, 1.0e-12) && near(m.logLikNull, -16.942692057938466, 1.0e-12)
+      && near(m.lrChi2, 1.2336736982447292, 1.0e-11) && near(m.lrPValue, 0.5396487310622312, 1.0e-11),
+    None => false
+  }
+}
+
+test "coxPh with Breslow ties agrees with statsmodels 0.15.0" {
+  assert match coxPh(twelve(), twelveX(), Breslow) {
+    Some(m) => m.converged
+      && closeAll(m.coefs, [0.5560764517642162, 0.029124978248491667], 1.0e-11)
+      && closeAll(m.stdErrors, [0.6951528995769122, 0.04007784271143739], 1.0e-11)
+      && near(m.logLik, -16.851846723078992, 1.0e-12) && near(m.logLikNull, -17.378928824713384, 1.0e-12),
+    None => false
+  }
+}
+
+test "coxPh with one covariate and Breslow ties equals coxPh1d" {
+  let x = fromList(map(\i. get(twelveX().data, 2 * i + 1), range(0, 12)))
+  assert match (coxPh(twelve(), { rows: 12, cols: 1, data: x }, Breslow), coxPh1d(twelve(), x)) {
+    (Some(m), Some(r)) => near(get(m.coefs, 0), r.beta, 1.0e-11) && near(get(m.stdErrors, 0), r.se, 1.0e-11) && near(get(m.hazardRatios, 0), r.hazardRatio, 1.0e-11),
+    _ => false
+  }
+}
+
+test "coxPh does not depend on the units of a covariate" {
+  let scaled = \c. { rows: 12, cols: 2, data: fromList(map(\i. get(twelveX().data, i) * (if i % 2 == 1 then c else 1.0), range(0, 24))) }
+  let ok = \c. match coxPh(twelve(), scaled(c), Efron) {
+    Some(m) => m.converged && near(get(m.coefs, 0), 0.5915366569237815, 1.0e-10) && near(get(m.coefs, 1) * c, 0.03142596677439641, 1.0e-10),
+    None => false
+  }
+  ok(1.0e6) && ok(1.0e-6) && ok(-1.0)
+}
+
+test "coxPh does not claim an estimate that does not exist" {
+  -- Everyone with x = 1 dies before anyone with x = 0: the hazard ratio is infinite
+  let obs = fromList(map(\i. { time: 1.0 + intToFloat(i), event: true }, range(0, 8)))
+  let x = { rows: 8, cols: 1, data: fromList([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]) }
+  assert match coxPh(obs, x, Efron) { Some(m) => !m.converged, None => true }
+}
+
+test "coxPh refuses unusable input" {
+  let none = \obs x. match coxPh(obs, x, Efron) { None => true, Some(_) => false }
+  let obs = twelve()
+  -- A wrong length, a constant column, a column that repeats another, no events, NaN
+  none(obs, { rows: 11, cols: 2, data: make(22, 1.0) }) && none(obs, { rows: 12, cols: 1, data: make(12, 3.3) })
+  && none(obs, { rows: 12, cols: 2, data: fromList(map(\i. intToFloat(i / 2) * (if i % 2 == 0 then 1.0 else 3.0), range(0, 24))) })
+  && none(fromList(map(\i. { time: intToFloat(i), event: false }, range(0, 12))), twelveX())
+  && none(obs, { rows: 12, cols: 1, data: fromList(map(\i. if i == 3 then 0.0 / 0.0 else intToFloat(i), range(0, 12))) })
 }
