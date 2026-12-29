@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+- From `harness_starter` 0.20.2: a new harness no longer needs an override for `a2ui`.
+
 ## 0.6.1
 
 - From `harness_starter` 0.20.1: `mcp_servers` 0.7.0.

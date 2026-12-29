@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.2
+
+- Uses `web_pages` 0.1.1, so it no longer needs an override for `a2ui`.
+
 ## 0.20.1
 
 - Uses `mcp_servers` 0.7.0. Nothing changes in what the harness does.
