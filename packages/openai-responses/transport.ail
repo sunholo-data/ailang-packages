@@ -1,0 +1,68 @@
+module sunholo/openai_responses/transport
+
+-- Streaming call to OpenAI's Responses API over std/ai/transport (! {AI}).
+-- Requires zero Env, Stream, or SharedMem capabilities: the Go host resolves
+-- credentials, enforces origin/path confinement, charges 1 AI budget unit,
+-- supports --ai-stub-fixtures replay, forwards over --ai-host, and records
+-- normalized usage on the active OTLP span.
+import std/ai (AIError)
+import std/ai/transport (AIUsageSummary, SseFrame, SseEvent, SseLine, FoldStep, Continue, Stop, postSseFold, reportUsage)
+import std/json (decode, getString)
+import std/option (Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (startsWith, substring, trim, length)
+import ./client (Request)
+import ./wire (Finished, Trouble, Piece, request, finished, isLast, pieceOf)
+
+pure func payloadOf(frame: SseFrame) -> string = match frame {
+  SseEvent(ev) => ev.data,
+  SseLine(line) => {
+    let t = trim(line)
+    if startsWith(t, "data:") then trim(substring(t, 5, length(t))) else t
+  }
+}
+
+func onFrame[e](hear: Piece -> () ! {e}, last: string, frame: SseFrame) -> Result[FoldStep[string], AIError] ! {e} {
+  let data = payloadOf(frame)
+  if data == "" then Ok(Continue(last))
+  else match decode(data) {
+    Err(_) => Ok(Continue(last)),
+    Ok(j) =>
+      if isLast(getOrElse(getString(j, "type"), "")) then Ok(Stop(data))
+      else {
+        match pieceOf(j) { Some(p) => hear(p), None => () }
+        Ok(Continue(last))
+      }
+  }
+}
+
+pure func usageOf(model: string, f: Finished) -> AIUsageSummary = {
+  model: model,
+  input_tokens: f.tokensIn,
+  output_tokens: f.tokensOut,
+  reasoning_tokens: f.thinking,
+  cache_read_input_tokens: f.cached,
+  cache_creation_input_tokens: 0,
+  finish_reason: f.finish
+}
+
+-- `hear` gets the reply in pieces as it is written; the result has all of it.
+-- Pass `route = ""` for the primary --ai handler or a configured route name.
+-- Charges 1 AI budget unit via postSseFold; reports usage (0 units) on success.
+export func ask[e](route: string, r: Request, hear: Piece -> () ! {e}) -> Result[Finished, Trouble] ! {AI, e}
+ensures { match result { Ok(r2) => r2.finish != "", Err(t) => t.why != "" } }
+{
+  let body = request(r.model, r.effort, r.cacheKey, r.messages, r.native, r.tools)
+  match postSseFold(route, "/responses", body, [], "", \last frame. onFrame(hear, last, frame)) {
+    Err(err) => Err({ why: err.message, retryable: err.retryable }),
+    Ok(got) =>
+      if got == "" then Err({ why: "openai: the reply stopped early", retryable: true })
+      else match finished(got) {
+        Err(t) => Err(t),
+        Ok(f) => {
+          reportUsage(usageOf(r.model, f))
+          Ok(f)
+        }
+      }
+  }
+}
