@@ -1,0 +1,75 @@
+module sunholo/permissions/rule
+
+-- Which of a model's actions need the person's word. What the harness holds to limits by itself goes ahead: files in the project's
+-- folder, and AILANG tools with agreed effects. What nothing holds is asked about: shell commands, and changes elsewhere. Pure.
+import std/json (decode, encode, getString, jo, js, kv)
+import std/list (any)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains, startsWith, toLower, trim)
+
+-- `Free` stays within limits. `Changes` a file, by its real path (place.ail). `Runs` a shell command. `Uses` a tool of someone else, with this input.
+export type Deed = Free | Changes(string) | Runs(string) | Uses(string, string)
+
+-- `inside` is the project's folder. `guarded` are folders to ask about even in there: the harness's own, and `.git`, whose hooks run
+-- as commands. All are real paths. `granted` is what the person has allowed for good.
+export type Rules = { inside: string, guarded: [string], granted: [string] }
+
+-- `what` is for the person. `grant` is what "always" would allow, and `scope` says that in words.
+export type Question = { what: string, grant: string, scope: string }
+
+export type Answer = Once | Always | No(string) deriving (Eq)
+
+pure func within(path: string, folder: string) -> bool = folder != "" && (path == folder || folder == "/" || startsWith(path, "${folder}/"))
+
+-- macOS doesn't tell .git from .GIT.
+pure func guards(path: string, folder: string) -> bool = within(toLower(path), toLower(folder))
+
+-- `None` when it may go ahead.
+export pure func question(r: Rules, d: Deed) -> Option[Question] ! {}
+ensures { match result { Some(q) => q.what != "" && q.grant != "", None => true } }
+tests [
+  (({ inside: "/w", guarded: ["/w/.git"], granted: [] }, Free), None), (({ inside: "/w", guarded: ["/w/.git"], granted: [] }, Changes("/w/a/b.txt")), None),
+  (({ inside: "/w", guarded: [], granted: [] }, Changes("/work/a")), Some({ what: "Change /work/a, outside the project's folder?", grant: "change /work/a", scope: "this file" })),
+  (({ inside: "/w", guarded: ["/w/.git"], granted: [] }, Changes("/w/.GIT/hooks/x")), Some({ what: "Change /w/.GIT/hooks/x, a protected file?", grant: "change /w/.GIT/hooks/x", scope: "this file" })),
+  (({ inside: "/w", guarded: [], granted: ["run ls"] }, Runs("ls")), None), (({ inside: "/w", guarded: [], granted: ["run ls"] }, Runs("ls; rm x")), Some({ what: "Run this command?\nls; rm x", grant: "run ls; rm x", scope: "exactly this command" })),
+  (({ inside: "/w", guarded: [], granted: ["use a"] }, Uses("a", "{}")), None), (({ inside: "/w", guarded: [], granted: ["use a"] }, Uses("b", "{}")), Some({ what: "Use the tool b?\n{}", grant: "use b", scope: "the tool b" })), (({ inside: "", guarded: [], granted: [] }, Changes("")), Some({ what: "Change a file whose place can't be told?", grant: "change ", scope: "this file" }))
+] {
+  let q = match d {
+    Free => None,
+    Changes(path) =>
+      if path == "" then Some({ what: "Change a file whose place can't be told?", grant: "change ", scope: "this file" })
+      else if any(\g. guards(path, g), r.guarded) then Some({ what: "Change ${path}, a protected file?", grant: "change ${path}", scope: "this file" })
+      else if within(path, r.inside) then None
+      else Some({ what: "Change ${path}, outside the project's folder?", grant: "change ${path}", scope: "this file" }),
+    Runs(command) => Some({ what: "Run this command?\n${command}", grant: "run ${command}", scope: "exactly this command" }),
+    Uses(tool, input) => Some({ what: "Use the tool ${tool}?\n${input}", grant: "use ${tool}", scope: "the tool ${tool}" })
+  }
+  match q { Some(x) => if any(\g. g == x.grant, r.granted) && x.grant != "change " then None else q, None => None }
+}
+
+-- What the person typed. Anything but a yes is a no, and more than a no is a reason that the model hears.
+export pure func answer(typed: string) -> Answer ! {}
+tests [("y", Once), (" Yes ", Once), ("a", Always), ("always", Always), ("n", No("")), ("", No("")), ("yes but use npm", No("yes but use npm")), ("Use npm", No("Use npm"))] {
+  let said = trim(typed)
+  let t = toLower(said)
+  if t == "y" || t == "yes" then Once else if t == "a" || t == "always" then Always else if t == "" || t == "n" || t == "no" then No("") else No(said)
+}
+
+-- The result of a call that was refused.
+export pure func refusal(why: string) -> string ! {}
+ensures { startsWith(result, "error:") }
+tests [("", "error: the person said no. Don't try the same another way; ask what they want."), ("Use npm", "error: the person said no: Use npm")] {
+  if why == "" then "error: the person said no. Don't try the same another way; ask what they want." else "error: the person said no: ${why}"
+}
+
+export pure func written(a: Answer) -> string ! {} = encode(jo(match a { Once => [kv("answer", js("once"))], Always => [kv("answer", js("always"))], No(why) => [kv("answer", js("no")), kv("why", js(why))] }))
+
+-- What can't be read is a no.
+export pure func readAnswer(text: string) -> Answer ! {}
+tests [("{\"answer\":\"once\"}", Once), ("{\"answer\":\"always\"}", Always), ("{\"answer\":\"no\",\"why\":\"x\"}", No("x")), ("", No("")), ("once", No("")), ("{\"answer\":1}", No(""))] {
+  match decode(text) {
+    Ok(j) => match getString(j, "answer") { Some("once") => Once, Some("always") => Always, _ => No(getOrElse(getString(j, "why"), "")) },
+    Err(_) => No("")
+  }
+}

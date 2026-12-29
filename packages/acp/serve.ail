@@ -4,11 +4,11 @@ module sunholo/acp/serve
 -- printed. Each turn is a program of yours, so the client is heard while it works, and stopping it is stopping that program.
 import std/io (flush, println)
 import std/json (Json, jo, js, kv)
-import std/list (any, filter, forEachE, map)
+import std/list (any, filter, flatMap, forEachE, map)
 import std/option (Option, Some, None, isSome)
 import std/result (Result, Ok, Err)
 import std/stream (AllSourcesClosed, ProcessExited, SourceText, StreamEvent, StreamSource, asyncExecProcessLines, asyncReadStdinLines, cancelProcessSource, selectEventsFold)
-import ./message (Asked, Broke, Cancel, Close, Create, Ending, Ignored, Initialize, Prompt, Reopen, Request, Stopped, Update, Wish, Wrong, answer, ended, noSession, notNow, read, refuse, update, welcome)
+import ./message (Asked, Choice, Chose, Permission, asking, Broke, Cancel, Close, Create, Ending, Ignored, Initialize, Prompt, Reopen, Request, Stopped, Update, Wish, Wrong, answer, ended, noSession, notNow, read, refuse, update, welcome)
 
 export type About = { name: string, title: string, version: string }
 
@@ -19,6 +19,7 @@ export type About = { name: string, title: string, version: string }
 --   start:  what to remember between the lines of a turn.
 --   hear:   a line that command printed. Gives what to remember next, and what the client is told.
 --   finish: the command has ended, with this code.
+--   chose:  the answer to a `Permission` that `hear` gave: the session, your name for the question, and what the person chose.
 --   close:  the client is done with the session.
 export type Harness[m, e] = {
   create: Wish -> Result[string, string] ! {e},
@@ -27,10 +28,12 @@ export type Harness[m, e] = {
   start: Wish -> m,
   hear: (m, string) -> (m, [Update]),
   finish: (m, int) -> ([Update], Ending),
+  chose: (string, string, Choice) -> () ! {e},
   close: string -> () ! {e}
 }
 
-type Turn[m] = { session: string, id: Json, source: StreamSource, name: string, mind: m }
+-- `asked` are the names of the questions that wait for the person.
+type Turn[m] = { session: string, id: Json, source: StreamSource, name: string, mind: m, asked: [string] }
 
 type Open = { id: string, wish: Wish }
 
@@ -111,7 +114,7 @@ func asked[m, e](h: Harness[m, e], a: About, s: State[m], id: Json, r: Request) 
       (o :: _, None) => {
         let c = h.turn(p.id, o.wish, p.text)
         let name = "turn-${show(s.n)}"
-        { s | n: s.n + 1, turns: { session: p.id, id: id, source: asyncExecProcessLines(c.command, c.args, name, 1), name: name, mind: h.start(o.wish) } :: s.turns }
+        { s | n: s.n + 1, turns: { session: p.id, id: id, source: asyncExecProcessLines(c.command, c.args, name, 1), name: name, mind: h.start(o.wish), asked: [] } :: s.turns }
       }
     },
     Close(session) => if not isOpen(s, session) then {
@@ -127,6 +130,17 @@ func asked[m, e](h: Harness[m, e], a: About, s: State[m], id: Json, r: Request) 
   }
 }
 
+pure func question(u: Update) -> [string] = match u { Permission(p) => [p.id], _ => [] }
+
+-- Only a question that is still open can be answered, and only once.
+func chosen[m, e](h: Harness[m, e], s: State[m], id: string, c: Choice) -> State[m] ! {e} = match flatMap(\t. map(\q. (t, q), filter(\q. asking(t.session, q) == id, t.asked)), s.turns) {
+  [] => s,
+  (t, q) :: _ => {
+    h.chose(t.session, q, c)
+    { s | turns: map(\o. if o.name == t.name then { o | asked: filter(\a. a != q, o.asked) } else o, s.turns) }
+  }
+}
+
 -- False ends this round of listening, which is needed when there is another program to listen to, or one less.
 func hear[m, e](h: Harness[m, e], a: About, s: State[m], ev: StreamEvent) -> (State[m], bool) ! {IO, Stream, Process, e} = match ev {
   SourceText("client", line) => match read(line) {
@@ -135,6 +149,7 @@ func hear[m, e](h: Harness[m, e], a: About, s: State[m], ev: StreamEvent) -> (St
       say(refuse(w.id, w.code, w.why))
       (s, true)
     },
+    Chose(c) => (chosen(h, s, c.id, c.choice), true),
     Asked(q) => {
       let s2 = asked(h, a, s, q.id, q.request)
       (s2, map(\t. t.name, s.turns) == map(\t. t.name, s2.turns))
@@ -144,7 +159,7 @@ func hear[m, e](h: Harness[m, e], a: About, s: State[m], ev: StreamEvent) -> (St
     t :: _ => {
       let (mind, us) = h.hear(t.mind, line)
       tell(t.session, us)
-      ({ s | turns: map(\o. if o.name == name then { o | mind: mind } else o, s.turns) }, true)
+      ({ s | turns: map(\o. if o.name == name then { o | mind: mind, asked: flatMap(question, us) ++ o.asked } else o, s.turns) }, true)
     },
     [] => (s, true)
   },
