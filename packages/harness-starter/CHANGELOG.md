@@ -8,6 +8,11 @@ they need to work, so keys for AWS, GitHub, a database and so on stay with the h
 - **Breaking:** if your commands need another variable, name it: `HARNESS_KEEP="GH_TOKEN AWS_PROFILE"`. An MCP server's own variables go in the `env` of its settings.
 - Helpers are the same program, so they still get everything, and hold back the same from what they run.
 
+## 0.17.0
+
+- Runs on Gemini too, with `sunholo/gemini_messages`: `-m flash-lite`, or any name that starts with `gemini-`.
+- Gemini on Google Cloud (Vertex AI), with a Google sign-in instead of a key: `-m vertex:gemini-3.5-flash-lite`.
+
 ## 0.16.0
 
 - `/login NAME` signs in to a remote MCP server through the browser, and `/logout NAME` forgets it.

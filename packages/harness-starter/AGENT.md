@@ -22,7 +22,7 @@ A complete coding agent in one file (`sunholo/harness_starter/main`), to copy an
 It saves everything a conversation holds, unencrypted. It has no way to stop a reply and keep the chat open.
 [Oh My AILANG](https://github.com/sunholo-data/ohmyailang) shows one way to do that.
 
-It runs any command the model asks for, without asking. AILANG limits its network access to `api.openai.com` and
-`api.anthropic.com`, but not that of the commands it runs.
+It runs any command the model asks for, without asking. AILANG limits its network access to `api.openai.com`,
+`api.anthropic.com` and `generativelanguage.googleapis.com`, but not that of the commands it runs.
 
 After a change, run `uvx pytest run_test.py`: it plays the model with a script, so it costs nothing.

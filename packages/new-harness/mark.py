@@ -5,7 +5,6 @@ import re
 import sys
 
 HERE = pathlib.Path(__file__).parent
-NET = "⟦web|mcp:, Net⟧"
 
 
 def marked(s):
@@ -30,7 +29,7 @@ def marked(s):
         s = s.replace(old, new)
 
     # Effects
-    s = s.replace(", Net, Rand}", NET + "⟦mcp:, Rand⟧}").replace(", Net}", NET + "}")
+    s = s.replace(", Net, Rand}", ", Net⟦mcp:, Rand⟧}")
     # Imports
     whole("web", "import pkg/sunholo/web_pages/web")
     whole("mcp", "import pkg/sunholo/mcp_servers/config", "import pkg/sunholo/mcp_servers/offer", "import pkg/sunholo/mcp_servers/pool", "import pkg/sunholo/mcp_servers/signin")

@@ -1,0 +1,200 @@
+module sunholo/gemini_messages/wire
+
+-- Gemini's Interactions API: builds the request and reads what comes back. Pure; client does the network.
+import std/ai (Message, ToolCall, ToolSchema)
+import std/json (Json, JObject, JString, decode, encode, asArray, getArray, getString, getInt, getObject, jo, ja, kv, js, jb)
+import std/list (any, map, foldl, filter, filterMap, flatMap, reverse)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (join, trim, length, substring, contains, startsWith)
+
+-- A step as Gemini wrote it, with its signed reasoning. Keep `Finished.native` beside the id of the
+-- step's first tool call and send it back: Gemini wants its reasoning returned unchanged.
+export type Native = { call: string, items: [Json] }
+
+pure func clip(s: string, most: int) -> string = if length(s) <= most then s else "${substring(s, 0, most)} ..."
+
+pure func at(j: Json, key: string) -> Json = getOrElse(getObject(j, key), jo([]))
+
+pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+pure func count(j: Json, key: string) -> int = getOrElse(getInt(j, key), 0)
+
+pure func put(j: Json, key: string, value: Json) -> Json = match j {
+  JObject(fields) => jo(filter(\f. f.key != key, fields) ++ [kv(key, value)]),
+  _ => j
+}
+
+pure func texts(s: string) -> Json = ja([jo([kv("type", js("text")), kv("text", js(s))])])
+
+pure func written(kind: string, s: string) -> [Json] = if trim(s) == "" then [] else [jo([kv("type", js(kind)), kv("content", texts(s))])]
+
+-- Gemini takes only an object back, and arguments can come out as broken JSON.
+pure func inputOf(arguments: string) -> Json {
+  let broken = jo([kv("INVALID_JSON", js(arguments))])
+  if startsWith(trim(arguments), "{") then (match decode(arguments) { Ok(j) => j, Err(_) => broken }) else broken
+}
+
+pure func called(c: ToolCall) -> Json = jo([kv("type", js("function_call")), kv("id", js(c.id)), kv("name", js(c.name)), kv("arguments", inputOf(c.arguments))])
+
+pure func nativeFor(calls: [ToolCall], native: [Native]) -> Option[[Json]] = match calls {
+  [] => None,
+  c :: _ => match filter(\n. n.call == c.id, native) { n :: _ => Some(n.items), [] => None }
+}
+
+pure func toolName(id: string, messages: [Message]) -> string = match filter(\c. c.id == id, flatMap(\m. m.tool_calls, messages)) { c :: _ => c.name, [] => "" }
+
+pure func stepsOf(m: Message, all: [Message], native: [Native]) -> [Json] = match m.role {
+  "system" => [],
+  "tool" => [jo([kv("type", js("function_result")), kv("call_id", js(m.tool_call_id)), kv("name", js(toolName(m.tool_call_id, all))), kv("result", texts(m.content))])],
+  "assistant" => match nativeFor(m.tool_calls, native) { Some(xs) => xs, None => written("model_output", m.content) ++ map(called, m.tool_calls) },
+  _ => written("user_input", m.content)
+}
+
+pure func tool(t: ToolSchema) -> Json = jo([
+  kv("type", js("function")), kv("name", js(t.name)), kv("description", js(t.description)),
+  kv("parameters", match decode(t.parameters) { Ok(p) => p, Err(_) => jo([kv("type", js("object"))]) })
+])
+
+-- `effort` is "" for the model's own default. `live` asks for tool arguments as they are written, which only
+-- Google's v1beta address knows; "validated" is what Google advises with it. Nothing is stored at Google.
+export pure func request(model: string, effort: string, messages: [Message], native: [Native], tools: [ToolSchema], live: bool) -> string ! {}
+ensures { contains(result, "\"stream\":true") && contains(result, "\"store\":false") }
+{
+  let system = join("\n\n", filterMap(\m. if m.role == "system" then Some(m.content) else None, messages))
+  let config = (if effort == "" then [] else [kv("thinking_level", js(effort))])
+    ++ (match (live, tools) { (true, _ :: _) => [kv("stream_function_call_arguments", jb(true)), kv("tool_choice", js("validated"))], _ => [] })
+  encode(jo([kv("model", js(model)), kv("stream", jb(true)), kv("store", jb(false)), kv("input", ja(flatMap(\m. stepsOf(m, messages, native), messages)))]
+    ++ (if trim(system) == "" then [] else [kv("system_instruction", js(system))])
+    ++ (match tools { [] => [], _ => [kv("tools", ja(map(tool, tools)))] })
+    ++ (match config { [] => [], _ => [kv("generation_config", jo(config))] })))
+}
+
+export type Finished = { content: string, calls: [ToolCall], finish: string, native: [Json], tokensIn: int, cached: int, thinking: int, tokensOut: int }
+
+-- What went wrong, and whether trying again could help.
+export type Trouble = { why: string, retryable: bool } deriving (Eq)
+
+export pure func isLast(kind: string) -> bool ! {}
+ensures { result == (kind == "interaction.completed" || kind == "error") }
+= kind == "interaction.completed" || kind == "error"
+
+-- A call the model got wrong can come out right the next time.
+pure func canRetry(code: string) -> bool = any(\c. c == code, ["api_error", "service_unavailable", "deadline_exceeded", "gateway_timeout", "rate_limit_exceeded", "too_many_requests", "aborted", "malformed_function_call", "malformed_tool_call", "unexpected_tool_call"])
+
+-- A refused request: the server's reason, and whether waiting could help. Google's front door wraps the error in a list.
+export pure func refused(status: int, body: string) -> Trouble ! {}
+ensures { result.why != "" }
+tests [
+  ((400, "[{\"error\":{\"code\":400,\"message\":\"API key not valid.\",\"status\":\"INVALID_ARGUMENT\"}}]"), { why: "gemini: HTTP 400: API key not valid.", retryable: false }),
+  ((429, "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}"), { why: "gemini: HTTP 429: slow down", retryable: true }),
+  ((429, "{\"error\":{\"code\":\"quota_exceeded\",\"message\":\"spent\"}}"), { why: "gemini: HTTP 429: spent", retryable: false }),
+  ((501, "{\"error\":{\"message\":\"no\"}}"), { why: "gemini: HTTP 501: no", retryable: false }),
+  ((503, "<html>"), { why: "gemini: HTTP 503: <html>", retryable: true })
+] {
+  let j = match decode(body) { Ok(x) => (match asArray(x) { Some(first :: _) => first, _ => x }), Err(_) => jo([]) }
+  let e = at(j, "error")
+  { why: "gemini: HTTP ${show(status)}: ${getOrElse(getString(e, "message"), clip(body, 300))}", retryable: (status == 0 || status == 408 || status == 429 || status >= 500) && status != 501 && text(e, "code") != "quota_exceeded" }
+}
+
+-- ---- Putting a reply back together from its events ----
+
+-- `parts` and `summary` are newest first.
+type Step = { start: Json, parts: [string], signature: string, summary: [Json] }
+
+-- `steps` is newest first.
+type Reply = { steps: [Step], status: string, counts: Json, trouble: Option[Trouble] }
+
+-- Text that came with the start of a step, before any piece.
+pure func early(start: Json) -> string = join("", map(\c. text(c, "text"), getOrElse(getArray(start, "content"), [])))
+
+pure func opened(start: Json) -> Step = { start: start, parts: [early(start)], signature: text(start, "signature"), summary: reverse(getOrElse(getArray(start, "summary"), [])) }
+
+pure func added(s: Step, delta: Json) -> Step = match text(delta, "type") {
+  "text" => { s | parts: text(delta, "text") :: s.parts },
+  "arguments_delta" => { s | parts: text(delta, "arguments") :: s.parts },
+  "thought_signature" => { s | signature: "${s.signature}${text(delta, "signature")}" },
+  "thought_summary" => { s | summary: at(delta, "content") :: s.summary },
+  _ => s
+}
+
+pure func heard(r: Reply, event: string) -> Reply = match decode(event) {
+  Err(e) => { r | trouble: Some({ why: "gemini: unreadable event: ${e}", retryable: true }) },
+  Ok(j) => match text(j, "event_type") {
+    "step.start" => { r | steps: opened(at(j, "step")) :: r.steps },
+    "step.delta" => match r.steps { s :: rest => { r | steps: added(s, at(j, "delta")) :: rest }, [] => r },
+    "interaction.completed" => { r | status: text(at(j, "interaction"), "status"), counts: at(at(j, "interaction"), "usage") },
+    "error" => {
+      let e = at(j, "error")
+      { r | trouble: Some({ why: "gemini: ${if text(e, "message") == "" then "error ${text(e, "code")}" else text(e, "message")}", retryable: canRetry(text(e, "code")) }) }
+    },
+    _ => r
+  }
+}
+
+pure func kind(s: Step) -> string = text(s.start, "type")
+
+pure func body(s: Step) -> string = join("", reverse(s.parts))
+
+-- Arguments come in pieces, or whole with the start of the step.
+pure func arguments(s: Step) -> string = if trim(body(s)) == "" then encode(at(s.start, "arguments")) else body(s)
+
+pure func callOf(s: Step) -> Option[ToolCall] = if kind(s) == "function_call" then Some({ id: text(s.start, "id"), name: text(s.start, "name"), arguments: arguments(s) }) else None
+
+-- The step as it goes back to Gemini. Anything this package doesn't know in it is kept.
+pure func item(s: Step) -> [Json] = match kind(s) {
+  "model_output" => written("model_output", body(s)),
+  "thought" => {
+    let signed = if s.signature == "" then s.start else put(s.start, "signature", js(s.signature))
+    [match s.summary { [] => signed, _ => put(signed, "summary", ja(reverse(s.summary))) }]
+  },
+  "function_call" => {
+    let whole = put(s.start, "arguments", inputOf(arguments(s)))
+    [if s.signature == "" then whole else put(whole, "signature", js(s.signature))]
+  },
+  _ => [s.start]
+}
+
+-- The whole reply, from the data of all its events in order. Calls in a reply that was cut off may be
+-- incomplete, so they are left out.
+export pure func finished(events: [string]) -> Result[Finished, Trouble] ! {}
+ensures { match result { Ok(f) => f.finish != "", Err(t) => t.why != "" } }
+{
+  let r = foldl(heard, { steps: [], status: "", counts: jo([]), trouble: None }, events)
+  let steps = reverse(r.steps)
+  let calls = filterMap(callOf, steps)
+  let whole = {
+    content: join("", map(body, filter(\s. kind(s) == "model_output", steps))), calls: calls, finish: match calls { [] => "stop", _ => "tool_calls" }, native: flatMap(item, steps),
+    tokensIn: count(r.counts, "total_input_tokens"), cached: count(r.counts, "total_cached_tokens"),
+    thinking: count(r.counts, "total_thought_tokens"), tokensOut: count(r.counts, "total_output_tokens")
+  }
+  match r.trouble {
+    Some(t) => Err(t),
+    None => match r.status {
+      "completed" => Ok(whole),
+      "requires_action" => Ok(whole),
+      "incomplete" => Ok({ whole | finish: "length", calls: [] }),
+      "failed" => Err({ why: "gemini: the reply failed, and Google gave no reason", retryable: true }),
+      "" => Err({ why: "gemini: the reply stopped early", retryable: true }),
+      other => Err({ why: "gemini: stopped for a reason this package does not know: ${other}", retryable: false })
+    }
+  }
+}
+
+-- Part of a reply, as it is written. `at` tells the reply's tool calls apart.
+export type Piece = Text(string) | ToolNamed(int, string) | ToolArguments(int, string) deriving (Eq)
+
+export pure func pieceOf(j: Json) -> Option[Piece] ! {}
+ensures { result == None || getString(j, "event_type") != None }
+= {
+  let n = count(j, "index")
+  let step = at(j, "step")
+  let delta = at(j, "delta")
+  match (text(j, "event_type"), text(step, "type"), text(delta, "type")) {
+    ("step.start", "function_call", _) => Some(ToolNamed(n, text(step, "name"))),
+    ("step.start", "model_output", _) => if early(step) == "" then None else Some(Text(early(step))),
+    ("step.delta", _, "text") => Some(Text(text(delta, "text"))),
+    ("step.delta", _, "arguments_delta") => Some(ToolArguments(n, text(delta, "arguments"))),
+    _ => None
+  }
+}
