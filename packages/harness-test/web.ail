@@ -9,7 +9,7 @@ import std/fs (fileExists, mkdirAll, readFile, writeFile, writeFileBytes)
 import std/json (Json, JNull, decode, encode)
 import std/list (find as findIn, foldlE, length as count, map, mapE, nthOr)
 import std/option (Some, None)
-import std/process (spawnProcess)
+import std/process (exec)
 import std/result (Ok, Err)
 import std/stream (HandlerStopped, StreamSource, ProcessExited, SourceText, asyncExecProcessLines, selectEventsFold)
 import std/string (join, length, split, startsWith, substring, toLower, trim)
@@ -48,7 +48,11 @@ while ztcp -a $listen; do
       if ((size > 0)); then head -c $size <&$c; fi > $1/$n.body
       mkfifo $1/$n.reply
       print $n
-      cat $1/$n.reply >&$c 2>/dev/null
+      # The test writes how long to wait first, how long between parts, and how many there are.
+      if read -r wait pace parts < $1/$n.reply; then
+        sleep $wait
+        { cat $1/$n.top; for ((i = 0; i < parts; i++)); do cat $1/$n.part$i || break; [[ $pace = 0.000 ]] || sleep $pace; done } >&$c 2>/dev/null
+      fi
     fi
   } &
   ztcp -c $c
@@ -88,12 +92,11 @@ pure func seconds(ms: int) -> string tests [(900, "0.900"), (50, "0.050"), (1200
   "${show(ms / 1000)}.${substring(show(1000 + ms % 1000), 1, 4)}"
 }
 
--- The answer goes out by itself, so that other requests are answered meanwhile. Files, because an argument can't hold much.
-func sendOut(at: string, a: Answer) -> () ! {FS, Process} {
+-- The shell at the door sends it, so that other requests are answered meanwhile.
+func sendOut(at: string, a: Answer) -> () ! {FS} {
   writeFile("${at}.top", "HTTP/1.1 ${join("\r\n", a.status :: a.headers ++ ["Connection: close", "", ""])}")
   let n = foldlE(\n part. { writeFileBytes("${at}.part${show(n)}", part); n + 1 }, 0, a.parts)
-  let _ = spawnProcess("sh", ["-c", "exec > \"$1.reply\"; sleep \"$2\"; cat \"$1.top\"; i=0; while [ $i -lt \"$4\" ]; do cat \"$1.part$i\" || exit; i=$((i + 1)); [ \"$3\" = 0.000 ] || sleep \"$3\"; done", "sh", at, seconds(a.delay), seconds(a.pace), show(n)])
-  ()
+  writeFile("${at}.reply", "${seconds(a.delay)} ${seconds(a.pace)} ${show(n)}\n")
 }
 
 -- Runs a command until it ends, and answers what it asks for meanwhile. Gives how it ended, and what the server knows then.
@@ -113,7 +116,7 @@ export func during[s, e](w: Web, state: s, reply: (s, Request) -> (s, Answer) ! 
     _ => ((s, -2), true)
   }
   let ((after, code), why) = selectEventsFold([w.door, program], { idleTimeoutMs: c.ms, maxDurationMs: c.ms }, (state, -2), step)
-  if why == HandlerStopped then () else { let _ = spawnProcess("sh", ["-c", "kill -9 -$(cat \"$1.pid\")", "sh", out]); () }
+  if why == HandlerStopped then () else { let _ = exec("sh", ["-c", "kill -9 -$(cat \"$1.pid\")", "sh", out]); () }
   let said = \f. if fileExists(f) then readFile(f) else ""
   let late = if why == HandlerStopped then "" else "stopped after ${show(c.ms)} ms: ${show(why)}\n"
   ({ code: if late == "" then code else -2, out: said(out), err: "${late}${said("${out}.err")}" }, after)
