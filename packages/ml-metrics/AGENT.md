@@ -12,6 +12,7 @@ Pure ML evaluation metrics over `Array[bool]` and `Array[float]`. Zero external 
 
 - All metrics are total: mismatched lengths, empty arrays, invalid parameters (`beta < 0`, `eps <= 0` or `>= 0.5`, `delta <= 0`), zero denominators, or zero values in `mape`'s `yTrue` return `None`.
 - `rocAuc` and `prAuc` group tied scores into single blocks (matching `scikit-learn`'s `roc_auc_score` and `auc(recall, precision)`).
+- `rocAuc` and `prAuc` return `None` when a score is NaN. The other metrics pass NaN on: `Some(NaN)`.
 - `mape` returns the fractional error `mean(|(y - p) / y|)` in `[0, inf)` (multiply by `100.0` for percent).
 - `mcc` uses float products internally to avoid `int64` overflow on large counts.
 - All numeric loops are tail-recursive over `Array` with `std/array.get`/`length` for bytecode VM and WASM kernel compatibility.

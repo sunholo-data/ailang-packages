@@ -1,0 +1,139 @@
+module sunholo/openai_chat/wire_test
+
+import std/ai (Message)
+import std/json (decode, encode, getArray, getObject, getString, jo, kv, js)
+import std/list (length)
+import std/option (Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains)
+import ./wire (
+  OpenAI, OpenRouter, DeepSeek, OllamaV1,
+  Text, ToolNamed, ToolArguments,
+  emptyStream, defaultPath, request, isDone, pieceOf,
+  foldChunk, finishStream, finishedResponse, parseHermesToolCalls, refused
+)
+
+pure func msg(role: string, content: string) -> Message =
+  { role: role, content: content, tool_calls: [], tool_call_id: "", media: [] }
+
+pure func toolTurn() -> [Message] = [
+  msg("system", "Be brief."),
+  msg("user", "hi"),
+  { msg("assistant", "") | tool_calls: [{ id: "c1", name: "read", arguments: "{}" }] },
+  { msg("tool", "ok") | tool_call_id: "c1" }
+]
+
+test "defaultPath is relative chat completions" {
+  defaultPath(OpenAI) == "/chat/completions"
+    && defaultPath(OpenRouter) == "/chat/completions"
+    && defaultPath(DeepSeek) == "/chat/completions"
+    && defaultPath(OllamaV1) == "/chat/completions"
+}
+
+test "request sets stream, include_usage, and dialect reasoning fields" {
+  let bOpenAI = request("gpt-4o", OpenAI, "off", "", toolTurn(), [], [])
+  let bOR = request("deepseek/r1", OpenRouter, "high", "{\"order\":[\"DeepSeek\"]}", toolTurn(), [], [])
+  let bDS = request("deepseek-chat", DeepSeek, "medium", "", toolTurn(), [], [])
+  contains(bOpenAI, "\"stream\":true")
+    && contains(bOpenAI, "\"include_usage\":true")
+    && contains(bOpenAI, "\"reasoning_effort\":\"none\"")
+    && contains(bOR, "\"reasoning\":{\"effort\":\"high\"}")
+    && contains(bOR, "\"include_reasoning\":true")
+    && contains(bOR, "\"provider\":{\"order\":[\"DeepSeek\"]}")
+    && contains(bDS, "\"reasoning_effort\":\"medium\"")
+}
+
+test "native assistant message replays reasoning_content for DeepSeek" {
+  let kept = [{
+    call: "c1",
+    items: [jo([
+      kv("role", js("assistant")),
+      kv("content", js("")),
+      kv("reasoning_content", js("step 1"))
+    ])]
+  }]
+  let body = request("deepseek-reasoner", DeepSeek, "", "", toolTurn(), kept, [])
+  contains(body, "\"reasoning_content\":\"step 1\"")
+}
+
+test "foldChunk and finishStream assemble text, split tool args, and disjoint usage" {
+  let c1 = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi \"}}]}"
+  let c2 = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}"
+  let c3 = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+  let c4 = "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":6}}}"
+  let (s1, p1) = foldChunk(emptyStream(), c1)
+  let (s2, p2) = foldChunk(s1, c2)
+  let (s3, p3) = foldChunk(s2, c3)
+  let (s4, _) = foldChunk(s3, c4)
+  let (s5, _) = foldChunk(s4, "[DONE]")
+  let piecesOk = p1 == [Text("Hi ")] && p2 == [ToolNamed(0, "read"), ToolArguments(0, "{\"p\":")] && p3 == [ToolArguments(0, "\"a\"}")]
+  match finishStream(s5, OpenAI) {
+    Ok(f) =>
+      piecesOk
+        && isDone(" [DONE] ")
+        && s5.done
+        && f.content == "Hi "
+        && f.finish == "tool_calls"
+        && length(f.calls) == 1
+        && f.tokensIn == 10
+        && f.cached == 4
+        && f.thinking == 6
+        && f.tokensOut == 3,
+    Err(_) => false
+  }
+}
+
+test "OllamaV1 recovers Hermes tool calls from content and reasoning" {
+  let rawContent = "Let me check.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.ail\"}}</tool_call>\n<tool_call>{bad json}</tool_call>"
+  let calls = parseHermesToolCalls(rawContent)
+  let s1 = fst(foldChunk(emptyStream(), "{\"choices\":[{\"delta\":{\"reasoning\":\"plan: <tool_call>{\\\"name\\\":\\\"ls\\\",\\\"arguments\\\":{}}</tool_call>\"},\"finish_reason\":\"stop\"}]}"))
+  let contentOk = match calls {
+    c :: [] => c.id == "hermes_0" && c.name == "read" && contains(c.arguments, "a.ail"),
+    _ => false
+  }
+  let reasonOk = match finishStream(s1, OllamaV1) {
+    Ok(f) => f.finish == "tool_calls" && (match f.calls { c :: [] => c.name == "ls", _ => false }),
+    Err(_) => false
+  }
+  let noRecoverOpenAI = match finishStream(s1, OpenAI) {
+    Ok(f) => f.finish == "stop" && length(f.calls) == 0,
+    Err(_) => false
+  }
+  contentOk && reasonOk && noRecoverOpenAI
+}
+
+pure func fst[a, b](pair: (a, b)) -> a = match pair { (x, _) => x }
+
+test "finishedResponse handles normal reply, refusal, and missing choices" {
+  let okBody = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\",\"reasoning_content\":\"hmm\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":8,\"completion_tokens_details\":{\"reasoning_tokens\":3}}}"
+  let refBody = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"refusal\":\"policy\"},\"finish_reason\":\"content_filter\"}]}"
+  let okPass = match finishedResponse(okBody, DeepSeek) {
+    Ok(f) => f.content == "done" && f.tokensOut == 5 && f.thinking == 3 && contains(encode(headNative(f.native)), "hmm"),
+    Err(_) => false
+  }
+  let refPass = match finishedResponse(refBody, OpenAI) {
+    Ok(_) => false,
+    Err(t) => not t.retryable && contains(t.why, "refused")
+  }
+  let badPass = match finishedResponse("{}", OpenAI) {
+    Ok(_) => false,
+    Err(t) => t.retryable
+  }
+  okPass && refPass && badPass
+}
+
+pure func headNative(xs: [Json]) -> Json = match xs { x :: _ => x, [] => jo([]) }
+
+test "pieceOf reads text and tool deltas" {
+  let t = match decode("{\"choices\":[{\"delta\":{\"content\":\"x\"}}]}") { Ok(j) => pieceOf(j), Err(_) => None }
+  let n = match decode("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"go\"}}]}}]}") { Ok(j) => pieceOf(j), Err(_) => None }
+  let empty = match decode("{\"choices\":[{\"delta\":{}}]}") { Ok(j) => pieceOf(j), Err(_) => None }
+  t == Some(Text("x")) && n == Some(ToolNamed(1, "go")) && empty == None
+}
+
+test "refused classifies retryable vs non-retryable HTTP errors" {
+  not refused(401, "{\"error\":{\"message\":\"bad\"}}").retryable
+    && refused(429, "{\"error\":{\"message\":\"slow\",\"code\":\"rate_limit_exceeded\"}}").retryable
+    && not refused(429, "{\"error\":{\"message\":\"empty\",\"code\":\"insufficient_quota\"}}").retryable
+    && refused(502, "<html>").retryable
+}

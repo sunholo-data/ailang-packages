@@ -15,9 +15,10 @@ Pure TOML 1.0 parser, `std/json` converter, and canonical serializer. Zero exter
 ```ailang
 import pkg/sunholo/toml/types (
   TomlEntry, TomlValue, TomlError,
-  TString, TInt, TFloat, TBool, TArray, TTable,
+  TString, TInt, TFloat, TBool, TDateTime, TArray, TTable,
+  DateTimeKind, OffsetDateTime, LocalDateTime, LocalDate, LocalTime,
   formatError, typeName, tableLookup, getPath,
-  asString, asInt, asFloat, asBool, asArray, asTable
+  asString, asInt, asFloat, asBool, asDateTime, asArray, asTable
 )
 ```
 
@@ -31,7 +32,11 @@ import pkg/sunholo/toml/parser (parse)
 |----------|-----------|-------|
 | `parse` | `(string) -> Result[TomlValue, TomlError]` | Returns root `TTable` or structured `{ line, col, message }` error |
 
-Supports: basic/literal/multiline strings (`\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX`), decimal/hex/oct/bin ints with `_`, floats (`e`/`E`, `inf`, `nan`), booleans, nested arrays with trailing commas, inline tables, `[table]` & `[[array.of.tables]]`, dotted keys, quoted keys, and `#` comments.
+Supports: basic/literal/multiline strings (`\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX`), decimal/hex/oct/bin ints with `_`, floats (`e`/`E`, `inf`, `nan`), booleans, nested arrays with trailing commas, inline tables, `[table]` & `[[array.of.tables]]`, dotted keys, quoted keys, `#` comments, and dates and times.
+
+`TDateTime(kind, text)` keeps a date or time as RFC 3339 text with `T` and `Z` in upper case; the parser has checked it, including the length of the month. Read it with `std/datetime.parseRFC3339` or `parseISODate`. `toJson` writes it as a string. JSON text also loses the difference between `5.0` and `5`: `std/json.encode` writes both as `5`.
+
+`parse` refuses what TOML 1.0 forbids: a table or key defined twice, adding to an inline table or array, leading zeros, misplaced underscores, `.5` and `5.`, integers beyond 64 bits, raw control characters, and code points that are not Unicode characters. `parse` takes a `string`, so bytes that are not UTF-8 have already been replaced by U+FFFD and are not noticed here.
 
 ### `sunholo/toml/format`
 
@@ -67,12 +72,13 @@ This package builds on the work of others, and we are grateful to them. It is no
 | [Python (CPython)](https://github.com/python/cpython) 3.14.5 | general inspiration | One parse function returning a table | Python Software Foundation and contributors | [PSF-2.0](https://github.com/python/cpython/blob/v3.14.5/LICENSE) |
 | [Tomli](https://github.com/hukkin/tomli) 2.5.0 | general inspiration | One parse function returning a table | Taneli Hukkinen | [MIT](https://github.com/hukkin/tomli/blob/2.5.0/LICENSE) |
 | [Tomli-W](https://github.com/hukkin/tomli-w) 1.2.0 | general inspiration | A companion writer | Taneli Hukkinen | [MIT](https://github.com/hukkin/tomli-w/blob/1.2.0/LICENSE) |
+| [toml-test](https://github.com/toml-lang/toml-test) | answers checked against | valid and invalid documents for TOML 1.0; none copied | Andrew Gallant, Martin Tournoij and others | [MIT](https://github.com/toml-lang/toml-test/blob/master/COPYING) |
 
 Publications and standards:
 
 - Preston-Werner, T., Gedam, P., et al. (2021). TOML v1.0.0. <https://toml.io/en/v1.0.0> — Language specification.
 
-Expected values in the tests: written by hand, using examples from the TOML specification and README; `tomllib` was not run.
+Expected values in the tests: written by hand, using examples from the TOML specification and README. Version 0.2.0 was also run on the toml-test 1.0 documents, which are not part of the package.
 
 AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 

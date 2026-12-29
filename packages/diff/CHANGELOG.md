@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- `unifiedDiff` output can be given to `patch` and `git apply`. Before, a text ending in a newline was given an extra empty last line, and both programs refused the patch.
+- Its text changed: it ends in a newline, a last line without a newline is followed by `\ No newline at end of file`, an empty range names the line before it (`@@ -5,0 +6,1 @@`), and a hunk at the end no longer shows more context than asked for.
+- `diffLines`, `diffList`, `diffTokens`, `diffStats` and `applyOps` are unchanged.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

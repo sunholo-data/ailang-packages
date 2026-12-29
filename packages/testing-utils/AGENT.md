@@ -7,22 +7,32 @@ Pure test assertion helpers (`[effects] max = []`) returning `Result[string, str
 ```ailang
 import pkg/sunholo/testing_utils/assertions (
   assertEqual, assertEqualInt, assertContains, assertOk, assertErr,
-  assertTrue, assertApprox, assertApproxWith, assertListEq,
+  passed, assertTrue, assertApprox, assertApproxWith, assertListEq,
   assertDiff, normalizeLineEndings, assertGolden, assertGoldenExact
 )
 
-assertEqual("hello", actual, "greeting field")
-assertEqualInt(42, computed, "answer")
-assertApprox(3.14159265, computed, 1.0e-9, 1.0e-12)
-assertListEq([1, 2, 3], actualList, "sorted values")
-assertDiff(expectedText, actualText, "rendered output")
-assertGolden(fixtureText, actualOutput, "golden snapshot")
+test "greeting" {
+  passed(assertEqual("hello", greet(), "greeting field")) &&
+  passed(assertListEq([1, 2, 3], sorted(), "sorted values")) &&
+  passed(assertApprox(3.14159265, computed(), 1.0e-9, 1.0e-12)) &&
+  passed(assertGolden(fixtureText, render(), "golden snapshot"))
+}
 ```
+
+A `test` block needs a `bool` and the assertions return a `Result`, so wrap each one in `passed`. The first failure stops the test and `ailang test` prints its message:
+
+```
+✗ greeting
+    evaluation error: RT010: unreachable code reached: FAIL: greeting field — expected hello but got helo
+```
+
+`std/result.isOk` also gives a `bool`, but the message is lost.
 
 ## Exported functions (`sunholo/testing_utils/assertions`)
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `passed` | `(Result[string, string]) -> bool` | For a `test` block: `true`, or stops with the message |
 | `assertEqual` | `(string, string, string) -> Result[string, string]` | String equality |
 | `assertEqualInt` | `(int, int, string) -> Result[string, string]` | Integer equality |
 | `assertContains` | `(string, string, string) -> Result[string, string]` | Substring check |

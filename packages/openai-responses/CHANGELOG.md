@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Added `sunholo/openai_responses/transport` (`ask(route, request, hear) -> Result[Finished, Trouble] ! {AI, e}`)
+  over `std/ai/transport` — requires zero `Env`, `Stream`, or `SharedMem` capabilities in confined episodes
+  and reports normalized usage via `reportUsage`. Existing `client.ask` is unchanged.
+
 ## 0.2.0
 
 Needs AILANG 1.7.0, for its event loop that carries state.
