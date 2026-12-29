@@ -70,7 +70,8 @@ match execute(req) {
 | `isClientError` | `int -> bool` | True for 400..499 |
 | `isServerError` | `int -> bool` | True for 500..599 |
 | `isRetryable` | `int -> bool` | True for 408, 429, and 5xx |
-| `isRetryableError` | `HttpError -> bool` | True for `HttpNetwork` or retryable `HttpStatus` |
+| `isRetryableError` | `HttpError -> bool` | True for a retryable `HttpStatus` and for `HttpNetwork`, unless `isRefused` |
+| `isRefused` | `string -> bool` | True when the message of `HttpNetwork` says that `std/net` refused the request (blocked address, host, scheme or header, bad URL, answer too large) |
 | `formatHttpError` | `HttpError -> string` | Human-readable error message |
 | `requireOk` | `HttpResponse -> Result[string, string]` | Check `resp.ok`, return body or string error |
 | `requireOkTyped` | `HttpResponse -> Result[string, HttpError]` | Check 2xx, return body or `HttpStatus` |

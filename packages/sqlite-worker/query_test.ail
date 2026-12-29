@@ -1,18 +1,18 @@
 -- Offline pure unit tests for sunholo/sqlite_worker/query.
 module sunholo/sqlite_worker/query_test
 
-import std/list (length as listLength)
+import std/list (contains as listContains, length as listLength)
 import std/option (Some, None)
 import std/result (Ok, Err)
-import std/string (contains, length)
+import std/string (contains, fromCharCode, length)
 import pkg/sunholo/sql_builder/sql (
-  Col, Eq, Param, PInt, PText, PNull, PBool,
+  Col, Eq, Param, PInt, PText, PNull, PBool, PFloat,
   selectFrom, columns, whereExpr, insertInto, updateTable, updateWhere, deleteFrom, deleteWhere
 )
 import pkg/sunholo/worker_rpc/protocol (encodeRequest, decodeRequest)
 import ./query (
   CNull, CBool, CInt, CFloat, CText, InvalidConfig, SqlErr, DecodeErr,
-  defaultConfig, readonlyConfig, buildArgs, inlineParams,
+  defaultConfig, readonlyConfig, buildArgs, stdinScript, inlineParams,
   buildSelectScript, buildInsertScript, buildUpdateScript, buildDeleteScript,
   wrapTransaction, encodeQueryRpc, decodeJsonRows, decodeRpcRows,
   rowGet, cellAsString, cellAsInt, cellAsFloat, cellAsBool, formatSqliteError
@@ -53,10 +53,11 @@ test "insert, update, delete, and transaction builders produce valid scripts" {
 }
 
 test "buildArgs includes json mode, timeout, and readonly flags properly" {
-  let roArgs = buildArgs(readonlyConfig("/tmp/app.db"), "SELECT 1;") in
-  let rwArgs = buildArgs(defaultConfig(":memory:"), "SELECT 1;") in
+  let roArgs = buildArgs(readonlyConfig("/tmp/app.db")) in
+  let rwArgs = buildArgs(defaultConfig(":memory:")) in
   listLength(roArgs) == 6 &&
-  listLength(rwArgs) == 5
+  listLength(rwArgs) == 5 &&
+  listContains(roArgs, "-bail") && listContains(roArgs, "-readonly")
 }
 
 test "decodeJsonRows and typed cell accessors handle all JSON types" {
@@ -95,4 +96,21 @@ test "encodeQueryRpc and decodeRpcRows integrate with sunholo/worker_rpc" {
   (match decodeRequest(line) { Ok(r) => r.method == "sqlite.query" && r.id == Some(11), Err(_) => false }) &&
   (match decodeRpcRows(okResp) { Ok(qr) => qr.rowCount == 1, Err(_) => false }) &&
   (match decodeRpcRows(errResp) { Err(SqlErr(_)) => true, _ => false })
+}
+
+test "a value that SQLite can't keep is an error, not another value" {
+  let one = \p. inlineParams({ sql: "SELECT ?", params: [p] }) in
+  (match one(PText("x${fromCharCode(0)}y")) { Err(SqlErr(_)) => true, _ => false }) &&
+  (match one(PFloat(0.0 / 0.0)) { Err(SqlErr(_)) => true, _ => false }) &&
+  (match one(PFloat(1.0 / 0.0)) { Err(SqlErr(_)) => true, _ => false }) &&
+  one(PFloat(5.0)) == Ok("SELECT 5.0") && one(PFloat(1.0e21)) == Ok("SELECT 1e+21") && one(PFloat(0.0 - 2.5)) == Ok("SELECT -2.5")
+}
+
+test "stdinScript keeps lines of SQL from being commands of sqlite3" {
+  stdinScript("SELECT 1;\n.shell x\n#y") == Ok("SELECT 1;\n .shell x\n #y") &&
+  stdinScript("SELECT 'a\n.b''\n.c', \"\n.d\", [\n.e], `\n.f`;\n.g") == Ok("SELECT 'a\n.b''\n.c', \"\n.d\", [\n.e], `\n.f`;\n .g") &&
+  stdinScript("SELECT 1; -- it's\n.a\n/* ' */ SELECT '\n.b' /*/ ' */;\n.c") == Ok("SELECT 1; -- it's\n .a\n/* ' */ SELECT '\n.b' /*/ ' */;\n .c") &&
+  stdinScript("SELECT 'a\r\nb\rc'") == Ok("SELECT 'a\r\r\nb\rc'") &&
+  stdinScript(".tables") == Ok(".tables") &&
+  (match stdinScript("a${fromCharCode(0)}b") { Err(SqlErr(_)) => true, _ => false })
 }

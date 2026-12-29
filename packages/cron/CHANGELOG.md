@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- New `prevRunMs`: the last run strictly before a moment.
+- New module `zone` for schedules on the clock of an IANA time zone: `nextRunInZone`, `nextNRunsInZone` and `prevRunInZone`. `AGENT.md` says what happens to times that a clock change skips or repeats.
+- The licence text and the list of sources (`[attribution]`) are in the package.
+- Needs AILANG 1.7.0. No change to the existing functions.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
