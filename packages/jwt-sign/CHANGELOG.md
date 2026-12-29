@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+**Security hardening. HMAC keys shorter than RFC 7518 section 3.2 allows are now refused.**
+
+- `signHs256` and `verifyHs256` need a key of at least 32 bytes, `signHs512` and `verifyHs512` at least 64. Before, any key but an empty one was accepted, even of 1 byte. A short key can be guessed offline from a single token.
+- Shorter keys give `Err(InvalidFormat(_))` with the length in the message.
+- **To upgrade:** if your key is too short, make a new random one and issue new tokens. Tokens signed with the old key can no longer be verified with this package.
+- `AGENT.md` gives the key lengths and the right ailang version (1.7.0 or later).
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
