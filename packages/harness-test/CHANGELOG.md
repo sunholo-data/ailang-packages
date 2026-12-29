@@ -1,0 +1,5 @@
+# Changelog
+
+## 0.1.0
+
+- `check`: runs tests that use files, programs and the clock. Each gets a process and an empty folder of its own, several run at once, and each has a time limit.
