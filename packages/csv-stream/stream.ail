@@ -1,14 +1,15 @@
 -- sunholo/csv_stream/stream — Streaming CSV & strict NDJSON file processor over Core-4 std/fs.
 module sunholo/csv_stream/stream
 
-import std/fs (foldLinesStep, stat)
+import std/bytes (byteAt, concat, fromInts, length as byteLen, sliceLen, toString)
+import std/fs (foldChunksStep, foldLinesStep, stat)
 import std/iter (FoldStep, Continue, Stop)
 import std/json (Json, decodeStrict)
 import std/list (length as listLength, reverse)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/string (length, trim)
-import pkg/sunholo/csv/types (CsvOptions, CsvError, formatError, validateOptions)
+import std/string (join, length, split, trim)
+import pkg/sunholo/csv/types (CsvOptions, CsvError, UnclosedQuote, formatError, validateOptions)
 import pkg/sunholo/csv/parser (parseWith)
 
 -- Structured error type for streaming CSV and NDJSON operations.
@@ -36,6 +37,10 @@ export type CsvFilterResult = {
 
 -- ── Pure Line Helpers ───────────────────────────────────────────────────────
 
+-- The lines that sunholo/csv skips: empty, or only spaces when fields are trimmed.
+pure func isBlankLine(opts: CsvOptions, line: string) -> bool =
+  line == "" || line == "\r" || (opts.trimFields && trim(line) == "")
+
 -- Parse a single CSV/TSV line using sunholo/csv options (returns Ok([]) for skipped empty lines).
 @allow_empty_ok("Empty line yields an empty field list when opts.skipEmptyLines is true")
 export pure func parseCsvLine(opts: CsvOptions, line: string) -> Result[[string], CsvStreamError] ! {}
@@ -43,7 +48,7 @@ ensures { match result { Ok(_) => true, Err(e) => length(formatStreamError(e)) >
   match validateOptions(opts) {
     Err(ce) => Err(CsvParseError(ce)),
     Ok(valid) =>
-      if trim(line) == "" && valid.skipEmptyLines then Ok([])
+      if isBlankLine(valid, line) then Ok(if valid.skipEmptyLines then [] else [""])
       else
         match parseWith(valid, line) {
           Err(ce) => Err(CsvParseError(ce)),
@@ -83,15 +88,93 @@ ensures { match result { Ok(n) => n >= 0, Err(e) => length(formatStreamError(e))
     Err(msg) => Err(IoError(msg))
   }
 
-type FoldState[a] = {
+type Reader[a] = {
   acc: a,
+  tail: bytes,          -- bytes after the last newline read so far
+  open: [string],       -- lines of a record whose quoted field is not closed yet, last one first
   err: Option[CsvStreamError],
-  sawHeader: bool
+  stopped: bool
 }
 
--- Stream a CSV/TSV file line-by-line via Core-4 std/fs.foldLinesStep with early Stop(acc).
--- When opts.hasHeader is true, the first non-skipped row is consumed as header rather than
--- passed to step.
+pure func chunkSize() -> int = 262144
+
+pure func afterLastNewline(b: bytes, i: int) -> int =
+  if i <= 0 then 0
+  else match byteAt(b, i - 1) {
+    Some(10) => i,
+    _ => afterLastNewline(b, i - 1)
+  }
+
+pure func bytesFrom(b: bytes, start: int, len: int) -> bytes =
+  match sliceLen(b, start, len) { Some(part) => part, None => fromInts([]) }
+
+pure func quoteCountIsOdd(opts: CsvOptions, line: string) -> bool =
+  listLength(split(line, opts.quote)) % 2 == 0
+
+-- One line of the file. A line that leaves a quoted field open waits for the lines after it.
+func readLine[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], line: string) -> Reader[a] =
+  match st.open {
+    [] =>
+      if isBlankLine(opts, line) && opts.skipEmptyLines then { st | acc: onBlank(st.acc) }
+      else match parseCsvLine(opts, line) {
+        Err(CsvParseError(UnclosedQuote(_, _))) => { st | open: [line] },
+        Err(e) => { st | err: Some(e), stopped: true },
+        Ok(row) => pushRow(onRow, st, row)
+      },
+    _ =>
+      if quoteCountIsOdd(opts, line) then
+        match parseCsvLine(opts, join("\n", reverse(line :: st.open))) {
+          Err(e) => { st | err: Some(e), stopped: true },
+          Ok(row) => pushRow(onRow, { st | open: [] }, row)
+        }
+      else { st | open: line :: st.open }
+  }
+
+func pushRow[a](onRow: (a, [string]) -> FoldStep[a], st: Reader[a], row: [string]) -> Reader[a] =
+  match onRow(st.acc, row) {
+    Continue(next) => { st | acc: next },
+    Stop(final) => { st | acc: final, stopped: true }
+  }
+
+func readLines[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], lines: [string]) -> Reader[a] =
+  match lines {
+    [] => st,
+    line :: rest =>
+      if st.stopped then st
+      else readLines(opts, onRow, onBlank, readLine(opts, onRow, onBlank, st, line), rest)
+  }
+
+-- Fold over the records of a file. It reads chunks, not lines, because std/fs.foldLinesStep
+-- drops the "\r" of "\r\n", which is part of the data inside quotes.
+func foldRecords[a](path: string, opts: CsvOptions, init: a, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a) -> Result[a, CsvStreamError] ! {FS} =
+  let start = { acc: init, tail: fromInts([]), open: [], err: None, stopped: false } in
+  let onChunk = \st chunk. {
+    let cut = afterLastNewline(chunk, byteLen(chunk))
+    if cut == 0 then Continue({ st | tail: concat(st.tail, chunk) })
+    else {
+      let text = toString(concat(st.tail, bytesFrom(chunk, 0, cut - 1)))
+      let next = readLines(opts, onRow, onBlank, { st | tail: bytesFrom(chunk, cut, byteLen(chunk) - cut) }, split(text, "\n"))
+      if next.stopped then Stop(next) else Continue(next)
+    }
+  } in
+  match foldChunksStep(path, chunkSize(), start, onChunk) {
+    Err(ioMsg) => Err(IoError(ioMsg)),
+    Ok(st) => {
+      let last = if st.stopped || byteLen(st.tail) == 0 then st else readLine(opts, onRow, onBlank, st, toString(st.tail))
+      match (last.err, last.open) {
+        (Some(e), _) => Err(e),
+        (None, []) => Ok(last.acc),
+        (None, open) => if last.stopped then Ok(last.acc) else match parseCsvLine(opts, join("\n", reverse(open))) {
+          Err(e) => Err(e),
+          Ok(_) => Ok(last.acc)
+        }
+      }
+    }
+  }
+
+-- Stream a CSV/TSV file record by record, with early Stop(acc). A quoted field may contain
+-- line breaks. When opts.hasHeader is true, the first non-skipped row is consumed as header
+-- rather than passed to step.
 export func foldCsvLines[a](
   path: string,
   opts: CsvOptions,
@@ -103,80 +186,34 @@ ensures { match result { Ok(_) => true, Err(e) => length(formatStreamError(e)) >
   match validateOptions(opts) {
     Err(ce) => Err(CsvParseError(ce)),
     Ok(valid) =>
-      let initState = { acc: init, err: None, sawHeader: false } in
-      let lineStep = \st line.
-        if trim(line) == "" && valid.skipEmptyLines then Continue(st)
-        else
-          match parseCsvLine(valid, line) {
-            Err(e) => Stop({ st | err: Some(e) }),
-            Ok([]) => Continue(st),
-            Ok(row) =>
-              if valid.hasHeader && (not st.sawHeader)
-              then Continue({ st | sawHeader: true })
-              else
-                match step(st.acc, row) {
-                  Continue(nextAcc) => Continue({ st | acc: nextAcc }),
-                  Stop(finalAcc) => Stop({ st | acc: finalAcc })
-                }
-          } in
-      match foldLinesStep(path, initState, lineStep) {
-        Err(ioMsg) => Err(IoError(ioMsg)),
-        Ok(finalState) =>
-          match finalState.err {
-            Some(e) => Err(e),
-            None => Ok(finalState.acc)
-          }
+      let onRow = \st row.
+        let (acc, atHeader) = st in
+        if atHeader then Continue((acc, false))
+        else match step(acc, row) {
+          Continue(next) => Continue((next, false)),
+          Stop(final) => Stop((final, false))
+        } in
+      match foldRecords(path, valid, (init, valid.hasHeader), onRow, \st. st) {
+        Err(e) => Err(e),
+        Ok((acc, _)) => Ok(acc)
       }
   }
 
-type CountState = {
-  header: Option[[string]],
-  dataRows: int,
-  skippedEmpty: int,
-  err: Option[CsvStreamError]
-}
-
 -- Stream a CSV/TSV file and count data rows and skipped empty lines without loading the file.
+-- The header line is counted as a data row unless opts.hasHeader is true.
 export func countCsvDataRows(path: string, opts: CsvOptions) -> Result[CsvRowCount, CsvStreamError] ! {FS}
 requires { path != "" }
 ensures { match result { Ok(rc) => rc.dataRows >= 0 && rc.skippedEmpty >= 0, Err(e) => length(formatStreamError(e)) > 0 } } =
   match validateOptions(opts) {
     Err(ce) => Err(CsvParseError(ce)),
     Ok(valid) =>
-      let initState = { header: None, dataRows: 0, skippedEmpty: 0, err: None } in
-      let lineStep = \st line.
-        if trim(line) == "" && valid.skipEmptyLines then
-          Continue({ st | skippedEmpty: st.skippedEmpty + 1 })
-        else
-          match parseCsvLine(valid, line) {
-            Err(e) => Stop({ st | err: Some(e) }),
-            Ok([]) => Continue({ st | skippedEmpty: st.skippedEmpty + 1 }),
-            Ok(row) =>
-              if valid.hasHeader && st.header == None
-              then Continue({ st | header: Some(row) })
-              else Continue({ st | dataRows: st.dataRows + 1 })
-          } in
-      match foldLinesStep(path, initState, lineStep) {
-        Err(ioMsg) => Err(IoError(ioMsg)),
-        Ok(finalState) =>
-          match finalState.err {
-            Some(e) => Err(e),
-            None => Ok({
-              header: finalState.header,
-              dataRows: finalState.dataRows,
-              skippedEmpty: finalState.skippedEmpty
-            })
-          }
-      }
+      let init = { header: None, dataRows: 0, skippedEmpty: 0 } in
+      let onRow = \st row.
+        if valid.hasHeader && st.header == None
+        then Continue({ st | header: Some(row) })
+        else Continue({ st | dataRows: st.dataRows + 1 }) in
+      foldRecords(path, valid, init, onRow, \st. { st | skippedEmpty: st.skippedEmpty + 1 })
   }
-
-type FilterState = {
-  header: Option[[string]],
-  rowsRev: [[string]],
-  matched: int,
-  truncated: bool,
-  err: Option[CsvStreamError]
-}
 
 -- Stream a CSV/TSV file, keeping up to maxRows matching rows and stopping early once exceeded.
 export func filterCsvToRows(
@@ -190,34 +227,15 @@ ensures { match result { Ok(fr) => fr.matched == listLength(fr.rows) && fr.match
   match validateOptions(opts) {
     Err(ce) => Err(CsvParseError(ce)),
     Ok(valid) =>
-      let initState = { header: None, rowsRev: [], matched: 0, truncated: false, err: None } in
-      let lineStep = \st line.
-        if trim(line) == "" && valid.skipEmptyLines then Continue(st)
-        else
-          match parseCsvLine(valid, line) {
-            Err(e) => Stop({ st | err: Some(e) }),
-            Ok([]) => Continue(st),
-            Ok(row) =>
-              if valid.hasHeader && st.header == None then
-                Continue({ st | header: Some(row) })
-              else if pred(row) then
-                if st.matched >= maxRows
-                then Stop({ st | truncated: true })
-                else Continue({ st | rowsRev: row :: st.rowsRev, matched: st.matched + 1 })
-              else Continue(st)
-          } in
-      match foldLinesStep(path, initState, lineStep) {
-        Err(ioMsg) => Err(IoError(ioMsg)),
-        Ok(finalState) =>
-          match finalState.err {
-            Some(e) => Err(e),
-            None => Ok({
-              header: finalState.header,
-              rows: reverse(finalState.rowsRev),
-              matched: finalState.matched,
-              truncated: finalState.truncated
-            })
-          }
+      let init = { header: None, rows: [], matched: 0, truncated: false } in
+      let onRow = \st row.
+        if valid.hasHeader && st.header == None then Continue({ st | header: Some(row) })
+        else if not pred(row) then Continue(st)
+        else if st.matched >= maxRows then Stop({ st | truncated: true })
+        else Continue({ st | rows: row :: st.rows, matched: st.matched + 1 }) in
+      match foldRecords(path, valid, init, onRow, \st. st) {
+        Err(e) => Err(e),
+        Ok(found) => Ok({ found | rows: reverse(found.rows) })
       }
   }
 
