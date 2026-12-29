@@ -1,0 +1,120 @@
+module sunholo/harness_test/web
+
+-- A web server on this machine that the test itself plays, while a program runs that uses it. What the server knows is an
+-- ordinary value: each request changes it, and the test gets it back when the program has ended.
+-- It needs zsh, whose network module accepts the connections: AILANG can't listen for them yet (sunholo-data/ailang#3087).
+import std/bytes as B
+import std/env (getEnvOr)
+import std/fs (fileExists, mkdirAll, readFile, writeFile, writeFileBytes)
+import std/json (Json, JNull, decode, encode)
+import std/list (find as findIn, foldlE, length as count, map, mapE, nthOr)
+import std/option (Some, None)
+import std/process (spawnProcess)
+import std/result (Ok, Err)
+import std/stream (HandlerStopped, StreamSource, ProcessExited, SourceText, asyncExecProcessLines, selectEventsFold)
+import std/string (join, length, split, startsWith, substring, toLower, trim)
+import ./program (Ended)
+
+-- `lines` are the headers as they came. `json` is null if the body is something else.
+export type Request = { method: string, path: string, lines: [string], body: string, json: Json }
+
+-- `parts` go out one after the other, `pace` ms apart, the first after `delay` ms. Then the connection is closed.
+export type Answer = { status: string, headers: [string], parts: [bytes], delay: int, pace: int }
+
+-- `url` has no slash at the end.
+export type Web = { url: string, dir: string, door: StreamSource }
+
+-- A command to run while the server answers, with only PATH, HOME, TMPDIR and `env`.
+export type Command = { cwd: string, env: [(string, string)], cmd: string, args: [string], ms: int }
+
+pure func door() -> string =
+  "zmodload zsh/net/tcp || exit 1
+port=$((20000 + RANDOM))
+until ztcp -l $port 2>/dev/null; do port=$((20000 + RANDOM)); done
+listen=$REPLY n=0
+# If the test is killed, this goes too, with all that still waits.
+( while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill -9 -$$ ) >/dev/null 2>&1 &
+print $port
+while ztcp -a $listen; do
+  c=$REPLY n=$((n + 1))
+  {
+    size=0 head=
+    while IFS= read -r -u $c line && line=\${line%$'\\r'} && [[ -n $line ]]; do
+      head+=$line$'\\n'
+      [[ \${line:l} == content-length:* ]] && size=\${line##*: }
+    done
+    if [[ -n $head ]]; then
+      print -rn -- $head > $1/$n.head
+      if ((size > 0)); then head -c $size <&$c; fi > $1/$n.body
+      mkfifo $1/$n.reply
+      print $n
+      cat $1/$n.reply >&$c 2>/dev/null
+    fi
+  } &
+  ztcp -c $c
+done"
+
+-- Starts a server in the test's folder. It ends with the test.
+export func open(folder: string) -> Web ! {FS, Process, Stream} {
+  let dir = "${folder}/.web"
+  mkdirAll(dir)
+  let s = asyncExecProcessLines("zsh", ["-fc", door(), "zsh", dir], "door", 1)
+  let (port, _) = selectEventsFold([s], { idleTimeoutMs: 10000, maxDurationMs: 10000 }, "0", \so e. match e { SourceText(_, l) => (l, false), _ => (so, false) })
+  { url: "http://127.0.0.1:${port}", dir: dir, door: s }
+}
+
+pure func request(head: string, body: string) -> Request = match split(head, "\n") {
+  first :: rest => {
+    let words = split(first, " ")
+    { method: nthOr(words, 0, ""), path: nthOr(words, 1, ""), lines: rest, body: body, json: match decode(body) { Ok(j) => j, Err(_) => JNull } }
+  },
+  [] => { method: "", path: "", lines: [], body: body, json: JNull }
+}
+
+-- A header of a request, or "". `name` in small letters.
+export pure func header(r: Request, name: string) -> string
+tests [(({ method: "GET", path: "/", lines: ["Accept: a/b", "X-Key:  k: 1 "], body: "", json: JNull }, "x-key"), "k: 1"), (({ method: "GET", path: "/", lines: ["Accept: a/b"], body: "", json: JNull }, "x-key"), "")] {
+  match findIn(\l. startsWith(toLower(l), "${name}:"), r.lines) { Some(l) => trim(substring(l, length(name) + 1, length(l))), None => "" }
+}
+
+export pure func answer(status: string, kind: string, body: string) -> Answer = data(status, kind, B.fromString(body))
+
+export pure func data(status: string, kind: string, body: bytes) -> Answer =
+  { status: status, headers: ["Content-Type: ${kind}", "Content-Length: ${show(B.length(body))}"], parts: [body], delay: 0, pace: 0 }
+
+export pure func json(status: string, j: Json) -> Answer = answer(status, "application/json", encode(j))
+
+pure func seconds(ms: int) -> string tests [(900, "0.900"), (50, "0.050"), (1200, "1.200")] {
+  "${show(ms / 1000)}.${substring(show(1000 + ms % 1000), 1, 4)}"
+}
+
+-- The answer goes out by itself, so that other requests are answered meanwhile. Files, because an argument can't hold much.
+func sendOut(at: string, a: Answer) -> () ! {FS, Process} {
+  writeFile("${at}.top", "HTTP/1.1 ${join("\r\n", a.status :: a.headers ++ ["Connection: close", "", ""])}")
+  let n = foldlE(\n part. { writeFileBytes("${at}.part${show(n)}", part); n + 1 }, 0, a.parts)
+  let _ = spawnProcess("sh", ["-c", "exec > \"$1.reply\"; sleep \"$2\"; cat \"$1.top\"; i=0; while [ $i -lt \"$4\" ]; do cat \"$1.part$i\" || exit; i=$((i + 1)); [ \"$3\" = 0.000 ] || sleep \"$3\"; done", "sh", at, seconds(a.delay), seconds(a.pace), show(n)])
+  ()
+}
+
+-- Runs a command until it ends, and answers what it asks for meanwhile. Gives how it ended, and what the server knows then.
+export func during[s, e](w: Web, state: s, reply: (s, Request) -> (s, Answer) ! {e}, c: Command) -> (Ended, s) ! {Env, FS, Process, Stream, e} {
+  let usual = mapE(\n. "${n}=${getEnvOr(n, "")}", ["PATH", "HOME", "TMPDIR"])
+  let out = "${w.dir}/out"
+  let program = asyncExecProcessLines("sh", ["-c", "cd \"$1\" || exit 127; out=$2; shift 2; echo $$ >\"$out.pid\"; exec env -i \"$@\" >\"$out\" 2>\"$out.err\" </dev/null", "sh", c.cwd, out]
+    ++ usual ++ map(\(k, v). "${k}=${v}", c.env) ++ [c.cmd] ++ c.args, "program", 1)
+  let step = \(s, _) event. match event {
+    SourceText("door", n) => {
+      let at = "${w.dir}/${n}"
+      let (after, a) = reply(s, request(readFile("${at}.head"), readFile("${at}.body")))
+      sendOut(at, a)
+      ((after, -2), true)
+    },
+    ProcessExited("program", code) => ((s, code), false),
+    _ => ((s, -2), true)
+  }
+  let ((after, code), why) = selectEventsFold([w.door, program], { idleTimeoutMs: c.ms, maxDurationMs: c.ms }, (state, -2), step)
+  if why == HandlerStopped then () else { let _ = spawnProcess("sh", ["-c", "kill -9 -$(cat \"$1.pid\")", "sh", out]); () }
+  let said = \f. if fileExists(f) then readFile(f) else ""
+  let late = if why == HandlerStopped then "" else "stopped after ${show(c.ms)} ms: ${show(why)}\n"
+  ({ code: if late == "" then code else -2, out: said(out), err: "${late}${said("${out}.err")}" }, after)
+}

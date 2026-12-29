@@ -39,4 +39,6 @@ All tests in one list must name the same effects.
 
 `program` starts other programs with a clean environment: they get `PATH`, `HOME` and `TMPDIR`, the variables you name, and never your keys. It gives their exit code and what they printed.
 
+`web` is a web server that the test plays while a program runs. What the server knows is an ordinary value: each request changes it, and the test gets it back at the end. Answers can be slow, come bit by bit or break off. It needs `zsh` and `sh`.
+
 It needs macOS or Linux, for `sh`, `ps` and `mktemp`.
