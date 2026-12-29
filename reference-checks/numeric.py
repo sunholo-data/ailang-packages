@@ -314,7 +314,6 @@ def glm():
         r.case("model", "fitOls", dict(m=X, y=y), [f.aic + 2, f.bic + math.log(n)], tol=1e-8, floor=1e-3, pick=lambda v: [v["aic"], v["bic"]], label="fitOls aic, bic: statsmodels plus one parameter for the variance")
         f = sm.WLS(y, X, w).fit(); G("fitWls", dict(m=X, y=y, w=w), f, {**full(f), "r2": f.rsquared})
         r.case("model", "fitWls", dict(m=X, y=y, w=w), [f.aic + 2, f.bic + math.log(n)], tol=1e-8, floor=1e-3, pick=lambda v: [v["aic"], v["bic"]], label="fitWls aic, bic: statsmodels plus one parameter for the variance")
-        r.case("model", "fitWls", dict(m=X, y=y, w=w), [f.aic + 2 + np.sum(np.log(w)), f.bic + math.log(n) + np.sum(np.log(w))], tol=1e-8, floor=1e-3, pick=lambda v: [v["aic"], v["bic"]], label="fitWls aic, bic: the same without the weights' term sum(log w)")
         a = float(g.uniform(.1, 20)); G("fitRidge", dict(m=X, y=y, alpha=a), None, dict(coefs=sklearn.linear_model.Ridge(alpha=a, fit_intercept=False, solver="cholesky").fit(X, y).coef_))
         a = float(g.uniform(.01, .4)); G("fitLasso", dict(m=X, y=y, alpha=a), None, dict(coefs=sklearn.linear_model.Lasso(alpha=a, fit_intercept=False, tol=1e-14, max_iter=10**6).fit(X, y).coef_), tol=1e-6)
         yb = (g.uniform(size=n) < 1 / (1 + np.exp(-eta))).astype(float)

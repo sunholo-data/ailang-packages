@@ -1,57 +1,78 @@
 # Results
 
-Run on 2026-12-28 with `AILANG v1.7.0` and Python 3.14.5. Written by `run.sh`; the notes are by hand.
+Run on 2026-12-29 with `AILANG v1.8.0` and Python 3.14.5. Written by `run.sh`; the notes are by hand.
 
 **differs** means at least one case gave another answer than the reference; the note says which. Some are limits the package documents.
 Largest error is relative, over ordinary inputs, for functions where every case agreed. Awkward inputs (overflow, NaN, singular) are counted but not included in it.
 
 | Package | Version | Compared with | Cases | Differ | Largest error | Verdict | Note |
 |---|---|---|---:|---:|---|---|---|
-| secretbox | 0.1.0 | Project Wycheproof (AES-GCM, HKDF, PBKDF2); cryptography; hashlib | 2205 | 3 | exact | differs | `openString` returns Ok for text that is not UTF-8. All tampered boxes refused. |
-| jwt_sign | 0.1.0 | Project Wycheproof (HMAC, Ed25519, JWS); PyJWT both ways | 1323 | 2 | exact | differs | Stricter than the suite: refuses a stray `?` in base64url (2 vectors). |
-| s3_sigv4 | 0.1.1 | AWS signature test suite; botocore | 368 | 12 | exact | differs | Only the suite's path-normalising cases differ, and S3 does not normalise paths. |
-| toml | 0.1.1 | toml-test (TOML 1.0 list); tomli | 861 | 139 | exact | differs | No dates or times. Accepts 105 invalid documents; refuses strings ending in extra quotes; writes control characters raw. |
-| markdown | 0.1.0 | CommonMark 0.31.2 examples; hostile-text fuzz | 4093 | 555 | exact | differs | A subset by design; see the section table. No hostile text got through. |
+| secretbox | 0.1.2 | Project Wycheproof (AES-GCM, HKDF, PBKDF2); cryptography; hashlib | 2205 | 3 | exact | differs | `openString` returns Ok for text that is not UTF-8. All tampered boxes refused. |
+| jwt_sign | 0.2.0 | Project Wycheproof (HMAC, Ed25519, JWS); PyJWT both ways | 1323 | 2 | exact | differs | Stricter than the suite: refuses a stray `?` in base64url (2 vectors). |
+| s3_sigv4 | 0.1.2 | AWS signature test suite; botocore | 368 | 12 | exact | differs | Only the suite's path-normalising cases differ, and S3 does not normalise paths. |
+| toml | 0.2.0 | toml-test (TOML 1.0 list); tomli | 884 | 6 | exact | differs | Only the 6 documents that are not UTF-8 differ: this suite turns bytes into text before the package sees them, with U+FFFD for bad bytes. |
+| markdown | 0.1.1 | CommonMark 0.31.2 examples; hostile-text fuzz | 4093 | 555 | exact | differs | A subset by design; see the section table. No hostile text got through. |
 | semver | 0.1.1 | semver.org grammar and order; python-semver; npm semver | 2350 | 20 | exact | differs | Only version numbers above 64 bits differ. |
-| csv | 0.1.0 | RFC 4180 cases; Python csv | 620 | 24 | exact | differs | A row holding one empty field is written as a blank line (documented). |
-| csv_stream | 0.1.0 | Python csv | 317 | 281 | exact | differs | Refuses line breaks inside quotes; drops lines of only spaces. |
-| msgpack | 0.1.0 | msgpack-python | 2123 | 4 | exact | differs | Strings that are not UTF-8 are not refused (documented). |
+| csv | 0.1.2 | RFC 4180 cases; Python csv | 620 | 0 | exact | matches |  |
+| csv_stream | 0.2.1 | Python csv | 317 | 1 | exact | differs | Refuses files whose lines end in a bare carriage return (1 case). |
+| msgpack | 0.1.2 | msgpack-python | 2123 | 4 | exact | differs | Strings that are not UTF-8 are not refused (documented). |
 | special_math | 0.2.0 | mpmath; SciPy | 2670 | 0 | 1.3e-11 | matches |  |
-| distributions | 0.1.1 | SciPy; mpmath | 10232 | 103 | 2.4e-10 | differs | Quantiles of chi-squared, gamma, beta and F are wrong when the answer is below about 1e-13, common for shape below 1. F and beta tails lose digits there too. |
-| hypothesis | 0.2.0 | SciPy; statsmodels | 1867 | 2 | 6.6e-14 | differs | Two-sample t test near 1e200 returns Ok with NaN and p = 0. |
-| stats_desc | 0.1.0 | NumPy; SciPy | 1572 | 15 | 1.0e-12 | differs | Overflow at 1e200 and 1e-200; ranks and rank correlations ignore NaN. |
-| timeseries | 0.1.0 | pandas; statsmodels | 790 | 0 | 3.4e-13 | matches |  |
+| distributions | 0.1.2 | SciPy; mpmath | 10232 | 0 | 5.5e-11 | matches |  |
+| hypothesis | 0.3.0 | SciPy; statsmodels | 1867 | 2 | 6.6e-14 | differs | t tests on values near 1e200 or 1e-200 are refused with an error (documented); an answer exists. |
+| stats_desc | 0.2.0 | NumPy; SciPy | 1572 | 10 | 1.0e-12 | differs | Standard deviation, skewness and kurtosis overflow at 1e200 and 1e-200. Median with an infinity gives NaN. One histogram value on a bin edge falls in the next bin. |
+| timeseries | 0.1.1 | pandas; statsmodels | 790 | 0 | 3.4e-13 | matches |  |
 | optimize | 0.2.0 | SciPy | 68 | 0 | 3.8e-07 | matches | `gradientDescent` stops short on Rosenbrock's function and says so. |
 | ode | 0.2.0 | SciPy; exact solutions | 65 | 0 | 2.8e-10 | matches |  |
-| fft | 0.1.0 | NumPy | 60 | 0 | 8.3e-14 | matches |  |
-| dsp | 0.1.0 | NumPy; SciPy | 408 | 2 | 4.7e-14 | differs | `correlate` in Same mode differs when the first signal is the shorter. |
-| linalg | 0.1.2 | NumPy; SciPy | 593 | 4 | 1.0e-13 | differs | `svd` at scale 1e200 or 1e-200 returns factors that are not orthogonal. |
-| glm | 0.1.2 | statsmodels; scikit-learn | 746 | 25 | 1.1e-07 | differs | `fitWls` AIC and BIC leave out sum(log w). `fitOls` counts the variance as a parameter, statsmodels does not. |
+| fft | 0.1.1 | NumPy | 60 | 0 | 8.3e-14 | matches |  |
+| dsp | 0.1.2 | NumPy; SciPy | 408 | 0 | 4.7e-14 | matches |  |
+| linalg | 0.1.2 | NumPy; SciPy | 593 | 4 | 1.0e-13 | differs | `svd` at scale 1e200 or 1e-200 returns factors that are not orthogonal. `solve` and `det` treat diag(1e-20, 1) as singular. |
+| glm | 0.2.0 | statsmodels; scikit-learn | 721 | 0 | 1.1e-07 | matches | AIC and BIC count the variance as a parameter, statsmodels does not (documented); compared with that allowed for. |
 | survival | 0.1.1 | lifelines; statsmodels | 305 | 0 | 2.4e-13 | matches |  |
-| ml_metrics | 0.1.1 | scikit-learn | 554 | 0 | 7.7e-15 | matches |  |
-| ml_cluster | 0.1.0 | scikit-learn | 250 | 1 | 5.3e-16 | differs | One start of k-means ended 14% above the best of 20 scikit-learn starts; expected of a single start. |
-| ml_preprocess | 0.1.0 | scikit-learn | 252 | 36 | 5.8e-13 | differs | PCA agrees to about 4e-6, not 1e-6. `l2Normalize` gives zeros at 1e200. |
-| ml_split | 0.1.0 | scikit-learn; properties | 200 | 0 | 0.0e+00 | matches |  |
-| cron | 0.1.0 | croniter | 618 | 0 | exact | matches |  |
-| timezone | 0.1.0 | Python zoneinfo; numpy.busday_* | 11139 | 67 | exact | differs | `endOfDayInTz` can lie before the moment asked about when 23:00 to 24:00 happens twice. `startOfDayInTz` fails on some days without a midnight. |
-| uri | 0.1.0 | RFC 3986 and 6570 examples; urllib | 429 | 21 | exact | differs | `mailto:`, `urn:` and `tel:` addresses lose their content. Queries are re-encoded (documented). |
-| text_metrics | 0.2.0 | rapidfuzz | 5684 | 36 | below 1e-12 | differs | `jaroWinkler` has no 0.7 threshold; without it, all agree. |
-| css_select | 0.1.0 | soupsieve | 1240 | 18 | exact | differs | Only the root as `:first-child` differs (Selectors 3 against 4). |
-| diff | 0.1.0 | longest common subsequence; the patch program; difflib | 822 | 24 | exact | differs | Unified diffs with 0 context lines have wrong line numbers for insertions. |
-| raster | 0.1.0 | Pillow; zlib | 965 | 0 | exact | matches |  |
-| graph_algo | 0.1.0 | networkx | 1494 | 0 | exact | matches | Uses graph_core for every graph. |
+| ml_metrics | 0.1.2 | scikit-learn | 554 | 0 | 7.7e-15 | matches |  |
+| ml_cluster | 0.1.2 | scikit-learn | 250 | 1 | 5.3e-16 | differs | One start of k-means ended 14% above the best of 20 scikit-learn starts; expected of a single start. |
+| ml_preprocess | 0.1.2 | scikit-learn | 252 | 0 | 5.8e-13 | matches |  |
+| ml_split | 0.1.1 | scikit-learn; properties | 200 | 0 | 0.0e+00 | matches |  |
+| cron | 0.1.1 | croniter | 618 | 0 | exact | matches |  |
+| timezone | 0.1.2 | Python zoneinfo; numpy.busday_* | 11139 | 39 | exact | differs | `startOfDayInTz` and `endOfDayInTz` fail on some days whose midnight or 23:59 is skipped, because `std/datetime` refuses that time (28 cases, documented). `isDst` differs in 11 unusual cases. |
+| uri | 0.3.0 | RFC 3986 and 6570 examples; urllib | 429 | 0 | exact | matches |  |
+| text_metrics | 0.2.1 | rapidfuzz | 5684 | 36 | below 1e-12 | differs | `jaroWinkler` has no 0.7 threshold; without it, all agree. |
+| css_select | 0.1.2 | soupsieve | 1240 | 18 | exact | differs | Only the root as `:first-child` differs (Selectors 3 against 4). |
+| diff | 0.2.0 | longest common subsequence; the patch program; difflib | 822 | 0 | exact | matches |  |
+| raster | 0.1.2 | Pillow; zlib | 965 | 0 | exact | matches |  |
+| graph_algo | 0.1.1 | networkx | 1494 | 0 | exact | matches | Uses graph_core for every graph. |
 
-Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.1.2.
+## Before and after the fixes
+
+The packages whose behaviour changed after the first run of 28 December 2026. Before: the versions of that day, run again on 29 December 2026 with AILANG 1.8.0. Their results are the same as on 1.7.0, so the changes come from the packages.
+
+| Package | Before | Differ | After | Differ | What changed |
+|---|---|---:|---|---:|---|
+| uri | 0.1.0 | 21 of 429 | 0.3.0 | 0 of 429 | `mailto:`, `urn:`, `tel:`, `user:pw@`, `file:///` and queries now come back as written; all RFC 3986 examples agree. 0.2.0 is also a security fix, see its changelog; that part is not tested here. |
+| toml | 0.1.1 | 139 of 861 | 0.2.0 | 6 of 884 | All 460 invalid documents refused (355 before); all 19 with dates read with the right values; output with control characters is valid. |
+| diff | 0.1.0 | 83 of 822 | 0.2.0 | 0 of 822 | The `patch` program accepts all 111 patches (28 before). |
+| distributions | 0.1.1 | 103 of 10232 | 0.1.2 | 0 of 10232 | Quantiles of chi-squared, gamma, beta and F agree to 9e-13; so do the tails of F and beta. |
+| timezone | 0.1.0 | 67 of 11139 | 0.1.2 | 39 of 11139 | End of day is the later 23:59:59 when it happens twice. What is left: skipped midnights (`std/datetime`) and `isDst`. |
+| glm | 0.1.2 | 25 of 721 | 0.2.0 | 0 of 721 | `fitWls` AIC and BIC include the term for the weights. |
+| dsp | 0.1.0 | 2 of 408 | 0.1.2 | 0 of 408 | `correlate` in Same mode agrees when the first signal is the shorter. |
+| csv | 0.1.0 | 24 of 620 | 0.1.2 | 0 of 620 | A row holding one empty field is kept. |
+| csv_stream | 0.1.0 | 281 of 317 | 0.2.1 | 1 of 317 | Line breaks inside quotes are read; lines of only spaces are kept. |
+| stats_desc | 0.1.0 | 15 of 1572 | 0.2.0 | 10 of 1572 | NaN is no longer ignored by ranks and rank correlations; `pearsonCorr` works at 1e200 and 1e-200. |
+| ml_preprocess | 0.1.0 | 36 of 252 | 0.1.2 | 0 of 252 | PCA agrees to 2e-13 (4e-6 before); `l2Normalize` works at 1e200. |
+| hypothesis | 0.2.0 | 2 of 1867 | 0.3.0 | 2 of 1867 | The two-sample t test near 1e200 gives an error; it gave Ok with NaN and p = 0. Still counted, because an answer exists. |
+| jwt_sign | 0.1.0 | 2 of 1323 | 0.2.0 | 2 of 1323 | HMAC keys shorter than RFC 7518 asks for are refused, see its changelog; not tested here. The 2 are the package being stricter than the suite. |
+| ml_metrics | 0.1.1 | 0 of 554 | 0.1.2 | 0 of 554 | `rocAuc` and `prAuc` with NaN scores, see its changelog; not tested here. |
+| ml_cluster | 0.1.0 | 1 of 250 | 0.1.2 | 1 of 250 | NaN and infinite coordinates are refused, see its changelog; not tested here. |
+
+The other packages give the same counts as before: secretbox, s3_sigv4, markdown, semver, msgpack, special_math, timeseries, optimize, ode, fft, linalg, survival, ml_split, cron, text_metrics, css_select, raster, graph_algo.
+
+Two checks changed with the fixes:
+
+- **diff**: the first version of the patch check left the final newline out of the text given to the package but put it in the file. That hid most of the fault: it counted 24 failures, all without context lines. With the newline in both, 0.1.0 fails 83 of 111 patches, at every context size.
+- **glm**: a check that only described the old fault (AIC and BIC agree once the term for the weights is left out) is gone. It is not in either count.
+
+Used by other checks but not compared on their own: graph_core 0.1.1, ndarray 0.1.2.
 
 **Not checked:** bigquery, color, config, decode, deque, dotenv, duckdb, duration, format_num, http_helpers, iter_ext, path, plot_spec, pqueue, prng, retry, scales, sql_builder, sqlite_worker, svg_plot, table_clean, table_core, table_fmt, table_reshape, table_verbs, template, terminal_ui, testing_utils, worker_rpc.
-
-## Package notes these results contradict
-
-- **toml**: "Pure TOML 1.0 parser". It has no dates or times and accepts 105 of 460 invalid documents.
-- **hypothesis**: errors "instead of silent NaN". `twoSampleTTest` returned Ok with NaN and p = 0 for values near 1e200.
-- **dsp**: "the conventions of numpy.correlate". Not in Same mode with a shorter first signal.
-- **uri**: `format` gives "a canonical RFC 3986 string". Addresses without `//` lose their content.
-- **secretbox, jwt_sign, csv_stream, msgpack, timezone, raster**: "Requires AILANG >=1.8.0". All six ran here on 1.7.0.
 
 ## CommonMark examples by section
 
@@ -118,7 +139,7 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | distributions | sf norm | 175 | 0 | 1.1e-15 |
 | distributions | quantile norm | 175 | 0 | 2e-15 |
 | distributions | cdf, bad parameters or NaN [awkward input] | 27 | 0 | 0 |
-| distributions | cdf at infinity [awkward input] | 18 | 1 | inf |
+| distributions | cdf at infinity [awkward input] | 18 | 0 | 0 |
 | distributions | sf at infinity [awkward input] | 18 | 0 | 0 |
 | distributions | mean t | 25 | 0 | 0 |
 | distributions | variance t | 25 | 0 | 0 |
@@ -126,21 +147,21 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | distributions | logPdf t | 175 | 0 | 1.4e-14 |
 | distributions | cdf t | 175 | 0 | 1.3e-14 |
 | distributions | sf t | 175 | 0 | 1.9e-14 |
-| distributions | quantile t | 175 | 0 | 2.4e-10 |
+| distributions | quantile t | 175 | 0 | 8.7e-15 |
 | distributions | mean chi2 | 25 | 0 | 0 |
 | distributions | variance chi2 | 25 | 0 | 0 |
 | distributions | pdf chi2 | 175 | 0 | 1.4e-14 |
 | distributions | logPdf chi2 | 175 | 0 | 2.2e-15 |
 | distributions | cdf chi2 | 175 | 0 | 7e-15 |
 | distributions | sf chi2 | 175 | 0 | 7.4e-15 |
-| distributions | quantile chi2 | 175 | 27 | 9.4e+96 |
+| distributions | quantile chi2 | 175 | 0 | 2.9e-14 |
 | distributions | mean f | 25 | 0 | 0 |
 | distributions | variance f | 25 | 0 | 3e-16 |
 | distributions | pdf f | 175 | 0 | 3.1e-13 |
 | distributions | logPdf f | 175 | 0 | 6.7e-14 |
-| distributions | cdf f | 175 | 10 | 1e-06 |
-| distributions | sf f | 175 | 6 | 0.0001 |
-| distributions | quantile f | 175 | 33 | 2.4e+104 |
+| distributions | cdf f | 175 | 0 | 4.8e-14 |
+| distributions | sf f | 175 | 0 | 6.5e-13 |
+| distributions | quantile f | 175 | 0 | 8.9e-13 |
 | distributions | mean expon | 25 | 0 | 0 |
 | distributions | variance expon | 25 | 0 | 2.5e-16 |
 | distributions | pdf expon | 175 | 0 | 2.7e-15 |
@@ -154,14 +175,14 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | distributions | logPdf gamma | 175 | 0 | 1.9e-13 |
 | distributions | cdf gamma | 175 | 0 | 5.7e-14 |
 | distributions | sf gamma | 175 | 0 | 5.7e-14 |
-| distributions | quantile gamma | 175 | 8 | 3.7e+38 |
+| distributions | quantile gamma | 175 | 0 | 6.1e-15 |
 | distributions | mean beta | 25 | 0 | 0 |
 | distributions | variance beta | 25 | 0 | 0 |
 | distributions | pdf beta | 175 | 0 | 1e-13 |
 | distributions | logPdf beta | 175 | 0 | 1.3e-13 |
 | distributions | cdf beta | 175 | 0 | 1.9e-14 |
-| distributions | sf beta | 175 | 2 | 0.0001 |
-| distributions | quantile beta | 175 | 16 | 2.1e+47 |
+| distributions | sf beta | 175 | 0 | 3.1e-14 |
+| distributions | quantile beta | 175 | 0 | 3.5e-14 |
 | distributions | mean uniform | 25 | 0 | 1.9e-16 |
 | distributions | variance uniform | 25 | 0 | 2.1e-16 |
 | distributions | pdf uniform | 175 | 0 | 4.2e-16 |
@@ -217,8 +238,8 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | stats_desc | iqr | 80 | 0 | 3.3e-16 |
 | stats_desc | mad | 80 | 0 | 0 |
 | stats_desc | covariance | 80 | 0 | 7.3e-15 |
-| stats_desc | pearsonCorr | 80 | 0 | 1.4e-14 |
-| stats_desc | spearmanCorr | 80 | 0 | 3.1e-16 |
+| stats_desc | pearsonCorr | 80 | 0 | 2.4e-14 |
+| stats_desc | spearmanCorr | 80 | 0 | 2.9e-15 |
 | stats_desc | kendallTau | 80 | 0 | 2.3e-16 |
 | stats_desc | quantile | 80 | 0 | 0 |
 | stats_desc | weightedMean | 80 | 0 | 1.5e-14 |
@@ -234,18 +255,18 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | stats_desc | mean, scale 1e200 [awkward input] | 1 | 0 | 0 |
 | stats_desc | skewness, scale 1e200 [awkward input] | 1 | 1 | inf |
 | stats_desc | kurtosis, scale 1e200 [awkward input] | 1 | 1 | inf |
-| stats_desc | pearsonCorr, scale 1e200 [awkward input] | 1 | 1 | 1 |
+| stats_desc | pearsonCorr, scale 1e200 [awkward input] | 1 | 0 | 2.8e-16 |
 | stats_desc | stdDev, scale 1e-200 [awkward input] | 1 | 1 | 1 |
 | stats_desc | sampleStdDev, scale 1e-200 [awkward input] | 1 | 1 | 1 |
 | stats_desc | mean, scale 1e-200 [awkward input] | 1 | 0 | 0 |
 | stats_desc | skewness, scale 1e-200 [awkward input] | 1 | 1 | inf |
 | stats_desc | kurtosis, scale 1e-200 [awkward input] | 1 | 1 | inf |
-| stats_desc | pearsonCorr, scale 1e-200 [awkward input] | 1 | 1 | inf |
+| stats_desc | pearsonCorr, scale 1e-200 [awkward input] | 1 | 0 | 1.4e-16 |
 | stats_desc | empty input [awkward input] | 11 | 0 | 0 |
 | stats_desc | one element [awkward input] | 4 | 0 | 0 |
 | stats_desc | constant input [awkward input] | 4 | 0 | 0 |
-| stats_desc | NaN in the data [awkward input] | 13 | 2 | 0 |
-| stats_desc | ranks, NaN in the data [awkward input] | 1 | 1 | inf |
+| stats_desc | NaN in the data [awkward input] | 13 | 0 | 0 |
+| stats_desc | ranks, NaN in the data [awkward input] | 1 | 0 | 0 |
 | stats_desc | infinity in the data [awkward input] | 2 | 1 | inf |
 | stats_desc | mean of two 1e308 (NumPy: inf) [awkward input] | 1 | 0 | 0 |
 | timeseries | lag | 60 | 0 | 0 |
@@ -296,7 +317,7 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | dsp | convolve full | 15 | 0 | 1.6e-16 |
 | dsp | correlate full | 15 | 0 | 2e-16 |
 | dsp | convolve same | 15 | 0 | 1.6e-16 |
-| dsp | correlate same | 15 | 2 | 1.9 |
+| dsp | correlate same | 15 | 0 | 2e-16 |
 | dsp | convolve valid | 15 | 0 | 1.7e-16 |
 | dsp | correlate valid | 15 | 0 | 2e-16 |
 | dsp | filterFir | 15 | 0 | 3.3e-16 |
@@ -347,8 +368,7 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | glm | fitWls stat | 25 | 0 | 1.2e-13 |
 | glm | fitWls p | 25 | 0 | 4e-14 |
 | glm | fitWls r2 | 25 | 0 | 4.4e-13 |
-| glm | fitWls aic, bic: statsmodels plus one parameter for the variance | 25 | 25 | 0.28 |
-| glm | fitWls aic, bic: the same without the weights' term sum(log w) | 25 | 0 | 4.7e-16 |
+| glm | fitWls aic, bic: statsmodels plus one parameter for the variance | 25 | 0 | 5.2e-16 |
 | glm | fitRidge coefs | 25 | 0 | 5.1e-15 |
 | glm | fitLasso coefs | 25 | 0 | 7.1e-13 |
 | glm | fitLogistic coefs | 20 | 0 | 3.4e-14 |
@@ -401,13 +421,13 @@ Used by other checks but not compared on their own: graph_core 0.1.0, ndarray 0.
 | ml_cluster | single | 50 | 0 | 0 |
 | ml_cluster | kmeans: inertia, centroids and labels agree with each other | 50 | 0 | 5.3e-16 |
 | ml_cluster | kmeans: inertia within 10% of best of 20 (scikit-learn) | 50 | 1 | 0.14 |
-| ml_preprocess | pca | 50 | 35 | 4.1e-06 |
+| ml_preprocess | pca | 50 | 0 | 2.3e-13 |
 | ml_preprocess | standard | 50 | 0 | 5.8e-13 |
 | ml_preprocess | minmax | 50 | 0 | 6.3e-14 |
 | ml_preprocess | robust | 50 | 0 | 0 |
 | ml_preprocess | l2 | 50 | 0 | 4.2e-16 |
 | ml_preprocess | scaling constant data gives zeros [awkward input] | 1 | 0 | 0 |
-| ml_preprocess | l2Normalize, scale 1e200 [awkward input] | 1 | 1 | 1 |
+| ml_preprocess | l2Normalize, scale 1e200 [awkward input] | 1 | 0 | 0 |
 | ml_split | kFoldSplit shuffled: folds partition the rows | 50 | 0 | 0 |
 | ml_split | kFoldSplit unshuffled: scikit-learn KFold | 50 | 0 | 0 |
 | ml_split | stratifiedKFold: balanced partition | 50 | 0 | 0 |

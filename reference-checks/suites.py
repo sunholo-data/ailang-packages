@@ -1,5 +1,5 @@
 """toml, markdown, semver, csv, csv_stream, msgpack against published suites and maintained libraries."""
-import collections, csv, html, io, itertools, json, math, os, random, re, struct, subprocess, tempfile
+import collections, csv, datetime, html, io, itertools, json, math, os, random, re, struct, subprocess, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 import msgpack, semver, tomli
@@ -17,12 +17,18 @@ def same(a, b):
 R = random.Random(20261228)
 
 
+# Dates are compared as values: "1987-07-05 17:45:00z" and "1987-07-05T17:45:00Z" are the same.
+DATES = {"datetime": datetime.datetime.fromisoformat, "datetime-local": datetime.datetime.fromisoformat,
+         "date-local": datetime.date.fromisoformat, "time-local": datetime.time.fromisoformat}
+
+
 def same_tagged(got, want):
     if isinstance(want, dict) and set(want) == {"type", "value"} and isinstance(want["type"], str):
         if not isinstance(got, dict) or got.get("type") != want["type"]: return False
         if want["type"] == "float":
             a, b = float(got["value"].replace("Inf", "inf")), float(want["value"])
             return a == b or (math.isnan(a) and math.isnan(b))
+        if want["type"] in DATES: return same(*(DATES[want["type"]](x["value"].upper()) for x in (got, want)))
         return got["value"] == want["value"]
     if isinstance(want, list): return isinstance(got, list) and len(got) == len(want) and all(map(same_tagged, got, want))
     return isinstance(got, dict) and got.keys() == want.keys() and all(same_tagged(got[k], want[k]) for k in want)
@@ -41,15 +47,13 @@ def toml(rep):
             text = (base / n).with_suffix(".json").read_text()
             want = json.loads(text)
             dates = re.search(r'"type":\s*"(datetime|date|time)', text)
-            if dates: rep.add("toml valid documents with dates or times (not supported by the package)", n, "ok" in got, got, "accepted")
-            else:
-                rep.add("toml valid documents: toml-test 1.0", n, "ok" in got and same_tagged(got["ok"], want), got, json.dumps(want))
-                if "ok" in got: rounds.append((n, want))
+            rep.add("toml valid documents with dates or times: toml-test 1.0" if dates else "toml valid documents: toml-test 1.0", n, "ok" in got and same_tagged(got["ok"], want), got, json.dumps(want))
+            if "ok" in got: rounds.append((n, want))
         elif group == "encoding": rep.add("toml invalid documents: not valid UTF-8", n, "err" in got, got, "refusal")
         else: rep.add("toml invalid documents: toml-test 1.0", n, "err" in got, got, "refusal")
     def plain(v):
         if isinstance(v, dict) and set(v) == {"type", "value"} and isinstance(v["type"], str):
-            return {"string": str, "integer": int, "float": float, "bool": lambda x: x == "true"}[v["type"]](v["value"])
+            return {"string": str, "integer": int, "float": float, "bool": lambda x: x == "true", **DATES}[v["type"]](v["value"])
         return [plain(x) for x in v] if isinstance(v, list) else {k: plain(x) for k, x in v.items()}
     out = run_driver("suites", [dict(op="toml_round", hex=(base / n).read_bytes().hex()) for n, _ in rounds])
     for (n, want), got in zip(rounds, out):

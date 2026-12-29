@@ -178,7 +178,7 @@ def diff():
         r.case("applying the edits gives the new list", f"#{i}", lambda v, g, y=y: v and v[0] == y, op="diff", x=x, y=y)
         r.case("keeps as many items as possible (longest common subsequence)", f"#{i} {x} {y}", lambda v, g, w=lcs(x, y): v and v[1] == w, op="diff", x=x, y=y)
         if i < 120 and x and y and x != y: jobs.append(("\n".join(x), "\n".join(y), R.choice([0, 1, 3])))
-    r.go(); outs = run_driver("tools", [dict(op="udiff", a=a, b=b, n=n) for a, b, n in jobs])
+    r.go(); outs = run_driver("tools", [dict(op="udiff", a=a + "\n", b=b + "\n", n=n) for a, b, n in jobs])
     with ThreadPoolExecutor(6) as ex:
         for (a, b, n), g, ok in zip(jobs, outs, ex.map(lambda j: patched(j[0][0], j[0][1], j[1]["ok"]), zip(jobs, outs))): r.add(f"unified diff applied by the patch program, {n} lines of context", f"{a!r} -> {b!r}", ok, g["ok"], "patch accepts it and gives the new text")
         for (a, b, n), ok in zip(jobs, ex.map(lambda j: patched(j[0], j[1], "\n".join(difflib.unified_diff(j[0].split("\n"), j[1].split("\n"), "a.txt", "b.txt", n=j[2], lineterm=""))), jobs)): r.add("control: the same with Python's difflib", f"{a!r} {n}", ok)

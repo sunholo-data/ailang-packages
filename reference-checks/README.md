@@ -10,9 +10,10 @@ Results: [RESULTS.md](RESULTS.md); examples of each difference are in `results/`
 
 It fetches the pinned tools and vectors into `.cache/`, runs every comparison and rewrites
 `RESULTS.md`. It needs `uv`, `node` with `npm`, `curl`, `patch` and `shasum`. After the
-first download it takes about 20 seconds. It uses its own copy of the AILANG 1.7.0 release,
-not the installed one. To test other package versions, change `ailang.toml`, run
-`ailang lock`, then `./run.sh`.
+first download it takes about 20 seconds; on a busy machine use `ONE_AT_A_TIME=1 ./run.sh`,
+about a minute. It uses its own copy of the AILANG 1.8.0 release, not the installed one. To test other package versions, change `ailang.toml`, run
+`ailang lock`, then `./run.sh`. `before.json` holds the counts of the versions first tested, for
+the before and after table.
 
 One group alone, with examples of what differs:
 
