@@ -1,0 +1,85 @@
+module sunholo/harness_tests/acp
+
+-- A real agent program over standard input and output. The client is a shell script, so each step can wait for the one before.
+import std/env (getEnvOr)
+import std/fs (fileExists, readFile)
+import std/io (exit)
+import std/json (Json, JNull, encode, ja, jint, jo, js, kv)
+import std/list (filter, length as count)
+import std/string (contains, split)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, start as run)
+
+pure func call(id: int, method: string, more: [{ key: string, value: Json }]) -> string = encode(jo([kv("jsonrpc", js("2.0")), kv("id", jint(id)), kv("method", js(method)), kv("params", jo(more))]))
+
+pure func hello() -> string = call(0, "initialize", [kv("protocolVersion", jint(1))])
+pure func new(id: int, cwd: string) -> string = call(id, "session/new", [kv("cwd", js(cwd)), kv("mcpServers", ja([]))])
+pure func ask(id: int, session: string, script: string) -> string = call(id, "session/prompt", [kv("sessionId", js(session)), kv("prompt", ja([jo([kv("type", js("text")), kv("text", js(script))])]))])
+pure func cancel(session: string) -> string = encode(jo([kv("jsonrpc", js("2.0")), kv("method", js("session/cancel")), kv("params", jo([kv("sessionId", js(session))]))]))
+
+-- What the client does: sends a line, or waits until the agent has said something.
+type Do = Send(string) | Until(string)
+
+pure func step(d: Do) -> [string] = match d { Send(l) => ["send", l], Until(t) => ["until", t] }
+
+pure func client() -> string = "limit=\$1; shift; n=\$1; shift; i=0; while [ \$i -lt \$n ]; do eval \"a\$i=\\\$1\"; shift; i=\$((i+1)); done; shift
+{ i=0; while [ \$i -lt \$n ]; do eval \"what=\\\$a\$i; text=\\\$a\$((i+1))\"; i=\$((i+2))
+  if [ \"\$what\" = send ]; then printf '%s\\n' \"\$text\"; else t=0; while ! grep -qF -- \"\$text\" out && [ \$t -lt 100 ]; do sleep 0.1; t=\$((t+1)); done; fi
+done; } | ailang run --stream-max-duration \"\$limit\" --stream-idle-timeout \"\$limit\" \"\$@\" > out 2>err; echo \"exit \$?\"; cat out err"
+
+func talkFor(d: string, limit: string, steps: [Do]) -> string ! {Env, Process} {
+  let words = flatten(steps)
+  let args = ailang(getEnvOr("CHECK_HERE", "."), "programs/acp.ail", "IO,FS,Process,Stream", JNull)
+  run(d, [], "sh", ["-c", client(), "sh", limit, show(count(words))] ++ words ++ args, 60000).out
+}
+
+pure func flatten(ds: [Do]) -> [string] = match ds { [] => [], d :: rest => step(d) ++ flatten(rest) }
+
+func talk(d: string, steps: [Do]) -> string ! {Env, Process} = talkFor(d, "10m", steps)
+
+pure func lines(out: string, part: string) -> int = count(filter(\l. contains(l, part), split(out, "\n")))
+
+pure func stopped(id: int, why: string) -> string = "\"id\":${show(id)},\"result\":{\"stopReason\":\"${why}\"}"
+
+func turns(d: string) -> string ! {Env, FS, Process} {
+  let out = talk(d, [Send(hello()), Send(new(1, "/a")), Send(ask(2, "s/a", "echo one; echo two")), Until(stopped(2, "end_turn")), Send(ask(3, "s/a", "exit 4"))])
+  all([has(out, "exit 0"), has(out, "\"protocolVersion\":1"), has(out, "\"sessionId\":\"s/a\""), has(out, "0 one"), has(out, "1 two"), has(out, "2 lines"), has(out, stopped(2, "end_turn")), has(out, "code 4"), same("closed", readFile("${d}/closed"), "s/a\n")])
+}
+
+func together(d: string) -> string ! {Env, FS, Process} {
+  let out = talk(d, [Send(hello()), Send(new(1, "/a")), Send(new(2, "/b")), Send(ask(3, "s/a", "echo began; while ! [ -f go ]; do sleep 0.1; done; echo slow")), Until("0 began"), Send(ask(4, "s/a", "echo no")), Send(ask(5, "s/b", "echo quick")), Until(stopped(5, "end_turn")), Send(ask(6, "s/b", "touch go")), Until(stopped(3, "end_turn"))])
+  let order = \a b. isTrue("${a} before ${b}", match split(out, a) { first :: _ :: _ => contains(out, b) && not contains(first, b), _ => false })
+  all([order(stopped(5, "end_turn"), "1 slow"), has(out, "a turn is running"), lacks(out, "0 no"), same("answers", lines(out, "stopReason"), 3)])
+}
+
+func cancelled(d: string) -> string ! {Env, FS, Process} {
+  let out = talk(d, [Send(hello()), Send(new(1, "/a")), Send(ask(2, "s/a", "echo began; sleep 3; touch late")), Until("0 began"), Send(cancel("s/a")), Until(stopped(2, "cancelled")), Send(cancel("s/a")), Send(ask(3, "s/a", "sleep 4; echo after")), Until("0 after")])
+  all([has(out, stopped(2, "cancelled")), has(out, stopped(3, "end_turn")), same("answers", lines(out, "stopReason"), 2), isTrue("it was stopped", not fileExists("${d}/late"))])
+}
+
+func gone(d: string) -> string ! {Env, FS, Process} {
+  let out = talk(d, [Send(hello()), Send(new(1, "/a")), Send(ask(2, "s/a", "sleep 1; echo end"))])
+  all([has(out, "0 end"), has(out, stopped(2, "end_turn")), has(out, "exit 0")])
+}
+
+func again(d: string) -> string ! {Env, FS, Process} {
+  let open = \id m s. call(id, m, [kv("sessionId", js(s)), kv("cwd", js("/a"))])
+  let out = talk(d, [Send(new(9, "/a")), Send(hello()), Send(open(1, "session/load", "old")), Send(open(2, "session/resume", "gone")), Send(ask(3, "old", "echo on")), Until(stopped(3, "end_turn")), Send(call(4, "session/close", [kv("sessionId", js("old"))])), Send(ask(5, "old", "echo no")), Send(new(6, "/none"))])
+  all([has(out, "initialize comes first"), has(out, "user_message_chunk"), has(out, "before"), has(out, "there is no session gone"), has(out, "0 on"), has(out, "\"id\":4,\"result\":{}"), lacks(out, "0 no\""), has(out, "\"code\":-32002"), has(out, "no such folder"), same("closed once", readFile("${d}/closed"), "old\n")])
+}
+
+-- Each wait has a limit, a second here, and the connection must outlive it.
+func long(d: string) -> string ! {Env, FS, Process} {
+  let out = talkFor(d, "1s", [Send(hello()), Send(new(1, "/a")), Send(ask(2, "s/a", "sleep 3; echo late")), Until("0 late"), Send(ask(3, "s/a", "echo more"))])
+  all([has(out, "0 late"), has(out, "0 more"), has(out, stopped(3, "end_turn")), has(out, "exit 0")])
+}
+
+export func main() -> () ! {Clock, Env, FS, IO, Process, Stream} = exit(Check.main([
+  ("turns, and one that fails", turns),
+  ("two sessions at once", together),
+  ("a turn is stopped", cancelled),
+  ("the client goes before a turn has ended", gone),
+  ("a session is opened again, and closed", again),
+  ("it outlives the limits of a wait", long)
+], 6, 60))
