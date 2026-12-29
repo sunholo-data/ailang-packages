@@ -26,4 +26,6 @@ What you leave out is not in the code or its dependencies, and without `web` and
 > [!WARNING]
 > The harness runs the model's commands and writes files without asking first.
 
+Those commands get none of your keys from the environment. For a harness called `tidy`, `TIDY_KEEP="GH_TOKEN"` gives them one by name.
+
 It writes to a new folder with the harness's name, fetches the packages and checks that the result compiles.

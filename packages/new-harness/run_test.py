@@ -74,8 +74,8 @@ def test_a_new_harness_works(tmp_path, monkeypatch, api, flags, parts):
     new = tmp_path / "my-tidy"
     code = (new / "main.ail").read_text()
     assert not re.search(r"⟦|⟧|harness-starter|harness_starter|HARNESS_", code)
-    of = {"web": "web_pages", "mcp": "mcp_servers", "helpers": "subagents"}
-    assert set(packages(new)) == set(packages(HERE.parent / "harness-starter")) - {of.get(p, p) for p in mark.PARTS if p not in parts}
+    of = {"web": ["web_pages"], "mcp": ["mcp_servers"], "helpers": ["subagents", "worker_rpc"]}
+    assert set(packages(new)) == set(packages(HERE.parent / "harness-starter")) - {n for p in mark.PARTS if p not in parts for n in of.get(p, [p])}
     assert packages(new) == {n.removeprefix("sunholo/"): v for n, v in mark.versions() if n.removeprefix("sunholo/") in packages(new)}
 
     monkeypatch.setattr(starter, "HERE", new)

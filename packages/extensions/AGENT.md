@@ -11,7 +11,7 @@
 ## Use
 
 ```ailang
-let host = { ailang: "ailang", files: [], dir: "${home}/.my-agent/extensions", scratch: "${home}/.my-agent/run-${show(getPid())}", hidden: modelKeys(), hooks: [onCall(), onResult()] }
+let host = { ailang: "ailang", files: [], dir: "${home}/.my-agent/extensions", scratch: "${home}/.my-agent/run-${show(getPid())}", keep: buildNames(), hooks: [onCall(), onResult()] }
 
 -- At the start: exts = reload(host, []), and add guide(host.dir, host.hooks) to the system prompt.
 -- Offer the model withBuiltIns(yourTools, exts).
@@ -40,6 +40,8 @@ Pass the ones you run as `hooks`, and call them at the right moment. A file that
 ## Rules
 
 - **Load only from the person's own folder.** A project's folder would run a stranger's code as soon as it was opened.
+- **`keep`** names the environment variables extensions get besides the base ones (`PATH`, `HOME`, the language and so on: `baseNames()` in
+  `sunholo/worker_rpc/env`). They get no others. `buildNames()` is in `sunholo/coding_tools/run`.
 - **Not a sandbox.** The compiler holds an extension to its effects, and refuses `AI` and `Secret`. With `Process` it can do anything.
 - `scratch` must differ between runs that go on at once.
 - With `--process-allowlist`, name `sh` and `ailang`. What an extension starts is not limited by it.

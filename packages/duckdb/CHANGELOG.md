@@ -1,5 +1,16 @@
 # Changelog — sunholo/duckdb
 
+## 0.4.0
+
+Security fix. SQL can read the environment of the `duckdb` program with `getenv`, and that program was given every variable this
+program had, keys and passwords included.
+
+- **Breaking:** `duckdb` now gets only the base variables (`PATH`, `HOME`, the language and so on: `baseNames()` in `sunholo/worker_rpc/env`).
+- **Breaking:** `DB` has a field `env`. `openDB(path)` fills it in; a record written by hand needs it.
+- New: `openDBWith(path, env)`, for SQL that needs more, such as `baseAnd(["motherduck_token"])`, or `InheritAll` for everything.
+- The program is started through `sh`, so `--process-allowlist` must name `sh` in place of `duckdb`.
+- Needs AILANG 1.7.0, for `sunholo/worker_rpc`.
+
 ## 0.3.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

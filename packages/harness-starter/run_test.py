@@ -417,10 +417,10 @@ def test_the_web_is_read_and_searched_and_its_key_kept_from_commands(run):
     web = ThreadingHTTPServer(("127.0.0.1", 0), Web)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{web.server_port}"
-    calls = [("web_fetch", {"url": url}), ("web_search", {"query": "x"}), ("bash", {"command": "echo key:$EXA_API_KEY."})]
-    seen, _ = run([{"tools": calls}, {"say": "ok"}], "go", env={"EXA_API_KEY": "fake", "WEB_SEARCH_URL": url})
+    calls = [("web_fetch", {"url": url}), ("web_search", {"query": "x"}), ("bash", {"command": "echo key:$EXA_API_KEY$DB_PASSWORD.$MY_OWN$MY_OTHER"})]
+    seen, _ = run([{"tools": calls}, {"say": "ok"}], "go", env={"EXA_API_KEY": "fake", "WEB_SEARCH_URL": url, "DB_PASSWORD": "fake", "MY_OWN": "se", "MY_OTHER": "en", "HARNESS_KEEP": "MY_OWN, MY_OTHER"})
     page, found, key = held(seen[1], "result")
-    assert page.endswith("\n\n# Hi") and found.endswith("[1] T\nhttps://a.b\nwords") and "key:." in key
+    assert page.endswith("\n\n# Hi") and found.endswith("[1] T\nhttps://a.b\nwords") and "key:.seen" in key
     seen, _ = run([{"say": "ok"}], "go", env={"EXA_API_KEY": "fake", "WEB_SEARCH": "off"})
     assert "web_fetch" in seen[0][1] and "web_search" not in seen[0][1]
 

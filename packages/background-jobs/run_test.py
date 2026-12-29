@@ -22,11 +22,11 @@ def owner():
 @pytest.fixture
 def do(tmp_path, owner):
     """Each use is a program of its own, as in a harness that starts one for each message."""
-    def go(*calls, clear=False, hidden=()):
-        place = {"dir": str(tmp_path / "jobs"), "owner": owner.pid, "hidden": list(hidden)}
+    def go(*calls, clear=False, keep=()):
+        place = {"dir": str(tmp_path / "jobs"), "owner": owner.pid, "keep": list(keep)}
         p = subprocess.run(["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Process,Clock", "--process-allowlist", "sh", "--no-print", "--entry", "main", "--args-json",
                             json.dumps({"place": place, "calls": [json.dumps(c) for c in calls], "clear": clear}), HERE / "demo.ail"],
-                           cwd=tmp_path, capture_output=True, text=True, timeout=60, env={**os.environ, "MY_KEY": "secret"})
+                           cwd=tmp_path, capture_output=True, text=True, timeout=60, env={**os.environ, "MY_KEY": "secret", "MY_OWN": "seen"})
         assert p.returncode == 0, p.stderr
         return p.stdout
     yield go
@@ -113,8 +113,8 @@ def test_a_name_can_be_used_again(do):
 
 
 def test_a_helper_and_what_a_job_does_not_get(do):
-    out = do({"do": "start", "name": "h", "task": "look; $(echo x)"}, start("k", "echo key:$MY_KEY."), {"do": "wait"}, {"do": "wait"}, hidden=["MY_KEY"])
-    assert "did look; $(echo x)" in out and "key:." in out and "secret" not in out
+    out = do({"do": "start", "name": "h", "task": "look; $(echo x)"}, start("k", "echo key:$MY_KEY.$MY_OWN"), {"do": "wait"}, {"do": "wait"}, keep=["MY_OWN"])
+    assert "did look; $(echo x) secret" not in out and "did look; $(echo x) with a key" in out and "key:.seen" in out and "secret" not in out
 
 
 def test_long_output_is_cut_at_a_line(do, tmp_path):

@@ -8,6 +8,9 @@ Ask it for a tool of your own, and it writes one in `~/.harness/extensions` and 
 > [!WARNING]
 > It runs the model's commands and writes files without asking first.
 
+Those commands get `PATH`, `HOME` and what compilers need of your environment, but none of your keys. To give them more, name it:
+`HARNESS_KEEP="GH_TOKEN AWS_PROFILE"`. This is no sandbox: they can still read your files.
+
 ```sh
 ailang install sunholo/harness_starter
 export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY

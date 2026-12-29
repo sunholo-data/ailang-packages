@@ -25,7 +25,7 @@ def do(tmp_path):
         (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
         args = json.dumps({"config": str(tmp_path / "mcp.json"), "dir": str(tmp_path / "state"), "login": login, "calls": [{"name": f"mcp__{n}", "arguments": json.dumps(a)} for n, a in calls]})
         # A clean environment: a test must never see a real key.
-        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "OPENAI_API_KEY": "fake", "SECRET": "it's $a secret", "MCP_TOKEN": "fake-token"}
+        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "OPENAI_API_KEY": "fake", "SECRET": "it's $a secret", "MCP_TOKEN": "fake-token", "MCP_KEPT": "1"}
         p = subprocess.run(["ailang", "run", "--package-dir", HERE, "--caps", CAPS, "--net-allow-http", "--net-allow-localhost", "--no-print", "--entry", "main", "--args-json", args, HERE / "demo.ail"], env=env, capture_output=True, text=True, timeout=60)
         assert p.returncode == 0, p.stderr
         out = p.stdout.splitlines()
@@ -45,7 +45,7 @@ def test_a_local_server(do, tmp_path):
     said, out = do({"s": local(tmp_path, "a b", "$HOME", env={"TOKEN": "${SECRET}"})}, ("s__echo", {"text": "hi\n'\"\\"}), ("s__env", {}), ("s__fail", {}), ("s__count", {}))
     assert said == {"tools": [f"mcp__s__{n}" for n in ("echo", "big", "env", "fail", "slow", "ask", "die", "count", "pieces")], "bad": []}
     assert out[0] == "hi\n'\"\\" and out[2] == "error: it broke" and out[3] == "4"  # one server for all calls
-    assert json.loads(out[1]) == {"key": False, "token": True, "args": ["a b", "$HOME"], "cwd": tmp_path.name}
+    assert json.loads(out[1]) == {"kept": True, "keys": [], "token": True, "args": ["a b", "$HOME"], "cwd": tmp_path.name}
 
 
 def test_large_answers_and_answers_in_pieces(do, tmp_path):
