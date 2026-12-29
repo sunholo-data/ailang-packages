@@ -1,5 +1,10 @@
 # Changelog — sunholo/retry
 
+## 0.1.2
+
+- The guide and the comment say what to pass: `shouldRetry` takes the number of attempts made so far, `delayMs` and `jitteredDelayMs` count from 0. Passing the same 0-based number to both made one attempt more than `maxAttempts`. No behaviour change.
+- The package holds its licence text, and `ailang.toml` lists its sources.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
