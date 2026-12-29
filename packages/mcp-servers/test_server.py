@@ -1,4 +1,4 @@
-"""A small MCP server for run_test.py, over stdin and stdout or, with a port, over HTTP."""
+"""A small MCP server for run_test.py, over stdin and stdout or, with a port, over HTTP. With `open`, it needs no key."""
 import http.server
 import json
 import os
@@ -72,7 +72,7 @@ def stdio():
 class Web(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        ok = self.headers.get("Authorization") == "Bearer fake-token"
+        ok = self.headers.get("Authorization") == "Bearer fake-token" or "open" in sys.argv
         body = json.dumps({"jsonrpc": "2.0", "id": m.get("id"), "result": handle(m)}).encode() if ok and "id" in m else b""
         self.send_response(401 if not ok else 200 if body else 202)
         self.send_header("Content-Type", "application/json")

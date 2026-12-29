@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- From `harness_starter` 0.19.0: a harness with the part `mcp` can look things up in AILANG's documentation.
+
 ## 0.4.0
 
 - From `harness_starter` 0.18.0: a new harness gives commands, extensions and MCP servers only the environment variables they need, so no keys.

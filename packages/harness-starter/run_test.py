@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -182,7 +183,7 @@ def play(api, tmp_path, script, *words, stdin="", context="100000", env=None, se
         (home / shared).parent.mkdir(exist_ok=True)
         if not (home / shared).is_symlink() and (pathlib.Path.home() / shared).exists():
             (home / shared).symlink_to(pathlib.Path.home() / shared)
-    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port), **more}
+    env = {"PATH": os.environ["PATH"], "HARNESS_COMMAND": str(itself), "HOME": str(home), "PWD": str(tmp_path), "AILANG_MCP_URL": "http://127.0.0.1:9/", "HARNESS_MODEL": api.model, "HARNESS_CONTEXT": context, **api.env(server.server_port), **more}
     setup(home)
     args = ["ailang", "run", "--package-dir", HERE, "--caps", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net,Rand", "--stream-allow-http", "--stream-allow-localhost", "--net-allow-http", "--net-allow-localhost",
             "--no-print", "--entry", "main", HERE / "main.ail", "--"]
@@ -454,6 +455,23 @@ def test_a_tool_of_an_mcp_server(run, tmp_path):
     (tmp_path / "home/.harness/mcp.json").write_text(json.dumps({"mcpServers": {"s": {"command": sys.executable, "args": [str(server), "stdio"]}}}))
     seen, _ = run([{"tools": [("mcp__s__echo", {"text": "hi there"})]}, {"say": "ok"}], "go")
     assert "mcp__s__echo" in seen[0][1] and held(seen[1], "result") == ["hi there"]
+
+
+def test_ailangs_own_server_is_there_unless_turned_off(run, tmp_path):
+    server = pathlib.Path(__file__).parent.parent / "mcp-servers/test_server.py"
+    p = subprocess.Popen([sys.executable, server, "http", "open"], stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"]})
+    try:
+        there = {"AILANG_MCP_URL": f"http://127.0.0.1:{p.stdout.readline().strip()}/mcp"}
+        seen, _ = run([{"tools": [("mcp__ailang__echo", {"text": "docs"})]}, {"say": "ok"}], "go", env=there)
+        assert held(seen[1], "result") == ["docs"]
+        (tmp_path / "home/.harness/mcp.json").write_text('{"mcpServers": {"ailang": {"enabled": false}}}')
+        seen, _ = run([{"say": "ok"}], "go", env=there)
+        assert not [t for t in seen[0][1] if "ailang" in t]
+    finally:
+        p.kill()
+    (tmp_path / "home/.harness/mcp.json").unlink(), shutil.rmtree(tmp_path / "home/.harness/mcp")  # the saved list of tools
+    seen, lines = run([{"say": "ok"}], "go", env={"AILANG_MCP_URL": "http://127.0.0.1:9/gone"})
+    assert not [t for t in seen[0][1] if "ailang" in t] and "MCP" not in "\n".join(t for _, t in lines)
 
 
 def test_the_web_is_read_and_searched_and_its_key_kept_from_commands(run):
