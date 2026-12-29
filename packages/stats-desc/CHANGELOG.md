@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- `ranks`, `spearmanCorr` and `kendallTau` gave ordinary-looking numbers when the data held NaN. Now `ranks` gives NaN for every element, and the correlations give `None`. **`pearsonCorr` also gives `None` instead of `Some(NaN)`.**
+- `pearsonCorr` works for very large and very small data: at a scale of 1e200 it gave -0.0 instead of -0.79.
+- No signature changes. Requires ailang 1.7.0.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
