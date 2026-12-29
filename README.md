@@ -80,8 +80,10 @@ Parts for building a coding agent or any other chat program. Start with `new_har
 | [sunholo/model_choice](packages/model-choice/) | Short names for models, a list of your own, and keys fetched by a command | FS, Env, Process | [Guide](packages/model-choice/AGENT.md) |
 | [sunholo/acp](packages/acp/) | Editors and other programs drive your agent: the Agent Client Protocol, agent side | IO, Stream, Process | [Guide](packages/acp/AGENT.md) |
 | [sunholo/permissions](packages/permissions/) | Ask the person before a command runs or a file outside the project changes | FS, Process, Clock | [Guide](packages/permissions/AGENT.md) |
+| [sunholo/progress](packages/progress/) | Notices when a model goes round in circles, and says what it has done so far | none | [Guide](packages/progress/AGENT.md) |
 | [sunholo/questions](packages/questions/) | An agent asks the person to choose; their next message is the answer | none | [Guide](packages/questions/AGENT.md) |
-| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, goes on with it later, and goes back to an earlier message | FS | [Guide](packages/sessions/AGENT.md) |
+| [sunholo/replay](packages/replay/) | Tries other limits on a conversation that already happened, without a model | none | [Guide](packages/replay/AGENT.md) |
+| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, goes on with it later, and goes back to an earlier message | FS, Clock | [Guide](packages/sessions/AGENT.md) |
 | [sunholo/skills](packages/skills/) | Folders of instructions (`SKILL.md`) an agent opens only when a job needs them | FS | [Guide](packages/skills/AGENT.md) |
 | [sunholo/subagents](packages/subagents/) | Hands parts of a job to helpers that work at once | FS, IO, Process, Stream | [Guide](packages/subagents/AGENT.md) |
 | [sunholo/todo](packages/todo/) | A to-do list an agent keeps while it works, read back from its conversation | none | [Guide](packages/todo/AGENT.md) |
