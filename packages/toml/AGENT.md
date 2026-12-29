@@ -34,7 +34,7 @@ import pkg/sunholo/toml/parser (parse)
 
 Supports: basic/literal/multiline strings (`\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX`), decimal/hex/oct/bin ints with `_`, floats (`e`/`E`, `inf`, `nan`), booleans, nested arrays with trailing commas, inline tables, `[table]` & `[[array.of.tables]]`, dotted keys, quoted keys, `#` comments, and dates and times.
 
-`TDateTime(kind, text)` keeps a date or time as RFC 3339 text with `T` and `Z` in upper case; the parser has checked it, including the length of the month. Read it with `std/datetime.parseRFC3339` or `parseISODate`. `toJson` writes it as a string.
+`TDateTime(kind, text)` keeps a date or time as RFC 3339 text with `T` and `Z` in upper case; the parser has checked it, including the length of the month. Read it with `std/datetime.parseRFC3339` or `parseISODate`. `toJson` writes it as a string. JSON text also loses the difference between `5.0` and `5`: `std/json.encode` writes both as `5`.
 
 `parse` refuses what TOML 1.0 forbids: a table or key defined twice, adding to an inline table or array, leading zeros, misplaced underscores, `.5` and `5.`, integers beyond 64 bits, raw control characters, and code points that are not Unicode characters. `parse` takes a `string`, so bytes that are not UTF-8 have already been replaced by U+FFFD and are not noticed here.
 
