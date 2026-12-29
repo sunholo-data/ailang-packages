@@ -1,0 +1,108 @@
+module sunholo/harness_tests/own_tools
+
+-- Tools the model writes for itself, held by AILANG to what the person agreed to.
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (asString, decode, ja, jo, js, kv)
+import std/list (filter, map, nthOr)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (lines, startsWith)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, sh, start)
+
+type Step = { do: string, name: string, text: string }
+
+pure func write(name: string, text: string) -> Step = { do: "write", name: name, text: "module ${name}\n${text}\n" }
+pure func use(name: string, text: string) -> Step = { do: "call", name: name, text: text }
+pure func list() -> Step = { do: "list", name: "", text: "" }
+
+func do(d: string, policy: string, steps: [Step]) -> [string] ! {Env, FS, Process} {
+  mkdirAll("${d}/w")
+  let given = jo([kv("root", js("${d}/w")), kv("scratch", js("${d}/run")), kv("policy", js(policy)), kv("steps", ja(map(\s. jo([kv("do", js(s.do)), kv("name", js(s.name)), kv("text", js(s.text))]), steps)))])
+  let r = start("${d}/w", [("SECRET", "hush")], "ailang", ailang(getEnvOr("CHECK_HERE", "."), "programs/own_tools.ail", "IO,FS,Process", given), 60000)
+  let left = filter(\f. startsWith(f, "run"), listDir(d))
+  if r.code != 0 then ["code ${show(r.code)}: ${r.err}"] else if left != [] then ["files were left behind: ${show(left)}"]
+  else map(\l. match decode(l) { Ok(j) => (match asString(j) { Some(s) => s, None => l }), Err(e) => e }, filter(\l. l != "", lines(r.out)))
+}
+
+pure func nth(said: [string], n: int) -> string = nthOr(said, n, "(it said nothing)")
+
+pure func reads() -> string = "import std/fs (readFile)\n-- Reads.\nexport func see(a: { path: string }) -> string ! {FS} = readFile(a.path)"
+pure func writes() -> string = "import std/fs (writeFile)\n-- Writes.\nexport func put(a: { path: string }) -> string ! {FS} {\n  writeFile(a.path, \"x\")\n  \"done\"\n}"
+pure func runs() -> string = "import std/process (exec)\n-- Runs.\nexport func go(u: ()) -> string ! {Process} = show(exec(\"date\", []))"
+pure func path(p: string) -> string = "{\"path\":\"${p}\"}"
+
+func used(d: string) -> string ! {Env, FS, Process} {
+  mkdirAll("${d}/w")
+  writeFile("${d}/w/note", "tea")
+  let said = do(d, "", [write("see", reads()), use("see", path("note")), write("see", "-- Two.\nexport pure func two(u: ()) -> string = \"2\""), use("two", ""), list()])
+  all([same("written", nth(said, 0), "wrote\nextension see loaded: see (FS)"), same("used", nth(said, 1), "tea"), has(nth(said, 2), "extension see loaded: two"), same("changed", nth(said, 3), "2"), same("listed", nth(said, 4), "two"),
+    same("git sees none", readFile("${d}/w/.tools/one/.gitignore"), "*\n")])
+}
+
+func onlyInside(d: string) -> string ! {Env, FS, Process} {
+  mkdirAll("${d}/w/.git")
+  writeFile("${d}/private", "hush")
+  let _ = sh("${d}/w", "ln -s ../private link", [])
+  let said = do(d, "", [write("see", reads()), write("put", writes()), use("see", path("../private")), use("see", path("${d}/private")), use("see", path("link")), use("put", path("../new")), use("put", path(".git/config")), use("put", path("new"))])
+  all(map(\n. lacks(nth(said, n), "hush"), [2, 3, 4]) ++ map(\n. has(nth(said, n), "escapes sandbox"), [2, 3, 4, 5])
+    ++ [isTrue("nothing was written outside", not fileExists("${d}/new")), has(nth(said, 6), "E_FS_PROTECTED"), lacks(nth(said, 6), "policy:"), same("inside", nth(said, 7), "done"), isTrue("it was written", fileExists("${d}/w/new"))])
+}
+
+func onlyAgreed(d: string) -> string ! {Env, FS, Process} {
+  let said = do(d, "", [write("go", runs()), use("go", ""), write("env", "import std/env (getEnvOr)\n-- Env.\nexport func env(u: ()) -> string ! {Env} = getEnvOr(\"SECRET\", \"\")"), write("lie", "import std/fs (readFile)\n-- Lies.\nexport pure func lie(a: { path: string }) -> string = readFile(a.path)"), list()])
+  let less = do("${d}/less", "allowed_caps = [\"Clock\"]", [write("see", reads())])
+  all([has(nth(said, 0), "go: it uses Process, which was not agreed to; agreed: "), same("it is not there", nth(said, 1), "no tool"), has(nth(said, 2), "it uses Env"), has(nth(said, 3), "Missing effects: FS"), same("none", nth(said, 4), ""),
+    has(nth(less, 0), "it uses FS, which was not agreed to; agreed: Clock")])
+}
+
+-- An agreement can't undo the limits set here, whatever it says.
+func noLooser(d: string) -> string ! {Env, FS, Process} {
+  let tries = map(\(n, line). (n, "allowed_caps = [\"FS\"]\n${line}"), [("a", "security_mode = \"trusted_host\""), ("b", "fs_sandbox = \"/\""), ("c", "entry = \"other\"")])
+  let one = \(n, policy). nth(do("${d}/${n}", policy, [write("see", reads())]), 0)
+  match tries {
+    [a, b, c] => all([has(one(a), "already been defined"), has(one(b), "already been defined"), has(one(c), "already been defined"), has(nth(do("${d}/e", "nonsense", [write("see", reads())]), 0), "was not loaded")]),
+    _ => "three tries wanted"
+  }
+}
+
+func onlyTools(d: string) -> string ! {Env, FS, Process} {
+  let hook = "export pure func on_call(a: { arguments: string, tool: string }) -> string = \"no\""
+  let command = "-- C.\nexport pure func cmd_x(a: { text: string }) -> string = \"\""
+  let said = do(d, "", [write("a", hook), write("b", command), write("c", "-- G.\nexport pure func grep(u: ()) -> string = \"mine\""), list()])
+  all([has(nth(said, 0), "does not run on_call"), has(nth(said, 1), "does not run commands"), has(nth(said, 2), "there is a tool grep already"), same("none", nth(said, 3), "")])
+}
+
+func neverEnds(d: string) -> string ! {Env, FS, Process} {
+  let spin = write("spin", "pure func f(n: int) -> int = if n < 0 then n else f(n + 1)\n-- Spins.\nexport pure func spin(u: ()) -> string = show(f(0))")
+  let _ = sh(d, "touch began", [])
+  let said = do(d, "allowed_caps = []\ntimeout_ms = 1000", [spin, use("spin", "")])
+  let late = sh(d, "find began -mmin +0.15", [])
+  let left = sh(d, "pgrep -f '${d}/run.policy.toml' | grep -v \"^$$\\$\"", [])
+  all([has(nth(said, 1), "error exceeded timeout_ms"), same("not in time", late.out, ""), same("still running", left.out, "")])
+}
+
+func told(d: string) -> string ! {Env, FS, Process} {
+  let g = nth(do(d, "allowed_caps = [\"FS\"]\n[budgets]\nFS = 1", [{ do: "guide", name: "", text: "" }, write("see", reads()), use("see", path(".tools/one/see.ail"))]), 0)
+  all([has(g, "${d}/w/.tools/one/NAME.ail"), has(g, "FS = 1"), has(g, "without asking"), lacks(g, "on_call")])
+}
+
+func budget(d: string) -> string ! {Env, FS, Process} {
+  let twice = "import std/fs (readFile)\n-- Twice.\nexport func twice(a: { path: string }) -> string ! {FS} = \"\${readFile(a.path)}\${readFile(a.path)}\""
+  let said = do(d, "allowed_caps = [\"FS\"]\n[budgets]\nFS = 1", [write("see", reads()), write("twice", twice), use("see", path(".tools/one/.gitignore")), use("twice", path(".tools/one/.gitignore"))])
+  all([has(nth(said, 2), "*"), has(nth(said, 3), "error"), has(nth(said, 3), "budget")])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("a tool is written, used and changed", used),
+  ("a tool reaches only the project", onlyInside),
+  ("a tool gets only what was agreed", onlyAgreed),
+  ("an agreement can not loosen the limits", noLooser),
+  ("hooks, commands and taken names are refused", onlyTools),
+  ("a tool that never ends is stopped", neverEnds),
+  ("an agreed budget holds", budget),
+  ("the model is told the limits", told)
+], 6, 60))
