@@ -7,7 +7,7 @@ import std/json (Json, JObject, encode, ja, jb, jint, jnum, jo, js, kv)
 import std/list (concat, length as listLen, map)
 import std/option (None, Some)
 import pkg/sunholo/color/convert (toHex)
-import ./spec (Area, AxisSpec, Bar, BinRange, Box, BoxStats, Category, Datum, HeatCell, Line, MarkType, PlotSpec, Point, Rect, Series, XY)
+import ./spec (Area, AxisSpec, Bar, BinRange, Box, BoxStats, Category, Datum, HeatCell, Interval, Line, MarkType, PlotSpec, Point, Rect, Series, XY)
 
 -- Canonical Vega-Lite v5 mark name string.
 export pure func markName(m: MarkType) -> string
@@ -36,7 +36,8 @@ pure func datumToJson(d: Datum) -> Json =
       kv("q3", jnum(q3)),
       kv("max", jnum(hi))
     ]),
-    HeatCell(xc, yc, v) => jo([kv("x", js(xc)), kv("y", js(yc)), kv("value", jnum(v))])
+    HeatCell(xc, yc, v) => jo([kv("x", js(xc)), kv("y", js(yc)), kv("value", jnum(v))]),
+    Interval(x, lo, hi, s) => jo([kv("x", jnum(x)), kv("y", jnum(lo)), kv("y2", jnum(hi)), kv("series", js(s))])
   }
 
 pure func axisJson(ax: AxisSpec) -> Json = {
@@ -44,9 +45,7 @@ pure func axisJson(ax: AxisSpec) -> Json = {
   if ax.title == "" then jo(base) else jo(kv("title", js(ax.title)) :: base)
 }
 
-pure func encodingForDatum(sample: Datum, spec: PlotSpec, layer: Series) -> Json =
-  match sample {
-    XY(_, _, _) => {
+pure func numericEncoding(spec: PlotSpec, extra: [{ key: string, value: Json }]) -> Json = {
       let xEnc = jo([kv("field", js("x")), kv("type", js("quantitative")), kv("axis", axisJson(spec.xAxis))])
       let yEnc = jo([
         kv("field", js("y")),
@@ -62,9 +61,14 @@ pure func encodingForDatum(sample: Datum, spec: PlotSpec, layer: Series) -> Json
           kv("title", js(spec.legend.title)),
           kv("scale", jo([kv("range", colorRange)]))
         ])
-        jo([kv("x", xEnc), kv("y", yEnc), kv("color", cEnc)])
-      } else jo([kv("x", xEnc), kv("y", yEnc)])
-    },
+        jo(concat([kv("x", xEnc), kv("y", yEnc), kv("color", cEnc)], extra))
+      } else jo(concat([kv("x", xEnc), kv("y", yEnc)], extra))
+}
+
+pure func encodingForDatum(sample: Datum, spec: PlotSpec, layer: Series) -> Json =
+  match sample {
+    XY(_, _, _) => numericEncoding(spec, []),
+    Interval(_, _, _, _) => numericEncoding(spec, [kv("y2", jo([kv("field", js("y2"))]))]),
     Category(_, _, _) => jo([
       kv("x", jo([kv("field", js("category")), kv("type", js("nominal")), kv("axis", axisJson(spec.xAxis))])),
       kv("y", jo([kv("field", js("y")), kv("type", js("quantitative")), kv("axis", axisJson(spec.yAxis)), kv("scale", jo([kv("zero", jb(spec.yAxis.zero))]))]))
@@ -94,11 +98,21 @@ pure func encodingForDatum(sample: Datum, spec: PlotSpec, layer: Series) -> Json
     }
   }
 
-pure func layerMarkJson(layer: Series) -> Json =
-  match layer.color {
-    Some(rgb) => jo([kv("type", js(markName(layer.mark))), kv("color", js(toHex(rgb)))]),
-    None => js(markName(layer.mark))
+-- Bands are see-through, so that grid lines and other layers can be seen.
+pure func layerMarkJson(layer: Series) -> Json = {
+  let band = match layer.data {
+    Interval(_, _, _, _) :: _ => [kv("opacity", jnum(0.3))],
+    _ => []
   }
+  let color = match layer.color {
+    Some(rgb) => [kv("color", js(toHex(rgb)))],
+    None => []
+  }
+  match concat(color, band) {
+    [] => js(markName(layer.mark)),
+    extra => jo(kv("type", js(markName(layer.mark))) :: extra)
+  }
+}
 
 pure func firstDatumOrDefault(layers: [Series]) -> Datum =
   match layers {
@@ -118,6 +132,7 @@ pure func flattenData(layers: [Series], acc: [Json]) -> [Json] =
 pure func singleLayerJson(spec: PlotSpec, layer: Series) -> Json = {
   let sample = firstDatumOrDefault([layer])
   jo([
+    kv("data", jo([kv("values", ja(map(datumToJson, layer.data)))])),
     kv("mark", layerMarkJson(layer)),
     kv("encoding", encodingForDatum(sample, spec, layer))
   ])
@@ -131,17 +146,18 @@ export pure func toVegaLite(spec: PlotSpec) -> Json
     kv("$schema", js("https://vega.github.io/schema/vega-lite/v5.json")),
     kv("width", jint(spec.width)),
     kv("height", jint(spec.height)),
-    kv("background", js(toHex(spec.theme.background))),
-    kv("data", jo([kv("values", ja(flattenData(spec.layers, [])))]))
+    kv("background", js(toHex(spec.theme.background)))
   ]
+  -- With several layers each has its own data: shared data would be drawn by every layer
+  let shared = [kv("data", jo([kv("values", ja(flattenData(spec.layers, [])))]))]
   let withTitleField =
     if spec.title == "" then baseFields
     else concat(baseFields, [kv("title", js(spec.title))])
   let fullFields = match spec.layers {
-    [] => concat(withTitleField, [kv("mark", js("point")), kv("encoding", jo([]))]),
+    [] => concat(concat(withTitleField, shared), [kv("mark", js("point")), kv("encoding", jo([]))]),
     [single] => {
       let sample = firstDatumOrDefault([single])
-      concat(withTitleField, [
+      concat(concat(withTitleField, shared), [
         kv("mark", layerMarkJson(single)),
         kv("encoding", encodingForDatum(sample, spec, single))
       ])
