@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- `AGENT.md` says that only the S3 path rule is implemented. No behaviour change.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.

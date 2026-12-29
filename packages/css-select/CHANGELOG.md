@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- `AGENT.md` says that the root element does not match `:first-child` or `:last-child`. No behaviour change.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
