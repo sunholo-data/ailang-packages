@@ -1,5 +1,9 @@
 # Changelog — sunholo/mcp_client
 
+## 0.3.0
+
+- feature: `connectWith` and `encodeInitializeWith` tell the server what your program can do, such as show MCP Apps.
+
 ## 0.2.0
 
 - feature: `request` sends any method in an open session, such as `resources/read`, and gives the result as JSON.

@@ -97,8 +97,8 @@ def marked(s):
     swap('match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => if', '⟦web:match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => ⟧if')
     swap("\n  }) }\n}\n", "\n  })⟦web: }⟧\n}\n")
     swap('session: "", asks: false,', 'session: "",⟦questions: asks: false,⟧')
-    swap('    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "" }, servers: [], found: [], search: search,\n',
-         '⟦web|mcp:    ⟦mcp:mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "" }, servers: [], found: [],⟧⟦web:⟦mcp: ⟧search: search,⟧\n⟧')
+    swap('    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "", apps: false }, servers: [], found: [], search: search,\n',
+         '⟦web|mcp:    ⟦mcp:mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "", apps: false }, servers: [], found: [],⟧⟦web:⟦mcp: ⟧search: search,⟧\n⟧')
     swap("hooks: [onCall(), onResult()] },\n", "hooks: [onCall(), onResult()] }⟦undo|skills:,⟧\n")
     swap('    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },\n', '⟦undo:    undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) }⟦skills:,⟧\n⟧')
     block("skills", "    -- Your own first, so a project can't", "  })⟦web")

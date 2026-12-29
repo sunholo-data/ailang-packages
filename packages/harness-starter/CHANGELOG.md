@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.1
+
+- Uses `mcp_servers` 0.7.0. Nothing changes in what the harness does.
+
 ## 0.20.0
 
 - A card that an MCP server's tool sends (A2UI 1.0) is shown as one, and the model gets its text instead of the raw data.
