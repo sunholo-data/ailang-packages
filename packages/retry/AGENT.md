@@ -23,6 +23,10 @@ let p = { defaultPolicy() | maxAttempts: 5, jitterRatioPct: 25 };
 let wait = jitteredDelayMs(p, 1, seed);
 ```
 
+**Counting attempts.** After `made` failed attempts (1, 2, ...), ask `shouldRetry(p, made, retryable)` and
+wait `delayMs(p, made - 1)`. With the default policy that is 4 attempts with waits of 250, 500 and 1000 ms.
+Passing `made - 1` to `shouldRetry` as well gives one attempt too many.
+
 ## Public API
 
 - `type BackoffStrategy = Fixed | Linear | Exponential`
@@ -33,9 +37,9 @@ let wait = jitteredDelayMs(p, 1, seed);
 - `defaultCircuitConfig() -> CircuitConfig ! {}`
 - `newCircuitBreaker() -> CircuitState ! {}`
 - `clampDelay(ms: int, maxMs: int) -> int ! {}`
-- `delayMs(policy: RetryPolicy, attempt: int) -> int ! {}` — overflow-safe, bounded to `[0, policy.maxDelayMs]`.
+- `delayMs(policy: RetryPolicy, attempt: int) -> int ! {}` — `attempt` counts from 0; overflow-safe, bounded to `[0, policy.maxDelayMs]`.
 - `jitteredDelayMs(policy: RetryPolicy, attempt: int, seed: int) -> int ! {}` — deterministic ±`jitterRatioPct`% jitter from explicit `seed` and `attempt`.
-- `shouldRetry(policy: RetryPolicy, attempt: int, retryable: bool) -> bool ! {}`
+- `shouldRetry(policy: RetryPolicy, attempt: int, retryable: bool) -> bool ! {}` — `attempt` is the number of attempts made so far, so `maxAttempts` is the total.
 - `isRetryableStatus(status: int) -> bool ! {}` — true for `408`, `429`, `500..599`.
 - `parseRetryAfterMs(header: string, nowMs: int) -> Option[int] ! {}` — integer delta-seconds or RFC 9110 IMF-fixdate relative to `nowMs`.
 - `allowRequest(cfg: CircuitConfig, state: CircuitState, nowMs: int) -> (bool, CircuitState) ! {}`
