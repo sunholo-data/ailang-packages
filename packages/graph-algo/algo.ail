@@ -11,6 +11,7 @@ import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
 import std/set (Set)
 import std/set as S
+import std/string (join)
 import pkg/sunholo/deque/deque (Deque, empty as dqEmpty, pushBack as dqPushBack, pushFront as dqPushFront, popFront as dqPopFront)
 import pkg/sunholo/graph_core/graph (
   Edge, Graph, NodeId,
@@ -241,6 +242,8 @@ pure func kahnLoop(g: Graph, q: Deque[NodeId], indeg: Map[NodeId, int], accRev: 
     }
   }
 
+pure func sepArrow() -> string ! {} = " -> "
+
 export pure func topoSort(g: Graph) -> Result[[NodeId], string] ! {}
 ensures { match result { Ok(order) => listLen(order) == nodeCount(g), Err(msg) => msg != "" } }
 {
@@ -250,7 +253,13 @@ ensures { match result { Ok(order) => listLen(order) == nodeCount(g), Err(msg) =
     let initDeg = foldl(\dm u. M.insert(dm, u, listLen(inNeighbors(g, u))), M.empty(), ns);
     let initQ = foldl(\dq u. if M.getOrElse(initDeg, u, 0) == 0 then dqPushBack(u, dq) else dq, dqEmpty(), ns);
     let order = kahnLoop(g, initQ, initDeg, []);
-    if listLen(order) != nodeCount(g) then Err("graph contains a cycle")
+    if listLen(order) != nodeCount(g) then
+      Err(
+        match findCycle(g) {
+          Some(cyc) => "graph contains a cycle: ${join(sepArrow(), cyc)}",
+          None => "graph contains a cycle"
+        }
+      )
     else Ok(order)
   }
 }
@@ -309,6 +318,132 @@ ensures { nodeCount(g) > 0 || not result }
     let hasSelfLoop = foldl(\acc u. acc || hasEdge(g, u, u), false, ns);
     if hasSelfLoop then true
     else undirHasCycleNodes(g, ns, S.empty())
+  }
+}
+
+type CycleState = {
+  path: [NodeId],
+  onPath: Set[NodeId],
+  seen: Set[NodeId],
+  cycle: Option[[NodeId]]
+}
+
+pure func cycleInit() -> CycleState ! {} =
+  { path: [], onPath: S.empty(), seen: S.empty(), cycle: None }
+
+-- The current path is stored deepest-first ([cur, ..., start]); the cycle is the
+-- path segment from v back to the current node, closed by v again, so the result
+-- reads in edge order ([v, ..., cur, v]).
+pure func cycleFromPath(pathRev: [NodeId], v: NodeId, walked: [NodeId]) -> [NodeId] ! {} =
+  match pathRev {
+    [] => listRev(walked ++ [v]) ++ [v],
+    x :: rest =>
+      if x == v then listRev(walked ++ [v]) ++ [v]
+      else cycleFromPath(rest, v, walked ++ [x])
+  }
+
+pure func cyclePop(st: CycleState) -> CycleState ! {} =
+  match st.path {
+    x :: rest => { path: rest, onPath: S.remove(st.onPath, x), seen: st.seen, cycle: st.cycle },
+    [] => st
+  }
+
+pure func dirCycleNbrs(g: Graph, u: NodeId, nbrs: [(NodeId, float)], st: CycleState) -> CycleState ! {} =
+  match st.cycle {
+    Some(_) => st,
+    None =>
+      match nbrs {
+        [] => st,
+        (v, _) :: rest =>
+          if S.member(st.onPath, v) then
+            { st | cycle: Some(cycleFromPath(st.path, v, [])) }
+          else if S.member(st.seen, v) then dirCycleNbrs(g, u, rest, st)
+          else {
+            let st1 = { path: v :: st.path, onPath: S.insert(st.onPath, v), seen: S.insert(st.seen, v), cycle: None };
+            let st2 = dirCycleNbrs(g, v, neighbors(g, v), st1);
+            if st2.cycle == None then dirCycleNbrs(g, u, rest, cyclePop(st2))
+            else st2
+          }
+      }
+  }
+
+-- DFS cycle search on a directed graph: any neighbor already on the current path
+-- closes a cycle (self-loops included, since u is on its own path).
+pure func dirCycleFind(g: Graph, ns: [NodeId], st: CycleState) -> CycleState ! {} =
+  match ns {
+    [] => st,
+    u :: rest =>
+      match st.cycle {
+        Some(_) => st,
+        None =>
+          if S.member(st.seen, u) then dirCycleFind(g, rest, st)
+          else {
+            let st0 = { path: u :: st.path, onPath: S.insert(st.onPath, u), seen: S.insert(st.seen, u), cycle: None };
+            let st1 = dirCycleNbrs(g, u, neighbors(g, u), st0);
+            dirCycleFind(g, rest, if st1.cycle == None then cyclePop(st1) else st1)
+          }
+      }
+  }
+
+pure func undirCycleNbrsFind(
+  g: Graph,
+  u: NodeId,
+  parent: Option[NodeId],
+  nbrs: [(NodeId, float)],
+  st: CycleState
+) -> CycleState ! {} =
+  match st.cycle {
+    Some(_) => st,
+    None =>
+      match nbrs {
+        [] => st,
+        (v, _) :: rest => {
+          let isParent = match parent { Some(p) => v == p, None => false };
+          if isParent then undirCycleNbrsFind(g, u, parent, rest, st)
+          else if S.member(st.onPath, v) then
+            { st | cycle: Some(cycleFromPath(st.path, v, [])) }
+          else if S.member(st.seen, v) then undirCycleNbrsFind(g, u, parent, rest, st)
+          else {
+            let st1 = { path: v :: st.path, onPath: S.insert(st.onPath, v), seen: S.insert(st.seen, v), cycle: None };
+            let st2 = undirCycleNbrsFind(g, v, Some(u), neighbors(g, v), st1);
+            if st2.cycle == None then undirCycleNbrsFind(g, u, parent, rest, cyclePop(st2))
+            else st2
+          }
+        }
+      }
+  }
+
+-- DFS cycle search on an undirected graph: skip the edge back to the immediate
+-- parent; any other neighbor already on the current path closes a cycle.
+pure func undirCycleFind(g: Graph, ns: [NodeId], st: CycleState) -> CycleState ! {} =
+  match ns {
+    [] => st,
+    u :: rest =>
+      match st.cycle {
+        Some(_) => st,
+        None =>
+          if S.member(st.seen, u) then undirCycleFind(g, rest, st)
+          else {
+            let st0 = { path: u :: st.path, onPath: S.insert(st.onPath, u), seen: S.insert(st.seen, u), cycle: None };
+            let st1 = undirCycleNbrsFind(g, u, None, neighbors(g, u), st0);
+            undirCycleFind(g, rest, if st1.cycle == None then cyclePop(st1) else st1)
+          }
+      }
+  }
+
+-- One cycle of the graph, given in traversal order and closed by repeating its
+-- first node (e.g. ["a", "b", "a"]; a self-loop yields [x, x]). None if the
+-- graph is acyclic or empty. The choice of cycle and its start node are
+-- deterministic (sorted node and neighbor order, Axiom A1).
+export pure func findCycle(g: Graph) -> Option[[NodeId]] ! {}
+ensures { match result { Some(c) => listLen(c) >= 2, None => true } }
+{
+  if nodeCount(g) == 0 then None
+  else {
+    let done =
+      if g.directed then dirCycleFind(g, nodes(g), cycleInit())
+      else undirCycleFind(g, nodes(g), cycleInit());
+    done.cycle
   }
 }
 

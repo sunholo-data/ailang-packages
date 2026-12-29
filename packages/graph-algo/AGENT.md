@@ -6,7 +6,7 @@ Pure graph algorithms over `sunholo/graph_core.Graph`, using `sunholo/deque` for
 ## Quick start
 ```ailang
 import pkg/sunholo/graph_core/graph (empty, addEdge)
-import pkg/sunholo/graph_algo/algo (bfs, dfs, dijkstra, shortestPath, topoSort, kruskalMst, pageRank)
+import pkg/sunholo/graph_algo/algo (bfs, dfs, dijkstra, shortestPath, topoSort, findCycle, kruskalMst, pageRank)
 
 let g = addEdge(addEdge(empty(true), "a", "b", 1.0), "b", "c", 2.5);
 let sp = shortestPath(g, "a", "c");
@@ -20,6 +20,7 @@ let sp = shortestPath(g, "a", "c");
 - `bellmanFord(g: Graph, start: NodeId) -> Result[(Map[NodeId, float], Map[NodeId, NodeId]), string]`
 - `topoSort(g: Graph) -> Result[[NodeId], string]`
 - `hasCycle(g: Graph) -> bool`
+- `findCycle(g: Graph) -> Option[[NodeId]]`
 - `connectedComponents(g: Graph) -> [[NodeId]]`
 - `tarjanScc(g: Graph) -> [[NodeId]]`
 - `kruskalMst(g: Graph) -> ([Edge], float)`
@@ -29,7 +30,8 @@ let sp = shortestPath(g, "a", "c");
 - Deterministic tie-breaking via `std/map` sorted keys (`graph_core.nodes`, `neighbors`).
 - `dijkstra` and `shortestPath` assume non-negative edge weights; use `bellmanFord` when negative weights or negative cycles may be present.
 - `bellmanFord` detects negative cycles reachable from `start` and returns `Err(...)`.
-- `topoSort` requires a directed graph (`Err` on undirected graphs or cycles).
+- `topoSort` requires a directed graph (`Err` on undirected graphs or cycles). On a cycle it names one cycle in edge order in the error message, e.g. `graph contains a cycle: a -> b -> d -> a`.
+- `findCycle` returns one cycle of the graph in traversal order, closed by repeating its first node (`Some(["a", "b", "d", "a"])`; a self-loop yields `Some(["x", "x"])`), or `None` when the graph is empty or acyclic. It works on directed and undirected graphs; which cycle is returned (and its start node) is deterministic — sorted node and neighbor order.
 - `connectedComponents` returns weakly connected components for directed graphs and connected components for undirected graphs, each sorted ascending and ordered by first node.
 - `tarjanScc` returns each strongly connected component sorted ascending, and the outer list sorted by each component's first node.
 - `kruskalMst` sorts edges by `(weight, from, to)`, skips self-loops, and returns a minimum spanning forest for disconnected graphs.

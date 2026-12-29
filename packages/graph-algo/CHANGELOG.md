@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- New `findCycle(g) -> Option[[NodeId]]`: returns one cycle of the graph in traversal order, closed by repeating its first node (`Some(["a", "b", "d", "a"])`; a self-loop yields `Some(["x", "x"])`), or `None` when the graph is empty or acyclic. Works on directed and undirected graphs; the cycle returned (and its start node) is deterministic — sorted node and neighbor order.
+- `topoSort` names the cycle in its error message: `Err("graph contains a cycle: a -> b -> d -> a")` (falls back to `"graph contains a cycle"` if no cycle is located). The `Ok`/`Err` type is unchanged.
+- No existing export changed type, effect row, or semantics.
+- Uses `sunholo/graph_core` 0.1.1, `sunholo/pqueue` 0.1.1, `sunholo/deque` 0.1.1.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
