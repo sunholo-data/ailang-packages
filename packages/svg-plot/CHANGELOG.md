@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Two or more bar or box layers with the same categories stand side by side. Before, they were drawn at the same place and the last one hid the others.
+- Two or more histogram layers are half transparent, so that all of them can be seen.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

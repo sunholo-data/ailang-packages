@@ -2,7 +2,7 @@
 
 Layer 2 pure MessagePack binary codec package (`[effects] max = []`, zero external package dependencies).
 
-Requires AILANG >=1.8.0 (Core-3 std/bytes + std/deflate; this package uses Core-3 `std/bytes`). Local development keeps `ailang = ">=1.6.4"` in `ailang.toml`.
+Requires AILANG >=1.7.0 (`std/bytes`).
 
 ## Import Paths
 

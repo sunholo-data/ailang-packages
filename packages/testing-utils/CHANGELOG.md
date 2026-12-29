@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- `passed` turns the result of an assertion into the `bool` that a `test` block needs, and shows the assertion's message when it fails.
+- `AGENT.md` shows assertions inside a `test` block. The examples before did not work in one.
+
 ## 0.2.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
