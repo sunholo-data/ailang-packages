@@ -1,17 +1,19 @@
 -- sunholo/worker_rpc/session — Thin std/process + std/stream worker session adapters.
 module sunholo/worker_rpc/session
 
-import std/bytes (fromString)
+import std/bytes (fromString, length as byteLength)
 import std/process (
-  ProcessHandle, ProcessError,
+  ProcessHandle, ProcessError, NotFound,
+  exec,
   spawnProcessResult, writeProcessStdin, closeProcessStdin, cancelProcess
 )
 import std/result (Result, Ok, Err)
 import std/stream (
   SelectOptions, SelectStopReason, StreamEvent, SourceText, ProcessExited, StreamError,
-  asyncExecProcessLines, selectEventsWith, cancelProcessSource
+  asyncExecProcessLines, selectEventsFold, selectEventsWith, cancelProcessSource
 )
 import std/string (length, trim)
+import ./env (WorkerEnv, InheritAll, KeepOnly, baseNames, cleanCommand, problem)
 import ./protocol (
   FrameError, RpcRequest, RpcResponse, TransportError, WorkerExited, WorkerTimeout,
   decodeResponse, encodeBatch, encodeRequest, formatFrameError
@@ -27,13 +29,38 @@ export type ManagedWorker = {
 pure func mapProcessErr(err: ProcessError) -> FrameError =
   TransportError(show(err))
 
--- Spawn a persistent worker subprocess with writable stdin pipe.
+-- Spawn a persistent worker subprocess with writable stdin pipe. It gets the variables of env.baseNames() and no others.
 export func startWorker(cmd: string, args: [string]) -> Result[ManagedWorker, FrameError] ! {Process}
 requires { cmd != "" }
 ensures { match result { Ok(w) => w.cmd == cmd, Err(_) => true } } =
-  match spawnProcessResult(cmd, args) {
-    Ok(h) => Ok({ cmd: cmd, args: args, handle: h }),
-    Err(e) => Err(mapProcessErr(e))
+  startWorkerWith(KeepOnly(baseNames()), cmd, args)
+
+-- startWorker, with the environment variables that the worker gets.
+export func startWorkerWith(env: WorkerEnv, cmd: string, args: [string]) -> Result[ManagedWorker, FrameError] ! {Process}
+requires { cmd != "" }
+ensures { match result { Ok(w) => w.cmd == cmd, Err(_) => true } } =
+  let why = problem(env, cmd) in
+  if why != "" then Err(TransportError(why))
+  else
+    match missing(env, cmd) {
+      Err(e) => Err(e),
+      Ok(_) =>
+        let c = cleanCommand(env, cmd, args) in
+        match spawnProcessResult(c.cmd, c.args) {
+          Ok(h) => Ok({ cmd: cmd, args: args, handle: h }),
+          Err(e) => Err(mapProcessErr(e))
+        }
+    }
+
+-- Started through sh, a program that isn't there would look like one that started and ended.
+func missing(env: WorkerEnv, cmd: string) -> Result[(), FrameError] ! {Process} =
+  match env {
+    InheritAll => Ok(()),
+    KeepOnly(_) =>
+      match exec("sh", ["-c", "command -v \"$1\" >/dev/null 2>&1", "worker_rpc", cmd]) {
+        Err(e) => Err(mapProcessErr(e)),
+        Ok(out) => if out.exitCode == 0 then Ok(()) else Err(mapProcessErr(NotFound(cmd)))
+      }
   }
 
 -- Write a raw UTF-8 NDJSON frame to the worker's stdin pipe.
@@ -74,6 +101,7 @@ ensures { match result { Ok(_) => true, Err(e) => length(formatFrameError(e)) > 
 
 -- Spawn a subprocess whose stdout emits NDJSON lines and dispatch decoded RpcResponses
 -- to onResponse until it returns false, the process exits, or timeouts expire.
+-- The subprocess gets the variables of env.baseNames() and no others.
 export func streamResponses(
   cmd: string,
   args: [string],
@@ -83,21 +111,69 @@ export func streamResponses(
   maxDurationMs: int,
   onResponse: (Result[RpcResponse, FrameError] -> bool ! {e})
 ) -> SelectStopReason ! {Stream, Process, e}
-requires { cmd != "" && sourceName != "" && maxLineBytes > 0 && idleTimeoutMs >= 0 && maxDurationMs >= 0 } =
-  let src = asyncExecProcessLines(cmd, args, sourceName, maxLineBytes) in
+requires { cmd != "" && problem(KeepOnly([]), cmd) == "" && sourceName != "" && maxLineBytes > 0 && idleTimeoutMs >= 0 && maxDurationMs >= 0 } =
+  streamResponsesWith(KeepOnly(baseNames()), cmd, args, sourceName, maxLineBytes, idleTimeoutMs, maxDurationMs, onResponse)
+
+-- streamResponses, with the environment variables that the subprocess gets.
+export func streamResponsesWith(
+  env: WorkerEnv,
+  cmd: string,
+  args: [string],
+  sourceName: string,
+  maxLineBytes: int,
+  idleTimeoutMs: int,
+  maxDurationMs: int,
+  onResponse: (Result[RpcResponse, FrameError] -> bool ! {e})
+) -> SelectStopReason ! {Stream, Process, e}
+requires { cmd != "" && problem(env, cmd) == "" && sourceName != "" && maxLineBytes > 0 && idleTimeoutMs >= 0 && maxDurationMs >= 0 } =
+  let c = cleanCommand(env, cmd, args) in
+  let src = asyncExecProcessLines(c.cmd, c.args, sourceName, 1) in
   let opts = { idleTimeoutMs: idleTimeoutMs, maxDurationMs: maxDurationMs } in
   let reason = selectEventsWith([src], opts, \ev.
-    match ev {
-      SourceText(_, line) =>
-        if trim(line) == "" then true
-        else onResponse(decodeResponse(line)),
-      ProcessExited(_, code) =>
-        if code == 0 then false
-        else onResponse(Err(WorkerExited(code, "process exited non-zero"))),
-      StreamError(se) =>
-        onResponse(Err(WorkerTimeout(show(se)))),
-      _ => true
+    match heard(ev, maxLineBytes) {
+      Nothing => true,
+      Ended => false,
+      Heard(r) => onResponse(r)
     }
   ) in
   let _ = cancelProcessSource(src) in
   reason
+
+-- streamResponsesWith that carries a value along: `step` gets it with each response, and gives the next one and whether to
+-- go on. The result is the last value.
+export func foldResponses[s, e](
+  env: WorkerEnv,
+  cmd: string,
+  args: [string],
+  maxLineBytes: int,
+  idleTimeoutMs: int,
+  maxDurationMs: int,
+  start: s,
+  step: (s, Result[RpcResponse, FrameError]) -> (s, bool) ! {e}
+) -> (s, SelectStopReason) ! {Stream, Process, e}
+requires { cmd != "" && problem(env, cmd) == "" && maxLineBytes > 0 && idleTimeoutMs >= 0 && maxDurationMs >= 0 } =
+  let c = cleanCommand(env, cmd, args) in
+  let src = asyncExecProcessLines(c.cmd, c.args, "worker", 1) in
+  let got = selectEventsFold([src], { idleTimeoutMs: idleTimeoutMs, maxDurationMs: maxDurationMs }, start, \so ev.
+    match heard(ev, maxLineBytes) {
+      Nothing => (so, true),
+      Ended => (so, false),
+      Heard(r) => step(so, r)
+    }
+  ) in
+  let _ = cancelProcessSource(src) in
+  got
+
+type Event = Nothing | Ended | Heard(Result[RpcResponse, FrameError])
+
+pure func heard(ev: StreamEvent, maxLineBytes: int) -> Event =
+  match ev {
+    SourceText(_, line) =>
+      if trim(line) == "" then Nothing
+      else if byteLength(fromString(line)) > maxLineBytes
+      then Heard(Err(TransportError("a line is longer than ${show(maxLineBytes)} bytes")))
+      else Heard(decodeResponse(line)),
+    ProcessExited(_, code) => if code == 0 then Ended else Heard(Err(WorkerExited(code, "process exited non-zero"))),
+    StreamError(se) => Heard(Err(WorkerTimeout(show(se)))),
+    _ => Nothing
+  }

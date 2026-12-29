@@ -1,0 +1,65 @@
+-- What child processes really receive. Starts sh, awk, env, printf and cat:
+--   WORKER_RPC_PROBE=secret ailang run --caps Process,Stream --entry main live_check.ail
+module sunholo/worker_rpc/live_check
+
+import std/bytes (toString)
+import std/list (filterMap)
+import std/option (Option, Some, None, getOrElse)
+import std/process (exec)
+import std/result (Result, Ok, Err)
+import std/stream (HandlerStopped)
+import std/string (contains, join, startsWith)
+import ./env (WorkerEnv, KeepOnly, InheritAll, baseAnd, baseNames, cleanCommand)
+import ./protocol (FrameError, RpcResponse, TransportError, WorkerExited, formatFrameError)
+import ./session (foldResponses, startWorker, startWorkerWith, streamResponses, streamResponsesWith, stopWorker)
+
+func said(env: WorkerEnv, cmd: string, args: [string]) -> string ! {Process} {
+  let c = cleanCommand(env, cmd, args)
+  match exec(c.cmd, c.args) { Ok(o) => "${show(o.exitCode)}:${toString(o.stdout)}", Err(e) => show(e) }
+}
+
+-- The child answers with the probe variable as an exit code: 3 if it is there, 4 if not.
+pure func probe() -> [string] = ["-c", "if [ -n \"$WORKER_RPC_PROBE\" ]; then exit 3; else exit 4; fi"]
+
+pure func isExit(r: Result[RpcResponse, FrameError], code: int) -> bool = match r { Err(WorkerExited(c, _)) => c == code, _ => false }
+
+-- True when the only thing heard is the exit code expected: a wrong one goes on, and the stream then closes by itself.
+func exits(env: Option[WorkerEnv], cmd: string, args: [string], code: int) -> bool ! {Process, Stream} =
+  match env {
+    None => streamResponses(cmd, args, "w", 1000, 5000, 5000, \r. not isExit(r, code)) == HandlerStopped,
+    Some(e) => streamResponsesWith(e, cmd, args, "w", 1000, 5000, 5000, \r. not isExit(r, code)) == HandlerStopped
+  }
+
+func tooLong(n: int) -> bool ! {Process, Stream} =
+  streamResponses("sh", ["-c", "echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0123456789\"}'; exit 1"], "w", n, 5000, 5000,
+    \r. match r { Err(TransportError(m)) => not contains(m, "longer than"), _ => true }) == HandlerStopped
+
+pure func wrong(name: string, ok: bool) -> Option[string] = if ok then None else Some(name)
+
+export func main() -> string ! {Process, Stream}
+ensures { startsWith(result, "OK") }
+{
+  let home = said(KeepOnly(["HOME"]), "env", [])
+  let odd = said(KeepOnly(["PATH"]), "printf", ["%s|", "a b", "", "*", "$HOME", "l1\nl2", "-u", "é"])
+  let (sum, _) = foldResponses(baseAnd([]), "printf", ["{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":1}\n", "1", "2", "4"], 1000, 5000, 5000, 0,
+    \n r. match r { Ok(a) => (n + getOrElse(a.id, 100), true), Err(_) => (n, false) })
+  let started = match startWorker("cat", []) { Ok(w) => match stopWorker(w) { Ok(_) => true, Err(_) => false }, Err(_) => false }
+  let missing = match startWorker("no-such-program", []) { Err(e) => contains(formatFrameError(e), "NotFound"), Ok(_) => false }
+  let refused = match startWorker("A=1", []) { Err(_) => true, Ok(_) => false }
+  let bad = filterMap(\p. match p { (name, ok) => wrong(name, ok) }, [
+    ("run this with WORKER_RPC_PROBE set", exits(Some(InheritAll), "sh", probe(), 3)),
+    ("streamResponses hides the probe", exits(None, "sh", probe(), 4)),
+    ("a named variable arrives", exits(Some(baseAnd(["WORKER_RPC_PROBE"])), "sh", probe(), 3)),
+    ("only named variables", startsWith(home, "0:") && contains(home, "HOME=") && not contains(home, "PATH=") && not contains(home, "SHLVL=") && not contains(home, "PWD=")),
+    ("names that match only in part", said(KeepOnly(["PATH", "HOM", "HOME X", "*"]), "sh", ["-c", "echo \"[$HOME]\""]) == "0:[]\n"),
+    ("arguments unchanged", odd == "0:a b||*|$HOME|l1\nl2|-u|é|"),
+    ("exit code", said(KeepOnly(["PATH"]), "sh", ["-c", "exit 7"]) == "7:"),
+    ("a missing program", exits(None, "no-such-program", [], 127)),
+    ("startWorker starts and stops", started),
+    ("startWorker reports a missing program", missing),
+    ("startWorker refuses A=1", refused),
+    ("foldResponses adds up", sum == 7),
+    ("maxLineBytes is kept", tooLong(20) && not tooLong(1000))
+  ])
+  if bad == [] then "OK: child processes get only the variables they were given" else "FAIL: ${join("; ", bad)}"
+}
