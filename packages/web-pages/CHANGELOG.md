@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- With `documents` 0.2.0.
+
 ## 0.2.0
 
 - `callWith` and `markdownWith` also read scanned PDFs, with the OCR you choose. `call` and `markdown` still don't.
