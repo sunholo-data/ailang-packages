@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Read bare carriage returns as CSV record separators and preserve them inside quotes.
+
 ## 0.2.1
 
 - Uses `csv` 0.1.2, so both can be installed together. No other change.
