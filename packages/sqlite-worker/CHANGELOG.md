@@ -12,6 +12,7 @@
 - **Breaking:** `buildArgs` takes only the configuration. New: `stdinScript`.
 - **Breaking:** needs a POSIX `sh`, and a `--process-allowlist` has to allow it.
 - `AGENT.md` no longer calls the values parameters: they are quoted text. One statement takes about 25 ms instead of 12.
+- The licence text and the list of sources (`[attribution]`) are in the package.
 - `live_check.ail` checks with the real `sqlite3` what is stored and returned.
 - Uses `sunholo/worker_rpc` 0.2.0. Needs AILANG 1.7.0.
 

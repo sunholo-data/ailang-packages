@@ -8,6 +8,7 @@
 - Needs AILANG 1.7.0.
 - New module `env` (`WorkerEnv`, `baseNames`, `baseAnd`, `cleanCommand`, `problem`), and `startWorkerWith`, `streamResponsesWith` and `foldResponses` in `session`.
 - `maxLineBytes` of `streamResponses` was passed on as a priority and limited nothing. A longer line now gives `TransportError`.
+- The licence text and the list of sources (`[attribution]`) are in the package.
 - `live_check.ail` checks with real programs what a child receives.
 
 ## 0.1.1
