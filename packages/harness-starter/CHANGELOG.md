@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.0
+
+- The model can look things up in AILANG's documentation, and send the AILANG team feedback if you ask it to, through AILANG's own MCP server. Nothing is
+  sent there but what it looks up or you report. To turn it off, put `"ailang": { "enabled": false }` under `mcpServers` in `~/.harness/mcp.json`.
+
 ## 0.18.0
 
 Security fix. Commands, extensions and MCP servers got every environment variable except the model and search keys. Now they get only the ones

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- `ailang()` in `config`: AILANG's own public server, with its documentation, examples and standard library, and a way to send feedback. It needs no login.
+- `extra` in `pool`: servers your harness comes with, less those the person's files name. So they can put another in place of one, or turn it off.
+
 ## 0.4.0
 
 Security fix. Local servers got every environment variable except those in `hidden`, so a key nobody had thought of could be read.
