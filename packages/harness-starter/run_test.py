@@ -517,6 +517,15 @@ def test_rewind_goes_back_with_the_files_in_a_new_session(run, tmp_path):
     assert (tmp_path / "f").read_text() == "two"
 
 
+def test_a_card_from_an_mcp_server_is_shown(run, tmp_path):
+    server = pathlib.Path(__file__).parent.parent / "mcp-servers/test_server.py"
+    (tmp_path / "home/.harness").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "home/.harness/mcp.json").write_text(json.dumps({"mcpServers": {"s": {"command": sys.executable, "args": [str(server), "stdio", "cards"]}}}))
+    seen, lines = run([{"tools": [("mcp__s__weather", {})]}, {"say": "ok"}], "go")
+    assert held(seen[1], "result") == ["It is 3 degrees in Ulm.\n(The person has seen this as a card.)"]
+    assert any("3 degrees" in x and "Ulm." not in x for x in lines)
+
+
 def test_signing_in_to_an_mcp_server(run, tmp_path):
     spec = importlib.util.spec_from_file_location("test_service", pathlib.Path(__file__).parent.parent / "mcp-login/test_service.py")
     m = importlib.util.module_from_spec(spec)

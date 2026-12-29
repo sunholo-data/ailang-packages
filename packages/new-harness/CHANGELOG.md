@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+- New harnesses show the cards that MCP servers' tools send.
+
 ## 0.5.0
 
 - From `harness_starter` 0.19.0: a harness with the part `mcp` can look things up in AILANG's documentation.

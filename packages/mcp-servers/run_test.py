@@ -48,6 +48,28 @@ def test_a_local_server(do, tmp_path):
     assert json.loads(out[1]) == {"kept": True, "keys": [], "token": True, "args": ["a b", "$HOME"], "cwd": tmp_path.name}
 
 
+CARDS = [("s__weather", {}), ("s__gone", {}), ("s__only_card", {}), ("s__weather", {})]
+
+
+def cards_are_right(said, out):
+    assert said["tools"] == ["mcp__s__weather", "mcp__s__gone", "mcp__s__only_card"]  # the one for buttons is left out
+    assert out[0] == out[3] == "It is 3 degrees in Ulm.\n=== card\nUlm\n\n3 degrees"
+    assert out[1] == "It is 3 degrees in Ulm."  # its layout is missing
+    assert out[2] == "Just a card\n=== card\nJust a card"  # with no text, the model gets the card's
+
+
+def test_cards_from_a_local_server(do, tmp_path):
+    s = {"s": local(tmp_path, "cards")}
+    cards_are_right(*do(s, *CARDS))
+    cards_are_right(*do(s, *CARDS))  # from the saved list
+    saved = tmp_path / "state/s.json"
+    old = json.loads(saved.read_text())
+    for t in old["tools"]:
+        del t["layouts"]
+    saved.write_text(json.dumps(old))
+    cards_are_right(*do(s, *CARDS))  # a list from before cards is read again
+
+
 def test_large_answers_and_answers_in_pieces(do, tmp_path):
     _, out = do({"s": local(tmp_path)}, ("s__big", {"n": 700_000}), ("s__pieces", {}), ("s__echo", {"text": "x" * 100_000}))
     assert out == ["é" * 700_000, "in pieces", "x" * 100_000]
@@ -100,6 +122,14 @@ def web():
 def test_a_remote_server(do, web):
     said, out = do({"w": {"type": "http", "url": web, "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}}}, ("w__echo", {"text": "hi"}), ("w__fail", {}))
     assert len(said["tools"]) == 9 and out == ["hi", "error: it broke"]
+
+
+def test_cards_from_a_remote_server(do):
+    p = subprocess.Popen([sys.executable, HERE / "test_server.py", "http", "open", "cards"], stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"]})
+    try:
+        cards_are_right(*do({"s": {"type": "http", "url": f"http://127.0.0.1:{p.stdout.readline().strip()}/mcp"}}, *CARDS))
+    finally:
+        p.kill()
 
 
 def test_a_remote_server_that_wants_a_login(do, web):
