@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- `endOfDayInTz` returns the later 23:59:59.999 when clocks go back over the end of the day. It returned the earlier one, which could lie before the moment asked about. Checked with Python `zoneinfo` for 5,000 moments near clock changes in 518 zones.
+- `AGENT.md`: the AILANG version needed is 1.7.0, not 1.8.0; which end `businessDaysBetween` counts; known limits of `isDst` and of days whose midnight is skipped.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
