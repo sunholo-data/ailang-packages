@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Raises the AILANG floor from `>=1.6.4` to `>=1.7.0`: the package depends on `sunholo/stats_desc` 0.2.0, which itself requires AILANG `>=1.7.0`, so 0.3.0 never worked on 1.6.x despite declaring it. No behaviour change.
+
 ## 0.3.0
 
 - New: `dropFirstCategory` removes the first category of a one-hot encoder, for models with an intercept.
