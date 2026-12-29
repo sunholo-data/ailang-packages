@@ -8,7 +8,7 @@ Pure complex arithmetic, FFT/IFFT (iterative Cooley-Tukey radix-2 with exact DFT
 
 - `sunholo/fft/complex` — `Complex` record and arithmetic (`cMag` uses overflow-safe `std/math.hypot`).
 - `sunholo/fft/window` — Symmetric `hannWindow`, `hammingWindow`, `blackmanWindow`, and `applyWindow`.
-- `sunholo/fft/fft` — `isPowerOfTwo`, `nextPowerOfTwo`, `fft`, `ifft`, `rfft`, `magnitudes`, `powerSpectrum`, `fftFreqs`.
+- `sunholo/fft/fft` — `isPowerOfTwo`, `nextPowerOfTwo`, `fft`, `ifft`, `rfft`, `rfftN`, `spectrogram`, `stftFrameCount`, `stftPaddedLength`, `magnitudes`, `powerSpectrum`, `fftFreqs`.
 
 ## Import Paths & Signatures
 
@@ -35,7 +35,8 @@ Symmetric definitions, as in NumPy (`n <= 0 -> []`, `n == 1 -> [1.0]`, `n > 1 ->
 
 ```ailang
 import pkg/sunholo/fft/fft (
-  isPowerOfTwo, nextPowerOfTwo, fft, ifft, rfft, magnitudes, powerSpectrum, fftFreqs
+  isPowerOfTwo, nextPowerOfTwo, fft, ifft, rfft, rfftN, spectrogram,
+  stftFrameCount, stftPaddedLength, magnitudes, powerSpectrum, fftFreqs
 )
 ```
 
@@ -43,6 +44,9 @@ import pkg/sunholo/fft/fft (
 - Non-power-of-two lengths fall back to exact DFT (`O(n^2)`) so arbitrary lengths work cleanly.
 - `ifft(X) = conj(fft(conj(X))) / N`.
 - `rfft(x)` returns length `(n / 2) + 1` as `numpy.fft.rfft` does (`[]` for empty input).
+- `rfftN(x, n)` is `numpy.fft.rfft(x, n)`: truncates `x` to its first `n` samples when longer, zero-pads to `n` when shorter, and returns the length-`(n / 2) + 1` half-spectrum. Returns `None` when `n <= 0` (numpy raises `ValueError` there).
+- `spectrogram(x, windowLength, hop)` is a short-time transform: frames of `windowLength` samples at offsets `0, hop, 2*hop, ...`, with the signal zero-padded (`stftPaddedLength`) so the final frame is full. Each frame is multiplied by the symmetric `hannWindow(windowLength)` and transformed with `rfft`, giving `Some(Array)` of `stftFrameCount(length(x), windowLength, hop)` half-spectra of length `(windowLength / 2) + 1`. Frames are not centered. Returns `None` when `windowLength <= 0` or `hop <= 0`.
+- `stftFrameCount(signalLength, windowLength, hop)` and `stftPaddedLength(signalLength, windowLength, hop)` return the frame count and the zero-padded signal size (smallest length `>=` both `signalLength` and `windowLength` with `(length - windowLength)` a multiple of `hop`).
 - `powerSpectrum(X)` computes `|X[k]|^2`, satisfying Parseval's theorem: `sum(|x|^2) == sum(powerSpectrum(fft(x))) / n`.
 - `fftFreqs(n, sampleRate)` uses the order of `numpy.fft.fftfreq(n, d=1.0/sampleRate)`.
 
