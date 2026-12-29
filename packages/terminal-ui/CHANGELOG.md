@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+New, pure:
+
+- `status`: tells the terminal whether the program works, waits for the person, or has finished or failed, with the Program Status Protocol (OSC 7501). Tern and Rex mark the tab with it and can notify you. Other terminals ignore it.
+
 ## 0.5.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.
