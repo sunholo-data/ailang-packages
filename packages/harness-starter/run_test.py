@@ -1,4 +1,4 @@
-"""Runs the starter against a scripted model on this machine, once as OpenAI and once as Claude. No model is called.
+"""Runs the starter against a scripted model on this machine, once as OpenAI, once as Claude and once as Gemini. No model is called.
 
     uvx pytest run_test.py
 """
@@ -82,7 +82,65 @@ class Claude:
                     yield m["role"], b["text"]
 
 
-@pytest.fixture(params=[OpenAI, Claude], ids=["openai", "claude"])
+class Gemini:
+    model, path, key = "gemini-m", "/v1beta/interactions", "k"
+
+    @staticmethod
+    def env(port):
+        return {"GEMINI_API_KEY": "k", "GEMINI_BASE_URL": f"http://127.0.0.1:{port}"}
+
+    @staticmethod
+    def events(turn, n):
+        steps = [({"type": "thought"}, [{"type": "thought_signature", "signature": f"r{n}"}])]
+        if turn.get("say"):
+            steps.append(({"type": "model_output"}, [{"type": "text", "text": x} for x in turn["say"].splitlines(True)]))
+        for k, (name, a) in enumerate(turn.get("tools", [])):
+            whole = a if isinstance(a, str) else json.dumps(a)
+            steps.append(({"type": "function_call", "id": f"c{n}_{k}", "name": name, "arguments": {}}, [{"type": "arguments_delta", "arguments": p} for p in (whole[:7], whole[7:])]))
+        yield {"event_type": "interaction.created", "interaction": {"status": "in_progress"}}
+        for i, (step, deltas) in enumerate(steps):
+            yield {"event_type": "step.start", "index": i, "step": step}
+            yield from ({"event_type": "step.delta", "index": i, "delta": d} for d in deltas)
+            yield {"event_type": "step.stop", "index": i}
+        if turn.get("end") != "nothing":
+            yield {"event_type": "interaction.completed", "interaction": {"status": "requires_action" if turn.get("tools") else "completed", "usage": {"total_input_tokens": turn.get("in", 0)}}}
+
+    @staticmethod
+    def read(request):
+        assert request["store"] is False and all(s["name"] and isinstance(s["arguments"], dict) for s in request["input"] if s["type"] == "function_call")
+        for s in request["input"]:
+            if s["type"] == "function_result":
+                assert s["name"]
+                yield "result", s["result"][0]["text"]
+            elif s["type"] == "thought":
+                yield "reasoning", s["signature"]
+            elif s["type"] != "function_call":
+                yield {"user_input": "user", "model_output": "assistant"}[s["type"]], s["content"][0]["text"]
+
+
+class Vertex(Gemini):
+    model, path, key = "vertex:gemini-m", "/v1/projects/p/locations/global/interactions", "Bearer t"
+
+    @staticmethod
+    def env(port):
+        return {"GOOGLE_ACCESS_TOKEN": "t", "GOOGLE_CLOUD_PROJECT": "p", "GOOGLE_VERTEX_BASE_URL": f"http://127.0.0.1:{port}"}
+
+
+def test_google_cloud_uses_a_sign_in_that_commands_do_not_see(tmp_path):
+    seen, lines = play(Vertex, tmp_path, [{"tools": [("bash", {"command": "echo token=$GOOGLE_ACCESS_TOKEN"})]}, {"say": "Done."}], "go")
+    assert held(seen[1], "result")[0].startswith("token=\n") and held(seen[1], "reasoning") == ["r1"] and "Done." in text(lines)
+
+
+def test_google_cloud_without_a_project_says_so(tmp_path):
+    seen, lines = play(Vertex, tmp_path, [], "go", env={"GOOGLE_CLOUD_PROJECT": ""})
+    assert not seen and "GOOGLE_CLOUD_PROJECT" in text(lines)
+
+
+APIS = [OpenAI, Claude, Gemini]
+IDS = ["openai", "claude", "gemini"]
+
+
+@pytest.fixture(params=APIS, ids=IDS)
 def run(request, tmp_path):
     return lambda *a, **k: play(request.param, tmp_path, *a, **k)
 
@@ -99,7 +157,7 @@ def play(api, tmp_path, script, *words, stdin="", context="100000", env=None, se
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert self.path == api.path and api.key in (self.headers["Authorization"], self.headers["x-api-key"])
+            assert self.path == api.path and api.key in (self.headers["Authorization"], self.headers["x-api-key"], self.headers["x-goog-api-key"])
             seen.append((list(api.read(request)), [t["name"] for t in request["tools"]]))
             turn = script(*seen[-1]) if callable(script) else script[len(seen) - 1]
             if "status" in turn:
@@ -295,8 +353,8 @@ def test_nothing_to_resume_and_no_room_to_save_are_said(run, tmp_path):
 
 
 def test_a_short_name_a_fetched_key_and_the_sessions_model(run, request, tmp_path):
-    api = OpenAI if "openai" in request.node.name else Claude
-    name = "OPENAI_API_KEY" if api is OpenAI else "ANTHROPIC_API_KEY"
+    api = next(a for a, i in zip(APIS, IDS) if i in request.node.name)
+    name = next(k for k in api.env(0) if k.endswith("_API_KEY"))
 
     def mine(home):
         (home / ".harness").mkdir(exist_ok=True)
@@ -313,9 +371,9 @@ def test_a_short_name_a_fetched_key_and_the_sessions_model(run, request, tmp_pat
 
 
 def test_what_is_wrong_with_the_model_is_said(run, tmp_path):
-    bare = {"HARNESS_MODEL": "", "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": ""}
+    bare = {"HARNESS_MODEL": "", "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": ""}
     said = lambda *words, **env: text(run([], *words, env={**bare, **env})[1])
-    assert "no model called haku; the names are haiku, luna" in said("-m", "haku", "x")
+    assert "no model called haku; the names are haiku, luna, flash-lite" in said("-m", "haku", "x")
     assert "claude-haiku-5-5 needs ANTHROPIC_API_KEY; set it" in said("-m", "haiku", "x")
     assert "no model can run yet" in said("x") and "must be a number" in said("-m", "haiku", "x", ANTHROPIC_API_KEY="k", HARNESS_CONTEXT="lots")
     assert "(no key)" in said("--models").splitlines()[0] and not sessions(tmp_path)

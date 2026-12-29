@@ -5,7 +5,6 @@ import re
 import sys
 
 HERE = pathlib.Path(__file__).parent
-NET = "⟦web|mcp:, Net⟧"
 
 
 def marked(s):
@@ -30,7 +29,7 @@ def marked(s):
         s = s.replace(old, new)
 
     # Effects
-    s = s.replace(", Net, Rand}", NET + "⟦mcp:, Rand⟧}").replace(", Net}", NET + "}")
+    s = s.replace(", Net, Rand}", ", Net⟦mcp:, Rand⟧}")
     # Imports
     whole("web", "import pkg/sunholo/web_pages/web")
     whole("mcp", "import pkg/sunholo/mcp_servers/config", "import pkg/sunholo/mcp_servers/offer", "import pkg/sunholo/mcp_servers/pool", "import pkg/sunholo/mcp_servers/signin")
@@ -54,7 +53,7 @@ def marked(s):
     whole("questions", '  "ask" => Ask.take')
     block("undo", "    let action = decodeAction(", "  }\n}\n\n-- The keys")
     swap("    done.result\n⟧", '    done.result\n⟧⟦!undo:    run(decodeAction(c.name, c.arguments), { edit: "text", seen: "", hidden: hidden() }, noCheck)\n⟧')
-    swap("= modelKeys() ++ Web.keyNames()", "= modelKeys()⟦web: ++ Web.keyNames()⟧")
+    swap("= modelKeys() ++ [\"GOOGLE_ACCESS_TOKEN\"] ++ Web.keyNames()", "= modelKeys() ++ [\"GOOGLE_ACCESS_TOKEN\"]⟦web: ++ Web.keyNames()⟧")
     swap("-- The keys that commands, extensions and MCP servers don't", "-- The keys that commands⟦mcp:, extensions and MCP servers⟧⟦!mcp: and extensions⟧ don't")
     block("undo", "-- The file a call changes, so", "-- ---- Extensions")
     swap('  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) } }',

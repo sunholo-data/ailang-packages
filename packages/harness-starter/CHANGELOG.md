@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.17.0
+
+- Runs on Gemini too, with `sunholo/gemini_messages`: `-m flash-lite`, or any name that starts with `gemini-`.
+- Gemini on Google Cloud (Vertex AI), with a Google sign-in instead of a key: `-m vertex:gemini-3.5-flash-lite`.
+
 ## 0.16.0
 
 - `/login NAME` signs in to a remote MCP server through the browser, and `/logout NAME` forgets it.

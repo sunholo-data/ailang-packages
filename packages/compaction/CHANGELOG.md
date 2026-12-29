@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- `tooLong` knows how Gemini says it.
+
 ## 0.2.0
 
 - New results that are too big to fit are shortened. The model gets the start and end of each. Before, they went whole, so one step
