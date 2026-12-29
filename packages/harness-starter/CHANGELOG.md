@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.3
+
+- With `coding_tools` 0.2.1 and `skills` 0.1.1: a folder that can't be read no longer ends the harness.
+
 ## 0.20.2
 
 - Uses `web_pages` 0.1.1, so it no longer needs an override for `a2ui`.

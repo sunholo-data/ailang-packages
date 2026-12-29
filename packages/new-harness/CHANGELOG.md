@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.3
+
+- New harnesses get `coding_tools` 0.2.1 and `skills` 0.1.1: a folder that can't be read no longer ends them.
+
 ## 0.6.2
 
 - From `harness_starter` 0.20.2: a new harness no longer needs an override for `a2ui`.
