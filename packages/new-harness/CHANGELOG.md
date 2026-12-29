@@ -2,7 +2,7 @@
 
 ## 0.8.1
 
-- With `terminal_ui` 0.6.0. From `harness_starter` 0.22.1.
+- With `terminal_ui` 0.6.0, `compaction` 0.2.2, `sessions` 0.2.2 and `model_choice` 0.3.0. From `harness_starter` 0.22.1.
 
 ## 0.8.0
 
