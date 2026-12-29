@@ -1,18 +1,22 @@
 module sunholo/uri/uri
 
-import std/list (filter, foldl, length as listLen, map as listMap, reverse)
+import std/list (all, any, filter, foldl, length as listLen, map as listMap, reverse)
 import std/map (lookup)
-import std/net (parseQuery, parseUrl, urlEncode)
-import std/option (Some, None)
+import std/net (parseQuery, urlEncode)
+import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
-import std/string (chars, contains, endsWith, join, length as strLen, split, startsWith, substring)
+import std/string (chars, charCode, contains, find, join, length as strLen, split, startsWith, substring, toLower)
 
 -- Order-preserving query parameter pair.
 export type QueryParam = { name: string, value: string } deriving (Eq)
 
--- Parsed URI with decoded query pairs.
+-- Parsed URI. userinfo, host, path and fragment are percent-encoded, exactly as they
+-- appear in the address: "%2F" stays "%2F". Query pairs are decoded.
+-- hasAuthority records that "//" was present, which an empty host cannot show (file:///etc/hosts).
 export type Uri = {
   scheme: string,
+  hasAuthority: bool,
+  userinfo: string,
   host: string,
   port: string,
   path: string,
@@ -25,53 +29,292 @@ export type UriError =
   | InvalidUri(string)
   deriving (Eq)
 
--- Parse an RFC 3986 URI string using std/net.parseUrl and std/net.parseQuery.
-export pure func parse(raw: string) -> Result[Uri, UriError] ! {}
-ensures { strLen(raw) != 0 || (match result { Err(_) => true, Ok(_) => false }) }
-{
-  if strLen(raw) == 0 then
-    Err(InvalidUri("empty URI"))
-  else match parseUrl(raw) {
-    Err(msg) => Err(InvalidUri(msg)),
-    Ok(u) =>
-      let qp = if strLen(u.query) == 0 then [] else parseQuery(u.query);
-      Ok({
-        scheme: u.scheme,
-        host: u.host,
-        port: u.port,
-        path: u.path,
-        query: qp,
-        fragment: u.fragment
-      })
+-- A reference split into its five RFC 3986 components (appendix B), nothing decoded.
+-- None means the component is undefined, which differs from present but empty.
+type Parts = {
+  scheme: Option[string],
+  authority: Option[string],
+  path: string,
+  query: Option[string],
+  fragment: Option[string]
+}
+
+type Authority = { userinfo: string, host: string, port: string }
+
+-- RFC 3986 section 2.2 and 2.3 character sets, and what each component may hold.
+func alphaChars() -> string ! {} = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+func digitChars() -> string ! {} = "0123456789"
+
+func regNameChars() -> string ! {} = "${alphaChars()}${digitChars()}-._~!$&'()*+,;="
+
+func userinfoChars() -> string ! {} = "${regNameChars()}:"
+
+func pathChars() -> string ! {} = "${regNameChars()}:@/"
+
+func fragmentChars() -> string ! {} = "${pathChars()}?"
+
+func isHex(c: string) -> bool ! {} = contains("0123456789abcdefABCDEF", c)
+
+func onlyFrom(allowed: string, s: string) -> bool ! {} = all(\c. contains(allowed, c), chars(s))
+
+func keepOrEncode(allowed: string, c: string) -> string ! {} =
+  if contains(allowed, c) then c else urlEncode(c)
+
+func encodeLoop(allowed: string, cs: [string], acc: [string]) -> string ! {} {
+  match cs {
+    [] => join("", reverse(acc)),
+    "%" :: rest => match rest {
+      h1 :: h2 :: more =>
+        if isHex(h1) && isHex(h2) then encodeLoop(allowed, more, "%${h1}${h2}" :: acc)
+        else encodeLoop(allowed, rest, "%25" :: acc),
+      _ => encodeLoop(allowed, rest, "%25" :: acc)
+    },
+    c :: rest => encodeLoop(allowed, rest, keepOrEncode(allowed, c) :: acc)
   }
 }
 
-func formatAuthority(host: string, port: string) -> string ! {} {
-  let bracketed = if contains(host, ":") && !startsWith(host, "[") then "[${host}]" else host;
-  if strLen(port) == 0 then bracketed else "${bracketed}:${port}"
+-- Percent-encode whatever a component may not hold. Valid %XX is kept, so encoding twice
+-- changes nothing.
+func encodeComponent(allowed: string, s: string) -> string ! {} =
+  encodeLoop(allowed, chars(s), [])
+
+func badEscapeIn(cs: [string]) -> bool ! {} {
+  match cs {
+    [] => false,
+    "%" :: rest => match rest {
+      h1 :: h2 :: more => if isHex(h1) && isHex(h2) then badEscapeIn(more) else true,
+      _ => true
+    },
+    _ :: rest => badEscapeIn(rest)
+  }
+}
+
+func hasBadEscape(s: string) -> bool ! {} = contains(s, "%") && badEscapeIn(chars(s))
+
+func isControl(c: string) -> bool ! {} {
+  let n = charCode(c)
+  n < 32 || n == 127
+}
+
+-- Text before and after the first `sep`; None after it when `sep` is absent.
+func cutAt(s: string, sep: string) -> (string, Option[string]) ! {} {
+  let i = find(s, sep)
+  if i < 0 then (s, None)
+  else (substring(s, 0, i), Some(substring(s, i + strLen(sep), strLen(s))))
+}
+
+func isScheme(s: string) -> bool ! {} =
+  strLen(s) > 0 && contains(alphaChars(), substring(s, 0, 1)) && onlyFrom("${alphaChars()}${digitChars()}+-.", s)
+
+func splitScheme(s: string) -> Result[(Option[string], string), UriError] ! {} {
+  match cutAt(s, ":") {
+    (_, None) => Ok((None, s)),
+    (before, Some(after)) =>
+      if contains(before, "/") then Ok((None, s))
+      else if isScheme(before) then Ok((Some(toLower(before)), after))
+      else Err(InvalidUri("invalid scheme before the first colon"))
+  }
+}
+
+func splitAuthority(s: string) -> (Option[string], string) ! {} {
+  if not startsWith(s, "//") then (None, s)
+  else {
+    let rest = substring(s, 2, strLen(s))
+    match cutAt(rest, "/") {
+      (_, None) => (Some(rest), ""),
+      (auth, Some(p)) => (Some(auth), "/${p}")
+    }
+  }
+}
+
+func splitReference(raw: string) -> Result[Parts, UriError] ! {} {
+  let (beforeFragment, fragment) = cutAt(raw, "#")
+  let (hier, query) = cutAt(beforeFragment, "?")
+  match splitScheme(hier) {
+    Err(e) => Err(e),
+    Ok((scheme, rest)) => {
+      let (authority, path) = splitAuthority(rest)
+      Ok({ scheme: scheme, authority: authority, path: path, query: query, fragment: fragment })
+    }
+  }
+}
+
+-- "" and ":" both mean no port; anything after the colon must be digits.
+@allow_empty_ok("an address without a port is valid")
+func parsePort(s: string) -> Result[string, UriError] ! {} {
+  if strLen(s) == 0 then Ok("")
+  else {
+    let digits = substring(s, 1, strLen(s))
+    if startsWith(s, ":") && onlyFrom(digitChars(), digits) then Ok(digits)
+    else Err(InvalidUri("invalid port or text after host"))
+  }
+}
+
+-- "::1", with an optional RFC 6874 zone ("fe80::1%25en0"), or RFC 3986 IPvFuture ("v1.x").
+func isIpLiteral(s: string) -> bool ! {} {
+  let (addr, zone) = cutAt(s, "%25")
+  let zoneOk = match zone {
+    None => true,
+    Some(z) => strLen(z) > 0 && onlyFrom("${alphaChars()}${digitChars()}-._~", z)
+  }
+  let v6 = contains(addr, ":") && onlyFrom("0123456789abcdefABCDEF:.", addr) && zoneOk
+  v6 || isIpFuture(s)
+}
+
+func isIpFuture(s: string) -> bool ! {} {
+  match cutAt(s, ".") {
+    (version, Some(addr)) =>
+      strLen(version) > 1 && startsWith(toLower(version), "v") && all(isHex, chars(substring(version, 1, strLen(version)))) &&
+      strLen(addr) > 0 && onlyFrom(userinfoChars(), addr),
+    _ => false
+  }
+}
+
+func parseLiteralHost(userinfo: string, s: string) -> Result[Authority, UriError] ! {} {
+  match cutAt(substring(s, 1, strLen(s)), "]") {
+    (literal, Some(after)) =>
+      if not isIpLiteral(literal) then Err(InvalidUri("invalid IP address in brackets"))
+      else match parsePort(after) {
+        Err(e) => Err(e),
+        Ok(port) => Ok({ userinfo: userinfo, host: if isIpFuture(literal) then "[${literal}]" else literal, port: port })
+      },
+    _ => Err(InvalidUri("missing ] in host"))
+  }
+}
+
+func parseNamedHost(userinfo: string, s: string) -> Result[Authority, UriError] ! {} {
+  let (rawHost, after) = cutAt(s, ":")
+  let port = match after { None => "", Some(p) => ":${p}" }
+  if not onlyFromOrNonAscii(regNameChars(), rawHost) then Err(InvalidUri("invalid character in host"))
+  else match parsePort(port) {
+    Err(e) => Err(e),
+    Ok(p) => Ok({ userinfo: userinfo, host: encodeComponent(regNameChars(), rawHost), port: p })
+  }
+}
+
+-- Characters of the set, plus non-ASCII text either raw or percent-encoded. An encoded ASCII
+-- character in a host has no honest use and is how "good.com%2F.evil.com" is written.
+func onlyFromOrNonAscii(allowed: string, s: string) -> bool ! {} =
+  nonAsciiLoop(allowed, chars(s))
+
+func nonAsciiLoop(allowed: string, cs: [string]) -> bool ! {} {
+  match cs {
+    [] => true,
+    "%" :: h1 :: h2 :: rest => contains("89abcdefABCDEF", h1) && isHex(h2) && nonAsciiLoop(allowed, rest),
+    c :: rest => (contains(allowed, c) || charCode(c) > 127) && nonAsciiLoop(allowed, rest)
+  }
+}
+
+func isUserinfoChar(c: string) -> bool ! {} =
+  c == "%" || contains(userinfoChars(), c) || charCode(c) > 127
+
+func parseAuthority(s: string) -> Result[Authority, UriError] ! {} {
+  let (before, after) = cutAt(s, "@")
+  let (userinfo, hostPort) = match after { None => ("", s), Some(h) => (before, h) }
+  if not all(isUserinfoChar, chars(userinfo)) then Err(InvalidUri("invalid character in user information"))
+  else {
+    let user = encodeComponent(userinfoChars(), userinfo)
+    if startsWith(hostPort, "[") then parseLiteralHost(user, hostPort) else parseNamedHost(user, hostPort)
+  }
+}
+
+func orEmpty(o: Option[string]) -> string ! {} =
+  match o { None => "", Some(s) => s }
+
+func assemble(p: Parts) -> Result[Uri, UriError] ! {} {
+  match parseAuthority(orEmpty(p.authority)) {
+    Err(e) => Err(e),
+    Ok(a) => Ok({
+      scheme: orEmpty(p.scheme),
+      hasAuthority: p.authority != None,
+      userinfo: a.userinfo,
+      host: a.host,
+      port: a.port,
+      path: encodeComponent(pathChars(), p.path),
+      query: parseQuery(orEmpty(p.query)),
+      fragment: encodeComponent(fragmentChars(), orEmpty(p.fragment))
+    })
+  }
+}
+
+func parseReference(raw: string) -> Result[(Parts, Uri), UriError] ! {} {
+  if any(isControl, chars(raw)) then Err(InvalidUri("control character in URI"))
+  else match splitReference(raw) {
+    Err(e) => Err(e),
+    Ok(p) =>
+      if hasBadEscape(orEmpty(p.authority)) || hasBadEscape(p.path) || hasBadEscape(orEmpty(p.fragment)) then
+        Err(InvalidUri("% not followed by two hexadecimal digits"))
+      else match assemble(p) {
+        Err(e) => Err(e),
+        Ok(u) => Ok((p, u))
+      }
+  }
+}
+
+-- Parse an RFC 3986 URI or relative reference. It is split before anything is decoded.
+-- Characters a URI may not hold (spaces, non-ASCII text) are percent-encoded; raw control
+-- characters and malformed %XX are errors.
+export pure func parse(raw: string) -> Result[Uri, UriError] ! {}
+ensures { strLen(raw) != 0 || (match result { Err(_) => true, Ok(_) => false }) }
+{
+  if strLen(raw) == 0 then Err(InvalidUri("empty URI"))
+  else match parseReference(raw) {
+    Err(e) => Err(e),
+    Ok((_, u)) => Ok(u)
+  }
+}
+
+func formatHost(host: string) -> string ! {} {
+  let bare = if startsWith(host, "[") && find(host, "]") == strLen(host) - 1 then substring(host, 1, strLen(host) - 1) else host
+  if isIpLiteral(bare) then "[${bare}]" else encodeComponent(regNameChars(), host)
+}
+
+func formatAuthority(u: Uri) -> string ! {} {
+  if not (u.hasAuthority || strLen(u.host) > 0) then ""
+  else {
+    let user = if strLen(u.userinfo) == 0 then "" else "${encodeComponent(userinfoChars(), u.userinfo)}@"
+    let port = if strLen(u.port) == 0 then "" else ":${encodeComponent(regNameChars(), u.port)}"
+    "//${user}${formatHost(u.host)}${port}"
+  }
+}
+
+func firstSegment(path: string) -> string ! {} {
+  let (seg, _) = cutAt(path, "/")
+  seg
+}
+
+-- Keep a path a path. After an authority it starts with "/" (section 3.3). Without one,
+-- a leading "//" would read as a host and a colon in the first segment as a scheme (4.2).
+func formatPath(u: Uri, authority: string) -> string ! {} {
+  let path = encodeComponent(pathChars(), u.path)
+  if strLen(authority) > 0 then
+    if strLen(path) == 0 || startsWith(path, "/") then path else "/${path}"
+  else if startsWith(path, "//") then "/.${path}"
+  else if strLen(u.scheme) == 0 && contains(firstSegment(path), ":") then "./${path}"
+  else path
 }
 
 func formatQueryPairs(params: [QueryParam]) -> string ! {} {
   join("&", listMap(\p. "${urlEncode(p.name)}=${urlEncode(p.value)}", params))
 }
 
--- Format a Uri back into a canonical RFC 3986 string.
+-- Format a Uri as an RFC 3986 string (section 5.3). Characters a component may not hold are
+-- percent-encoded, so no field can add a line break or run into the next component.
 export pure func format(u: Uri) -> string ! {}
 ensures {
-  strLen(u.host) == 0 || contains(result, u.host)
+  not contains(result, "\n") && not contains(result, "\r") && not contains(result, " ")
 }
 {
-  let prefix =
-    if strLen(u.scheme) > 0 && strLen(u.host) > 0 then "${u.scheme}://${formatAuthority(u.host, u.port)}"
-    else if strLen(u.scheme) > 0 then "${u.scheme}:"
-    else if strLen(u.host) > 0 then "//${formatAuthority(u.host, u.port)}"
-    else "";
-  let q = match u.query {
+  let scheme = if strLen(u.scheme) == 0 then "" else "${encodeComponent("${alphaChars()}${digitChars()}+-.", u.scheme)}:"
+  let authority = formatAuthority(u)
+  let path = formatPath(u, authority)
+  let query = match u.query {
     [] => "",
     ps => "?${formatQueryPairs(ps)}"
-  };
-  let f = if strLen(u.fragment) == 0 then "" else "#${u.fragment}";
-  "${prefix}${u.path}${q}${f}"
+  }
+  let fragment = if strLen(u.fragment) == 0 then "" else "#${encodeComponent(fragmentChars(), u.fragment)}"
+  "${scheme}${authority}${path}${query}${fragment}"
 }
 
 func popStack(stack: [string]) -> [string] ! {} {
@@ -81,32 +324,39 @@ func popStack(stack: [string]) -> [string] ! {} {
   }
 }
 
+-- A final "." or ".." leaves an empty last segment, that is, a trailing "/".
 func resolveSegments(segs: [string], stack: [string]) -> [string] ! {} {
   match segs {
     [] => reverse(stack),
+    ["."] => reverse("" :: stack),
+    [".."] => reverse("" :: popStack(stack)),
     "." :: rest => resolveSegments(rest, stack),
     ".." :: rest => resolveSegments(rest, popStack(stack)),
-    "" :: rest => resolveSegments(rest, stack),
     s :: rest => resolveSegments(rest, s :: stack)
   }
 }
 
--- Normalize "." and ".." path segments per RFC 3986 §5.2.4.
+-- Section 5.2.4. Empty segments count: "/a//b" is not "/a/b".
+func removeDotSegments(path: string) -> string ! {} {
+  if strLen(path) == 0 then ""
+  else if startsWith(path, "/") then
+    "/${join("/", resolveSegments(split(substring(path, 1, strLen(path)), "/"), []))}"
+  else {
+    let body = join("/", resolveSegments(split(path, "/"), []))
+    if strLen(body) == 0 then "/" else body
+  }
+}
+
+-- Normalize "." and ".." path segments per RFC 3986 section 5.2.4. Percent-encoded dots
+-- ("%2e%2e") are left alone. Where the RFC's result would newly start with "//" (from
+-- "/..//host"), it starts with "/.//" instead, so that it cannot be read as a host.
 export pure func normalizeDotSegments(path: string) -> string ! {}
 ensures {
   !startsWith(path, "/") || startsWith(result, "/")
 }
 {
-  if strLen(path) == 0 then ""
-  else
-    let abs = startsWith(path, "/");
-    let trailSlash = endsWith(path, "/") || endsWith(path, "/.") || endsWith(path, "/..") || path == "." || path == "..";
-    let resolved = resolveSegments(split(path, "/"), []);
-    let body = join("/", resolved);
-    let withLead = if abs then "/${body}" else body;
-    if trailSlash && !endsWith(withLead, "/") && strLen(withLead) > 0 then "${withLead}/"
-    else if trailSlash && strLen(withLead) == 0 then "/"
-    else withLead
+  let r = removeDotSegments(path)
+  if startsWith(r, "//") && not startsWith(path, "//") then "/.${r}" else r
 }
 
 -- Join a base path and a segment cleanly with a single "/" separator and dot normalization.
@@ -118,7 +368,7 @@ ensures {
   if strLen(seg) == 0 then normalizeDotSegments(base)
   else if startsWith(seg, "/") then normalizeDotSegments(seg)
   else if strLen(base) == 0 then normalizeDotSegments(seg)
-  else if endsWith(base, "/") then normalizeDotSegments("${base}${seg}")
+  else if substring(base, strLen(base) - 1, strLen(base)) == "/" then normalizeDotSegments("${base}${seg}")
   else normalizeDotSegments("${base}/${seg}")
 }
 
@@ -133,40 +383,28 @@ func lastSlashPrefix(path: string, i: int) -> string ! {} {
   else lastSlashPrefix(path, i - 1)
 }
 
--- Resolve a relative or absolute URI reference against base (RFC 3986 §5.2.2).
+-- Section 5.2.3.
+func mergePaths(base: Uri, path: string) -> string ! {} {
+  if (base.hasAuthority || strLen(base.host) > 0) && strLen(base.path) == 0 then "/${path}"
+  else "${dirnamePath(base.path)}${path}"
+}
+
+-- Resolve a relative or absolute URI reference against base (RFC 3986 section 5.2.2).
 export pure func resolveRelative(base: Uri, ref: string) -> Result[Uri, UriError] ! {}
 ensures { strLen(ref) != 0 || (match result { Ok(_) => true, Err(_) => false }) }
 {
-  if strLen(ref) == 0 then Ok(base)
-  else match parse(ref) {
+  if strLen(ref) == 0 then Ok({ base | fragment: "" })
+  else match parseReference(ref) {
     Err(e) => Err(e),
-    Ok(r) =>
-      if strLen(r.scheme) > 0 then
-        Ok({ r | path: normalizeDotSegments(r.path) })
-      else if strLen(r.host) > 0 then
-        Ok({ r | scheme: base.scheme, path: normalizeDotSegments(r.path) })
+    Ok((parts, r)) =>
+      if parts.scheme != None then Ok({ r | path: removeDotSegments(r.path) })
+      else if r.hasAuthority then Ok({ r | scheme: base.scheme, path: removeDotSegments(r.path) })
       else if strLen(r.path) == 0 then
-        match r.query {
-          [] =>
-            if contains(ref, "?") then
-              Ok({ base | query: [], fragment: r.fragment })
-            else
-              Ok({ base | fragment: r.fragment }),
-          qs => Ok({ base | query: qs, fragment: r.fragment })
-        }
-      else
-        let merged =
-          if startsWith(r.path, "/") then normalizeDotSegments(r.path)
-          else if strLen(base.host) > 0 && strLen(base.path) == 0 then normalizeDotSegments("/${r.path}")
-          else normalizeDotSegments("${dirnamePath(base.path)}${r.path}");
-        Ok({
-          scheme: base.scheme,
-          host: base.host,
-          port: base.port,
-          path: merged,
-          query: r.query,
-          fragment: r.fragment
-        })
+        Ok({ base | query: if parts.query == None then base.query else r.query, fragment: r.fragment })
+      else {
+        let target = if startsWith(r.path, "/") then r.path else mergePaths(base, r.path)
+        Ok({ base | path: removeDotSegments(target), query: r.query, fragment: r.fragment })
+      }
   }
 }
 
@@ -197,6 +435,8 @@ export pure func withoutFragment(u: Uri) -> Uri ! {}
 ensures {
   result.fragment == "" &&
   result.scheme == u.scheme &&
+  result.hasAuthority == u.hasAuthority &&
+  result.userinfo == u.userinfo &&
   result.host == u.host &&
   result.port == u.port &&
   result.path == u.path &&
@@ -208,13 +448,9 @@ ensures {
 
 -- RFC 6570 Level 1-3 URI template expansion
 
-func isReservedOrUnreserved(c: string) -> bool ! {} {
-  contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=", c)
-}
-
-func encodeReserved(s: string) -> string ! {} {
-  join("", listMap(\c. if isReservedOrUnreserved(c) then c else urlEncode(c), chars(s)))
-}
+-- Section 3.2.3: reserved characters and existing %XX pass through.
+func encodeReserved(s: string) -> string ! {} =
+  encodeComponent("${fragmentChars()}#[]", s)
 
 func encodeForOp(op: string, val: string) -> string ! {} {
   if op == "+" || op == "#" then encodeReserved(val)
