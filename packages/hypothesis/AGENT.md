@@ -16,6 +16,7 @@ Pure statistical hypothesis testing (`[effects] max = []`) built on `sunholo/spe
 - `wilcoxonSignedRank`: drops exact zero differences (`zero_method="wilcox"`), tie-corrected normal approximation with `0.5` continuity correction.
 - `fisherExact2x2`: exact hypergeometric PMF via `logChoose`; two-sided p-value sums all outcomes with `P(x) <= P(a) * (1 + 1e-12)` (the usual two-sided rule of R `fisher.test` and `scipy.stats.fisher_exact`).
 - `bootstrapMeanCi`: uses Type-7 quantiles from `sunholo/stats_desc/summary` at `alpha/2` and `1 - alpha/2`.
+- Data so large or small that the variance leaves the range of a float (beyond about 1e150 or below 1e-150) gives `Err`: rescale it first.
 - All exported functions return `Result[..., string]` on invalid inputs (too few observations, non-finite values, zero variance, negative counts, out-of-range p-values) instead of silent `NaN`.
 
 ## Validation
