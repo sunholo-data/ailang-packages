@@ -32,6 +32,7 @@ import pkg/sunholo/model_choice/key (keyFor)
 import pkg/sunholo/model_choice/list (Choice, entry, pick, rows)
 import pkg/sunholo/model_choice/store (Harness, available, named, usual)
 import pkg/sunholo/gemini_messages/client as Gemini
+import pkg/sunholo/gemini_messages/vertex as Vertex
 import pkg/sunholo/gemini_messages/wire (Text as GeminiText)
 import pkg/sunholo/openai_responses/client as OpenAI
 import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
@@ -108,7 +109,7 @@ func use(s: Setup, c: ToolCall, log: [Entry]) -> string ! {IO, FS, Process} = ma
 }
 
 -- The keys that commands, extensions and MCP servers don't get to see.
-pure func hidden() -> [string] = modelKeys() ++ Web.keyNames()
+pure func hidden() -> [string] = modelKeys() ++ ["GOOGLE_ACCESS_TOKEN"] ++ Web.keyNames()
 
 -- The file a call changes, so that /undo can put it back. What a command changes is not known.
 pure func fileOf(a: Action) -> string = match a { Write(p, _) => p, Edit(p, _, _) => p, EditLines(p, _, _) => p, _ => "" }
@@ -167,20 +168,25 @@ func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Env, Process,
 
 -- ---- The model ----
 
-pure func maker(model: string) -> string = if startsWith(model, "claude-") then "claude" else if startsWith(model, "gemini-") then "gemini" else "openai"
+pure func maker(model: string) -> string = if startsWith(model, "claude-") then "claude" else if startsWith(model, "gemini-") then "gemini" else if Vertex.onVertex(model) then "vertex" else "openai"
 
 -- The models with a short name. The person adds their own, and says how to fetch a key, in ~/.harness/models.
 pure func models(home: string) -> Harness = {
   dir: "${home}/.harness", builtIn: [entry("haiku", "claude-haiku-5-5"), entry("luna", "gpt-6-luna"), entry("flash-lite", "gemini-3.5-flash-lite")],
-  keyOf: \m. match maker(m) { "claude" => "ANTHROPIC_API_KEY", "gemini" => "GEMINI_API_KEY", _ => "OPENAI_API_KEY" }
+  keyOf: \m. match maker(m) { "claude" => "ANTHROPIC_API_KEY", "gemini" => "GEMINI_API_KEY", "vertex" => "", _ => "OPENAI_API_KEY" }
 }
 
 -- To use another provider, add its call here.
-func think(s: Setup, messages: [Message], native: [Native], offered: [ToolSchema]) -> Result[Finished, Trouble] ! {IO, Stream, SharedMem} {
+func think(s: Setup, messages: [Message], native: [Native], offered: [ToolSchema]) -> Result[Finished, Trouble] ! {IO, FS, Env, Net, Stream, SharedMem} {
   let to = { url: s.url, key: s.key }
+  let hearGemini = \p. match p { GeminiText(t) => show1(t), _ => () }
   match maker(s.model) {
     "claude" => Claude.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, \p. match p { ClaudeText(t) => show1(t), _ => () }),
-    "gemini" => Gemini.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, \p. match p { GeminiText(t) => show1(t), _ => () }),
+    "gemini" => Gemini.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, hearGemini),
+    "vertex" => match Vertex.open(s.url) {
+      Err(why) => Err({ why: why, retryable: false }),
+      Ok(signedIn) => Gemini.ask(signedIn, { model: Vertex.nameOf(s.model), effort: s.effort, messages: messages, native: native, tools: offered }, hearGemini)
+    },
     _ => OpenAI.ask(to, { model: s.model, effort: s.effort, cacheKey: "harness-starter", messages: messages, native: native, tools: offered }, \p. match p { OpenAIText(t) => show1(t), _ => () })
   }
 }
@@ -351,6 +357,7 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
     url: match maker(c.model) {
       "claude" => "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1",
       "gemini" => "${getEnvOr("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")}/v1beta",
+      "vertex" => getEnvOr("GOOGLE_VERTEX_BASE_URL", ""),
       _ => getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
     },
     key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "", asks: false,

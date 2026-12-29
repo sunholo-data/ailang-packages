@@ -118,6 +118,24 @@ class Gemini:
                 yield {"user_input": "user", "model_output": "assistant"}[s["type"]], s["content"][0]["text"]
 
 
+class Vertex(Gemini):
+    model, path, key = "vertex:gemini-m", "/v1/projects/p/locations/global/interactions", "Bearer t"
+
+    @staticmethod
+    def env(port):
+        return {"GOOGLE_ACCESS_TOKEN": "t", "GOOGLE_CLOUD_PROJECT": "p", "GOOGLE_VERTEX_BASE_URL": f"http://127.0.0.1:{port}"}
+
+
+def test_google_cloud_uses_a_sign_in_that_commands_do_not_see(tmp_path):
+    seen, lines = play(Vertex, tmp_path, [{"tools": [("bash", {"command": "echo token=$GOOGLE_ACCESS_TOKEN"})]}, {"say": "Done."}], "go")
+    assert held(seen[1], "result")[0].startswith("token=\n") and held(seen[1], "reasoning") == ["r1"] and "Done." in text(lines)
+
+
+def test_google_cloud_without_a_project_says_so(tmp_path):
+    seen, lines = play(Vertex, tmp_path, [], "go", env={"GOOGLE_CLOUD_PROJECT": ""})
+    assert not seen and "GOOGLE_CLOUD_PROJECT" in text(lines)
+
+
 APIS = [OpenAI, Claude, Gemini]
 IDS = ["openai", "claude", "gemini"]
 

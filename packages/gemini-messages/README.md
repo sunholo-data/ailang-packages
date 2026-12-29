@@ -12,4 +12,8 @@ use all three. [`harness_starter`](../harness-starter) does. [AGENT.md](AGENT.md
 
 For voice see [`gemini_live`](../gemini-live), and for Deep Research [`gemini_agents`](../gemini-agents).
 
-It has been tested with a server that follows Google's documentation of December 2026, and not yet with a real reply from Gemini.
+It works with an API key from Google AI Studio, or on Google Cloud (Vertex AI) with a project and a Google sign-in, through
+[`gcp_auth`](../gcp-auth).
+
+With an API key, `gemini-3.5-flash-lite` has done small real jobs: tools, reasoning, and a conversation begun with Claude. Google Cloud has been
+tested only with a server that follows its documentation of December 2026.
