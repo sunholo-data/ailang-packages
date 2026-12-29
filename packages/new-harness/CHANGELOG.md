@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+- From `harness_starter` 0.20.1: `mcp_servers` 0.7.0.
+
 ## 0.6.0
 
 - New harnesses show the cards that MCP servers' tools send.

@@ -1,0 +1,105 @@
+module sunholo/mcp_apps/app
+
+-- What MCP Apps says about a tool and its page (SEP-1865, version 2026-01-26). Pure.
+import std/bytes (fromBase64, toString)
+import std/json (Json, get, getArray, getObject, getString, ja, jo, js, kv)
+import std/list (all, any, contains, filter, filterMap, last, length as listLength, map)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (chars, contains as holds, endsWith, join, length, split, startsWith, substring, toLower, trim)
+
+export pure func mimeType() -> string = "text/html;profile=mcp-app"
+
+-- For `capabilities.extensions` when you connect to a server, so that it offers its tools with pages.
+export pure func extension() -> { key: string, value: Json } = kv("io.modelcontextprotocol/ui", jo([kv("mimeTypes", ja([js(mimeType())]))]))
+
+pure func ui(j: Json) -> Json = match getObject(j, "_meta") { Some(m) => getOrElse(getObject(m, "ui"), jo([])), None => jo([]) }
+
+pure func isPage(u: string) -> bool = startsWith(u, "ui://")
+
+-- The page a tool names, if it has one. The flat field is the old way.
+export pure func page(tool: Json) -> Option[string] = match getString(ui(tool), "resourceUri") {
+  Some(u) => if isPage(u) then Some(u) else None,
+  None => match getObject(tool, "_meta") {
+    Some(m) => match getString(m, "ui/resourceUri") { Some(u) if isPage(u) => Some(u), _ => None },
+    None => None
+  }
+}
+
+-- Whether "model" or "app" may call a tool. Both may, unless it says otherwise.
+export pure func mayCall(tool: Json, who: string) -> bool = match getArray(ui(tool), "visibility") { Some(vs) => contains(vs, js(who)), None => true }
+
+-- Addresses a page may reach: `connect` for requests, `load` for scripts, pictures and styles, `frames` for pages inside it.
+export type Reach = { connect: [string], load: [string], frames: [string] }
+
+export type App = { html: string, reach: Reach, refused: [string] }
+
+pure func letters(s: string, from: string) -> bool = all(\c. holds(from, c), chars(s))
+
+pure func isNumber(s: string) -> bool = s != "" && letters(s, "0123456789")
+
+-- A public name: no address of this machine or of the network it is in, and nothing that could end the policy it is put into.
+pure func isPublic(name: string) -> bool {
+  let labels = split(name, ".")
+  let top = getOrElse(last(labels), "")
+  listLength(labels) > 1 && all(\l. l != "" && letters(l, "abcdefghijklmnopqrstuvwxyz0123456789-"), labels) && not letters(top, "0123456789") && not startsWith(top, "0x") && not any(\t. t == top, ["local", "localhost", "internal", "lan", "home", "corp", "test", "invalid", "example", "arpa"])
+}
+
+-- One declared address, ready for the policy.
+export pure func allowed(address: string) -> bool tests [
+  ("https://api.weather.com", true), ("wss://live.weather.com:8443", true), ("https://*.cloudflare.com", true), ("https://api.weather.com/", true),
+  ("http://api.weather.com", false), ("https://localhost", false), ("https://127.0.0.1", false), ("https://192.168.1.4:443", false), ("https://printer.local", false),
+  ("https://*", false), ("https://*.com", false), ("*", false), ("https:", false), ("data:", false), ("https://a.com; script-src *", false), ("https://a.com https://b.com", false),
+  ("https://user@a.com", false), ("https://a.com:x", false), ("https://a.com/path", false), ("https://a.com:", false), ("https://metadata.google.internal", false), ("", false)
+] {
+  let a = toLower(address)
+  let rest = if startsWith(a, "https://") then substring(a, 8, length(a)) else if startsWith(a, "wss://") then substring(a, 6, length(a)) else ""
+  let bare = if endsWith(rest, "/") then substring(rest, 0, length(rest) - 1) else rest
+  match split(bare, ":") {
+    [name] => named(name),
+    [name, port] => isNumber(port) && named(name),
+    _ => false
+  }
+}
+
+-- A star may stand for a part before a name, but not before a whole ending such as .com.
+pure func named(name: string) -> bool = if startsWith(name, "*.") then isPublic(substring(name, 2, length(name))) else isPublic(name)
+
+pure func addresses(csp: Json, field: string) -> [string] = filterMap(\v. match v { JString(s) => Some(s), _ => None }, getOrElse(getArray(csp, field), []))
+
+-- Reads what resources/read gave for `uri`. Addresses that aren't let through are in `refused`, to tell the person.
+export pure func read(uri: string, result: Json) -> Result[App, string] = match filter(\c. getString(c, "uri") == Some(uri), getOrElse(getArray(result, "contents"), [])) {
+  [] => Err("the server didn't send the page"),
+  c :: _ => if not isOurs(getOrElse(getString(c, "mimeType"), "")) then Err("the page is of a kind that can't be shown: ${getOrElse(getString(c, "mimeType"), "it doesn't say which")}") else {
+    let html = match getString(c, "text") { Some(t) => t, None => match getString(c, "blob") { Some(b) => (match fromBase64(b) { Some(x) => toString(x), None => "" }), None => "" } }
+    let csp = getOrElse(getObject(ui(c), "csp"), jo([]))
+    let (connect, load, frames) = (addresses(csp, "connectDomains"), addresses(csp, "resourceDomains"), addresses(csp, "frameDomains"))
+    if trim(html) == "" then Err("the page is empty") else Ok({ html: html, reach: { connect: filter(allowed, connect), load: filter(allowed, load), frames: filter(allowed, frames) }, refused: filter(\a. not allowed(a), connect ++ load ++ frames) })
+  }
+}
+
+pure func isOurs(kind: string) -> bool = join("", split(toLower(kind), " ")) == mimeType()
+
+pure func sources(xs: [string]) -> string = join("", map(\x. " ${x}", xs))
+
+-- The content security policy for the frame the page is in. `around` is the origin of the page around it.
+export pure func policy(r: Reach, around: string) -> string = join("; ", [
+  "default-src 'none'",
+  "script-src 'self' 'unsafe-inline'${sources(r.load)}",
+  "style-src 'self' 'unsafe-inline'${sources(r.load)}",
+  "img-src 'self' data:${sources(r.load)}",
+  "font-src 'self' data:${sources(r.load)}",
+  "media-src 'self' data:${sources(r.load)}",
+  "connect-src ${if listLength(r.connect) == 0 then "'none'" else join(" ", r.connect)}",
+  "frame-src ${if listLength(r.frames) == 0 then "'none'" else join(" ", r.frames)}",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors ${around}"
+])
+
+-- The text in a message or a context from an app. Content is a list, or in the spec's own example a single item.
+export pure func said(params: Json) -> string {
+  let items = match get(params, "content") { Some(JArray(xs)) => xs, Some(JObject(o)) => [JObject(o)], _ => [] }
+  trim(join("\n", filterMap(\i. if getString(i, "type") == Some("text") then getString(i, "text") else None, items)))
+}

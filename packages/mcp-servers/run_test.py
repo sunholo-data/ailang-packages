@@ -64,10 +64,35 @@ def test_cards_from_a_local_server(do, tmp_path):
     cards_are_right(*do(s, *CARDS))  # from the saved list
     saved = tmp_path / "state/s.json"
     old = json.loads(saved.read_text())
-    for t in old["tools"]:
-        del t["layouts"]
+    del old["appTools"]
     saved.write_text(json.dumps(old))
-    cards_are_right(*do(s, *CARDS))  # a list from before cards is read again
+    cards_are_right(*do(s, *CARDS))  # a list from before apps is read again
+
+
+APPS = [("s__clock", {"zone": "UTC"}), ("s__clock", {"broken": True}), ("s__secret", {}), ("s__tick", {})]
+
+
+def apps_are_right(said, out):
+    assert said["tools"] == ["mcp__s__clock", "mcp__s__secret"]  # the one for apps only is left out
+    text, app = out[0].split("\n=== app\n")
+    app = json.loads(app)
+    assert text == "clock" and app["page"] == "ui://s/clock.html" and app["arguments"] == {"zone": "UTC"} and app["result"]["structuredContent"] == {"at": "noon"}
+    assert app["mayCall"] == ["clock", "tick"] and app["tool"]["name"] == "clock" and app["read"]["contents"][0]["text"] == "<p>clock</p>"
+    assert out[1:] == ["error: clock", "secret", "error: there is no tool mcp__s__tick"] or out[1:] == ["error: clock", "secret", "NOT OURS"]
+
+
+def test_apps_from_a_local_server(do, tmp_path):
+    s = {"s": local(tmp_path, "apps")}
+    apps_are_right(*do(s, *APPS))
+    apps_are_right(*do(s, *APPS))  # from the saved list
+
+
+def test_apps_from_a_remote_server(do):
+    p = subprocess.Popen([sys.executable, HERE / "test_server.py", "http", "open", "apps"], stdout=subprocess.PIPE, text=True, env={"PATH": os.environ["PATH"]})
+    try:
+        apps_are_right(*do({"s": {"type": "http", "url": f"http://127.0.0.1:{p.stdout.readline().strip()}/mcp"}}, *APPS))
+    finally:
+        p.kill()
 
 
 def test_large_answers_and_answers_in_pieces(do, tmp_path):

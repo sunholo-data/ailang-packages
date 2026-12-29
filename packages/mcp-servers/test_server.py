@@ -11,7 +11,9 @@ UI = "org.a2ui/ui"
 LAYOUT = [{"version": "1.0", "createSurface": {"surfaceId": "w", "components": [{"id": "root", "component": "Card", "child": "c"}, {"id": "c", "component": "Column", "children": ["t", "d"]},
     {"id": "t", "component": "Text", "text": {"@path": "/town"}}, {"id": "d", "component": "Text", "text": {"@call": "formatString", "args": {"value": "${/degrees} degrees"}}}]}}]
 CARDS = [{"name": "weather", "_meta": {UI: {"resourceUri": "a2ui://weather"}}}, {"name": "gone", "_meta": {UI: {"resourceUri": "a2ui://gone"}}}, {"name": "only_card"}, {"name": "next_page", "_meta": {UI: {"visibility": ["app"]}}}]
-state = {"count": 0, "ids": set()}
+PAGE = {"uri": "ui://s/clock.html", "mimeType": "text/html;profile=mcp-app", "text": "<p>clock</p>"}
+APPS = [{"name": "clock", "_meta": {"ui": {"resourceUri": PAGE["uri"]}}}, {"name": "tick", "_meta": {"ui": {"visibility": ["app"]}}}, {"name": "secret", "_meta": {"ui": {"visibility": ["model"]}}}]
+state = {"count": 0, "ids": set(), "apps": False}
 
 
 def result(text, error=False):
@@ -24,18 +26,25 @@ def handle(m, send=None):
     state["ids"].add(m.get("id"))
     how, p = m["method"], m.get("params") or {}
     if how == "initialize":
+        state["apps"] = "text/html;profile=mcp-app" in p["capabilities"].get("extensions", {}).get("io.modelcontextprotocol/ui", {}).get("mimeTypes", [])
         return {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
     if how == "tools/list":  # two pages
         rest = TOOLS[5:] if p.get("cursor") else TOOLS[:5]
+        if "apps" in sys.argv:
+            return {"tools": [{"inputSchema": {"type": "object"}, **t} for t in APPS]} if state["apps"] else {"tools": []}
         if "cards" in sys.argv:
             return {"tools": [{"inputSchema": {"type": "object"}, **t} for t in CARDS]}
         return {"tools": [{"name": n, "description": f"Does {n}", "inputSchema": {"type": "object", "properties": {}}} for n in rest], **({} if p.get("cursor") else {"nextCursor": "2"})}
+    if how == "resources/read" and p["uri"] == PAGE["uri"]:
+        return {"contents": [PAGE]}
     if how == "resources/read":
         return {"contents": [{"uri": p["uri"], "mimeType": A2UI, "text": json.dumps(LAYOUT)}]} if p["uri"] == "a2ui://weather" else {"contents": []}
     name, a = p["name"], p.get("arguments", {})
     state["count"] += 1
     if name in ("weather", "gone"):
         return {**result("It is 3 degrees in Ulm."), "structuredContent": {"town": "Ulm", "degrees": 3}}
+    if name in ("clock", "tick", "secret"):
+        return {**result(name, a.get("broken", False)), "structuredContent": {"at": "noon"}}
     if name == "only_card":
         card = [{"version": "1.0", "createSurface": {"surfaceId": "x", "components": [{"id": "root", "component": "Text", "text": "Just a card"}]}}]
         return {"content": [{"type": "resource", "resource": {"uri": "a2ui://x", "mimeType": A2UI, "text": json.dumps(card)}}]}

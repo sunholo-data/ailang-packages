@@ -14,9 +14,10 @@ import std/result (Result, Ok, Err)
 import std/sharedmem as Memory (put, delete)
 import std/stream (StreamSource)
 import std/string (join, split, startsWith, stringToInt, substring, length, toLower)
-import pkg/sunholo/mcp_client/client (McpConfig, McpSession, connect, newConfig, withBearer, withClientInfo, withHeader, listTools, listToolsAfter, request)
+import pkg/sunholo/mcp_client/client as Client (McpConfig, McpSession, connectWith, newConfig, withBearer, withClientInfo, withHeader, listTools, listToolsAfter)
 import pkg/sunholo/mcp_client/jsonrpc (AuthError, HttpError, McpError, RawItem, TextItem, TransportError, ToolInfo, ToolResult, decodeToolResult, decodeToolsPage, describeError, encodeToolsList, requestJson, isToolError, toolOutput)
 import pkg/sunholo/mcp_login/login as Login (Site, bearer, signedIn, signOut)
+import pkg/sunholo/mcp_apps/app (extension, mayCall, page)
 import ./cards (Card, cards, forModel, layout, layouts, messages)
 import ./config (Address, Pair, Part, Plain, Program, Server, Variable, firstOfEach, names, parse, parts)
 import ./offer (Call, Found, Tool, answer, meant)
@@ -25,8 +26,10 @@ import ./pipe (Line, ask, start, stop as stopLine)
 -- `dir` keeps the lists and the servers' logs. `id` tells runs apart that go on at once, such as a process id.
 -- `keep` are the environment variables that local servers get besides the base ones (PATH, HOME, the language and so on:
 -- baseNames() in worker_rpc/env) and those in their own `env`. They get no others. `client` is your harness's name, and `page` an https
--- address that describes it to services that sign people in, or "".
-export type Place = { dir: string, id: string, keep: [string], client: string, page: string }
+-- address that describes it to services that sign people in, or "". With `apps` servers are told that you show MCP Apps.
+export type Place = { dir: string, id: string, keep: [string], client: string, page: string, apps: bool }
+
+pure func able(p: Place) -> Json = if p.apps then jo([kv("extensions", jo([extension()]))]) else jo([])
 
 -- Each file's servers, and what is wrong. A file that isn't there is passed over.
 export func read(files: [string]) -> ([Server], [string]) ! {FS}
@@ -139,7 +142,7 @@ func open(p: Place, s: Server) -> Result[(Link, int), string] ! {FS, Env, Proces
       Program(g) => match (each(filled, g.command :: g.args, []), each(pairFilled, g.env, []), filled(g.cwd)) {
         (Ok(command :: args), Ok(env), Ok(cwd)) => {
           let _ = mkdirAll(p.dir)
-          match start({ command: command, args: args, env: env, cwd: cwd, keep: p.keep, pipe: "${p.dir}/${s.name}-${p.id}.pipe", log: logOf(p, s) }, p.client, 30000) { Ok(l) => Ok(Local(l)), Err(e) => Err(e) }
+          match start({ command: command, args: args, env: env, cwd: cwd, keep: p.keep, pipe: "${p.dir}/${s.name}-${p.id}.pipe", log: logOf(p, s) }, p.client, able(p), 30000) { Ok(l) => Ok(Local(l)), Err(e) => Err(e) }
         },
         (Err(e), _, _) => Err(e),
         (_, Err(e), _) => Err(e),
@@ -160,7 +163,7 @@ func open(p: Place, s: Server) -> Result[(Link, int), string] ! {FS, Env, Proces
 -- Connects. A login that the server turns down is renewed once.
 func reach(p: Place, s: Server, refused: string) -> Result[Link, string] ! {FS, Env, Clock, Net} = match remote(p, s, refused) {
   Err(e) => Err(e),
-  Ok(cfg) => match connect(cfg) {
+  Ok(cfg) => match connectWith(cfg, able(p)) {
     Ok(m) => Ok(Remote(m)),
     Err(AuthError(401, why)) => match cfg.bearer { Some(t) if refused == "" && isOurs(p, s, t) => reach(p, s, t), _ => Err(told(s, AuthError(401, why))) },
     Err(e) => Err(told(s, e))
@@ -243,7 +246,7 @@ func close(p: Place, s: Server) -> () ! {Process, Stream, SharedMem} {
 
 pure func listFile(p: Place, s: Server) -> string = "${p.dir}/${s.name}.json"
 
-pure func toolOf(t: ToolInfo) -> Tool = { name: t.name, about: getOrElse(t.description, getOrElse(t.title, "")), schema: t.inputSchema, layouts: getOrElse(layouts(t.raw), []) }
+pure func toolOf(t: ToolInfo) -> Tool = { name: t.name, about: getOrElse(t.description, getOrElse(t.title, "")), schema: t.inputSchema, layouts: getOrElse(layouts(t.raw), []), page: getOrElse(page(t.raw), "") }
 
 func fetch(s: Server, l: Link, id: int, after: Option[string], before: [ToolInfo]) -> Result[([ToolInfo], int), string] ! {Process, Stream, SharedMem, Clock, Net} {
   let page = match l {
@@ -257,9 +260,12 @@ func fetch(s: Server, l: Link, id: int, after: Option[string], before: [ToolInfo
   }
 }
 
+-- A server may offer other tools to a harness that shows apps.
+pure func keyOf(p: Place, s: Server) -> string = if p.apps then "${s.key} apps" else s.key
+
 func save(p: Place, s: Server, rest: [{ key: string, value: Json }]) -> () ! {FS} {
   let _ = mkdirAll(p.dir)
-  let _ = writeFileResult(listFile(p, s), encode(jo(kv("key", js(s.key)) :: rest)))
+  let _ = writeFileResult(listFile(p, s), encode(jo(kv("key", js(keyOf(p, s))) :: rest)))
   ()
 }
 
@@ -268,27 +274,27 @@ export func refresh(p: Place, s: Server) -> Result[Found, string] ! {FS, Env, Pr
 requires { p.dir != "" }
 ensures { match result { Ok(f) => f.server == s, Err(e) => e != "" } }
 {
-  let got = match open(p, s) { Err(e) => Err(e), Ok((l, id)) => match fetch(s, l, id, None, []) { Err(e) => Err(e), Ok((tools, next)) => { keep(s, l, next); Ok(map(toolOf, filter(\t. forModel(t.raw), tools))) } } }
+  let got = match open(p, s) { Err(e) => Err(e), Ok((l, id)) => match fetch(s, l, id, None, []) { Err(e) => Err(e), Ok((tools, next)) => { keep(s, l, next); Ok((map(toolOf, filter(\t. forModel(t.raw), tools)), map(\t. t.name, filter(\t. mayCall(t.raw, "app"), tools)))) } } }
   match got {
     Err(e) => {
       save(p, s, [kv("failed", js(e)), kv("at", jint(now()))])
       Err(e)
     },
-    Ok(tools) => {
-      save(p, s, [kv("tools", ja(map(\t. jo([kv("name", js(t.name)), kv("about", js(t.about)), kv("schema", t.schema), kv("layouts", ja(map(js, t.layouts)))]), tools)))])
-      Ok({ server: s, tools: tools })
+    Ok((tools, appTools)) => {
+      save(p, s, [kv("appTools", ja(map(js, appTools))), kv("tools", ja(map(\t. jo([kv("name", js(t.name)), kv("about", js(t.about)), kv("schema", t.schema), kv("layouts", ja(map(js, t.layouts))), kv("page", js(t.page))]), tools)))])
+      Ok({ server: s, tools: tools, appTools: appTools })
     }
   }
 }
 
-type Saved = Tools([Tool]) | Failed(int) | Unknown
+type Saved = Tools([Tool], [string]) | Failed(int) | Unknown
 
 func saved(p: Place, s: Server) -> Saved ! {FS} = match readFileResult(listFile(p, s)) {
   Err(_) => Unknown,
   Ok(t) => match decode(t) {
-    Ok(j) => if getString(j, "key") != Some(s.key) then Unknown else match (getArray(j, "tools"), getInt(j, "at")) {
-      -- A list from before 0.6.0 doesn't say which tools have layouts.
-      (Some(ts), _) => if any(\x. not has(x, "layouts"), ts) then Unknown else Tools(filterMap(\x. match (getString(x, "name"), get(x, "schema")) { (Some(n), Some(schema)) => Some({ name: n, about: getOrElse(getString(x, "about"), ""), schema: schema, layouts: getStringArrayOrEmpty(x, "layouts") }), _ => None }, ts)),
+    Ok(j) => if getString(j, "key") != Some(keyOf(p, s)) then Unknown else match (getArray(j, "tools"), getInt(j, "at")) {
+      -- A list from before 0.7.0 doesn't say which tools have an app.
+      (Some(ts), _) => if not has(j, "appTools") then Unknown else Tools(filterMap(\x. match (getString(x, "name"), get(x, "schema")) { (Some(n), Some(schema)) => Some({ name: n, about: getOrElse(getString(x, "about"), ""), schema: schema, layouts: getStringArrayOrEmpty(x, "layouts"), page: getOrElse(getString(x, "page"), "") }), _ => None }, ts), getStringArrayOrEmpty(j, "appTools")),
       (_, Some(at)) => Failed(at),
       _ => Unknown
     },
@@ -303,7 +309,7 @@ requires { p.dir != "" }
 ensures { match result { (found, _) => listLength(found) <= listLength(servers) } }
 = foldlE(\acc s. match acc {
   (found, bad) => match saved(p, s) {
-    Tools(ts) => (found ++ [{ server: s, tools: ts }], bad),
+    Tools(ts, forApps) => (found ++ [{ server: s, tools: ts, appTools: forApps }], bad),
     Failed(at) if now() - at < 600000 => acc,
     _ => match refresh(p, s) { Ok(f) => (found ++ [f], bad), Err(e) => (found, bad ++ ["MCP server ${s.name}: ${e}"]) }
   }
@@ -311,10 +317,14 @@ ensures { match result { (found, _) => listLength(found) <= listLength(servers) 
 
 -- ---- Calls ----
 
--- What a call gave: the text for the model, and the cards for the person (A2UI 1.0).
-export type ToolAnswer = { text: string, cards: [Card] }
+-- An app that a tool answered with (MCP Apps). `page` is its address at the server, for `request`; `tool` has the name and inputSchema,
+-- `result` is the whole answer, and `mayCall` are the tools the app may call. sunholo/mcp_apps shows it.
+export type AppCall = { server: string, page: string, tool: Json, arguments: Json, result: Json, mayCall: [string] }
 
-pure func plainly(text: string) -> ToolAnswer = { text: text, cards: [] }
+-- What a call gave: the text for the model, and for the person the cards (A2UI 1.0) and the app.
+export type ToolAnswer = { text: string, cards: [Card], app: Option[AppCall] }
+
+pure func plainly(text: string) -> ToolAnswer = { text: text, cards: [], app: None }
 
 -- The answer for the model, or None if the tool is not one of these servers'. `most` as for `schemas`.
 export func call(p: Place, found: [Found], most: int, name: string, arguments: string) -> Option[string] ! {FS, Env, Process, Stream, SharedMem, Clock, Net}
@@ -327,25 +337,47 @@ requires { most > 0 }
 = match meant(found, most, name, arguments) {
   None => None,
   Some(Err(e)) => Some(plainly(e)),
-  Some(Ok(c)) => Some(match open(p, c.server) { Err(e) => plainly("error: the MCP server ${c.server.name} can't be used: ${e}"), Ok((l, id)) => run(p, c, named(found, c), l, id, true) })
+  Some(Ok(c)) => Some(match open(p, c.server) { Err(e) => plainly("error: the MCP server ${c.server.name} can't be used: ${e}"), Ok((l, id)) => match run(p, c, named(found, c), l, id, true) { (a, whole) => { a | app: appOf(p, found, c, whole) } } })
 }
 
 pure func named(found: [Found], c: Call) -> [string] = flatMap(\f. if f.server.name == c.server.name then flatMap(\t. if t.name == c.tool then t.layouts else [], f.tools) else [], found)
+
+pure func appOf(p: Place, found: [Found], c: Call, whole: Option[Json]) -> Option[AppCall] = match whole {
+  Some(result) if p.apps => match flatMap(\f. if f.server.name != c.server.name then [] else filterMap(\t. if t.name == c.tool && t.page != "" then Some((t, f.appTools)) else None, f.tools), found) {
+    (t, forApps) :: _ => Some({ server: c.server.name, page: t.page, tool: jo([kv("name", js(t.name)), kv("description", js(t.about)), kv("inputSchema", t.schema)]), arguments: c.arguments, result: result, mayCall: forApps }),
+    [] => None
+  },
+  _ => None
+}
+
+-- Any request to a server, such as resources/read, for an app of it. Check first that the app may ask for it.
+export func request(p: Place, s: Server, method: string, params: Json) -> Result[Json, string] ! {FS, Env, Process, Stream, SharedMem, Clock, Net}
+requires { p.dir != "", method != "" }
+= match open(p, s) {
+  Err(e) => Err(e),
+  Ok((l, id)) => match exchange(p, s, l, id, method, params, s.seconds) {
+    Ok(j) => Ok(j),
+    Err(e) => {
+      if isBroken(e) then close(p, s) else ()
+      Err(told(s, e))
+    }
+  }
+}
 
 func exchange(p: Place, s: Server, l: Link, id: int, method: string, params: Json, seconds: int) -> Result[Json, McpError] ! {Process, Stream, SharedMem, Clock, Net} {
   keep(s, l, id + 1)
   match l {
     Local(line) => ask(line, id, encode(requestJson(id, method, Some(params))), seconds * 1000),
-    Remote(m) => request(m, id, method, Some(params))
+    Remote(m) => Client.request(m, id, method, Some(params))
   }
 }
 
-func run(p: Place, c: Call, usual: [string], l: Link, id: int, again: bool) -> ToolAnswer ! {FS, Env, Process, Stream, SharedMem, Clock, Net} {
+func run(p: Place, c: Call, usual: [string], l: Link, id: int, again: bool) -> (ToolAnswer, Option[Json]) ! {FS, Env, Process, Stream, SharedMem, Clock, Net} {
   let got = exchange(p, c.server, l, id, "tools/call", jo([kv("name", js(c.tool)), kv("arguments", c.arguments)]), c.server.seconds)
   match (match got { Ok(j) => (match decodeToolResult(j) { Ok(r) => Ok((j, r)), Err(e) => Err(e) }), Err(e) => Err(e) }) {
     Ok((j, r)) => {
       let sent = if isToolError(r) then [] else match readAll(p, c.server, l, id + 1, getOrElse(layouts(j), usual), []) { Some(from) => cards(messages(j, from)), None => [] }
-      written(r, sent)
+      (written(r, sent), if isToolError(r) then None else Some(j))
     },
     Err(e) => {
       -- The next call starts afresh.
@@ -353,10 +385,10 @@ func run(p: Place, c: Call, usual: [string], l: Link, id: int, again: bool) -> T
       -- Turned down before the tool ran, so asking once more with a new token does nothing twice.
       match (e, l) {
         (AuthError(401, _), Remote(m)) if again => match m.config.bearer {
-          Some(t) => match reach(p, c.server, if isOurs(p, c.server, t) then t else "") { Ok(l2) => run(p, c, usual, l2, 1, false), Err(why) => plainly("error: ${why}") },
-          None => plainly("error: ${told(c.server, e)}")
+          Some(t) => match reach(p, c.server, if isOurs(p, c.server, t) then t else "") { Ok(l2) => run(p, c, usual, l2, 1, false), Err(why) => (plainly("error: ${why}"), None) },
+          None => (plainly("error: ${told(c.server, e)}"), None)
         },
-        _ => plainly("error: ${told(c.server, e)}")
+        _ => (plainly("error: ${told(c.server, e)}"), None)
       }
     }
   }
@@ -381,5 +413,5 @@ pure func written(r: ToolResult, sent: [Card]) -> ToolAnswer {
   let out = toolOutput(r)
   let text = answer(map(\i. match i { TextItem(t) => jo([kv("type", js("text")), kv("text", js(t))]), RawItem(j) => j }, out.content), out.structuredContent, isToolError(r))
   -- A tool may send nothing but a card.
-  { text: if text == "(no output)" then (if listLength(sent) == 0 then text else join("\n\n", map(\c. c.text, sent))) else text, cards: sent }
+  { text: if text == "(no output)" then (if listLength(sent) == 0 then text else join("\n\n", map(\c. c.text, sent))) else text, cards: sent, app: None }
 }

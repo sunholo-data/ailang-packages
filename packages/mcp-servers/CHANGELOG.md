@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+Apps. A tool can answer with a small web page (MCP Apps, 2026-01-26), which `sunholo/mcp_apps` shows.
+
+- `callWithCards` also gives `app`: the page's address, and all that is needed to show it. `request` sends what an app asks to its server.
+- **Breaking:** `Place` has `apps`: whether your harness shows apps. Servers are told, and may offer other tools for it. `false` is as before.
+- **Breaking:** `Tool` has `page`, `Found` has `appTools`, `ToolAnswer` has `app`, and `start` in `pipe` takes capabilities.
+
 ## 0.6.0
 
 Cards. A tool can send the person a card as data (A2UI 1.0 over MCP), with a layout that the server keeps apart from it.
