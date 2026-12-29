@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.2
+
+- With `sunholo/sessions` 0.3.0: a saved conversation says when each thing in it happened.
+
 ## 0.22.1
 
 - Uses `sunholo/compaction` 0.2.2, `sunholo/sessions` 0.2.2 and `sunholo/model_choice` 0.3.0.
