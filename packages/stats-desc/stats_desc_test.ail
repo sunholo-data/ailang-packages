@@ -2,13 +2,27 @@ module sunholo/stats_desc/stats_desc_test
 
 import std/array (fromList, get, length, toList)
 import std/list (all)
-import std/math (absFloat, isNaN)
+import std/math (absFloat, isFinite, isNaN)
 import std/option (None, Option, Some)
 import ./summary (describe, histogramBins, iqr, kurtosis, mad, mean, median, quantile, sampleSkewness, sampleStdDev, sampleVariance, skewness, stdDev, variance, weightedMean)
 import ./corr (covariance, kendallTau, pearsonCorr, popCovariance, ranks, spearmanCorr)
 import ./lists (describeList, kendallTauList, meanList, pearsonCorrList, ranksList, spearmanCorrList)
 
 pure func approx(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
+
+-- Relative comparison for extreme scales, where an absolute tolerance is meaningless.
+pure func relNear(a: float, b: float, tol: float) -> bool =
+  if not isFinite(a) then false
+  else {
+    let scale = if absFloat(a) > absFloat(b) then absFloat(a) else absFloat(b)
+    absFloat(a - b) <= tol * scale
+  }
+
+pure func relNearOpt(o: Option[float], target: float, tol: float) -> bool =
+  match o {
+    Some(v) => relNear(v, target, tol),
+    None => false
+  }
 
 pure func isSomeNear(o: Option[float], target: float, tol: float) -> bool =
   match o {
@@ -216,4 +230,78 @@ test "pearsonCorr does not depend on the scale of the data" {
   assert isSomeNear(pearsonCorr(fromList([1.0, 2.0, 4.0, 9.0]), y), -0.7894736842105262, 1.0e-15)
   assert isSomeNear(pearsonCorr(fromList([1.0e200, 2.0e200, 4.0e200, 9.0e200]), y), -0.7894736842105262, 1.0e-12)
   assert isSomeNear(pearsonCorr(fromList([1.0e-200, 2.0e-200, 4.0e-200, 9.0e-200]), y), -0.7894736842105262, 1.0e-12)
+}
+
+-- NumPy 2.6.0 / SciPy 1.18.1 references for x = [1e200, 2e200, 4e200, 9e200]:
+-- stdDev 3.082207001484488e200, sampleStdDev 3.5590260840104366e200,
+-- skewness 0.7684172579878226, excess kurtosis -1.0.
+test "extreme scales: stdDev and moment ratios match NumPy/SciPy references" {
+  let big = fromList([1.0e200, 2.0e200, 4.0e200, 9.0e200])
+  assert relNearOpt(stdDev(big), 3.082207001484488e200, 1.0e-12)
+  assert relNearOpt(sampleStdDev(big), 3.5590260840104366e200, 1.0e-12)
+  assert isSomeNear(skewness(big), 0.7684172579878226, 1.0e-12)
+  assert isSomeNear(kurtosis(big), -1.0, 1.0e-12)
+
+  let tiny = fromList([1.0e-200, 2.0e-200, 4.0e-200, 9.0e-200])
+  assert relNearOpt(stdDev(tiny), 3.082207001484488e-200, 1.0e-12)
+  assert relNearOpt(sampleStdDev(tiny), 3.5590260840104366e-200, 1.0e-12)
+  assert isSomeNear(skewness(tiny), 0.7684172579878226, 1.0e-12)
+  assert isSomeNear(kurtosis(tiny), -1.0, 1.0e-12)
+
+  -- describe reports the same scale-safe values
+  let bigDescOk = match describe(big) {
+    None => false,
+    Some(s) =>
+      relNearOpt(Some(s.stdDev), 3.082207001484488e200, 1.0e-12)
+      && isSomeNear(s.skewness, 0.7684172579878226, 1.0e-12)
+      && isSomeNear(s.kurtosis, -1.0, 1.0e-12)
+  }
+  assert bigDescOk
+  let tinyDescOk = match describe(tiny) {
+    None => false,
+    Some(s) =>
+      relNearOpt(Some(s.stdDev), 3.082207001484488e-200, 1.0e-12)
+      && isSomeNear(s.skewness, 0.7684172579878226, 1.0e-12)
+      && isSomeNear(s.kurtosis, -1.0, 1.0e-12)
+  }
+  assert tinyDescOk
+}
+
+-- The moment ratios are scale-free, so skewness/kurtosis agree across 400 orders
+-- of magnitude; stdDev scales with the data.
+test "extreme scales: moment ratios are scale-invariant" {
+  let big = fromList([1.0e200, 2.0e200, 4.0e200, 9.0e200])
+  let tiny = fromList([1.0e-200, 2.0e-200, 4.0e-200, 9.0e-200])
+  let plain = fromList([1.0, 2.0, 4.0, 9.0])
+  assert isSomeNear(skewness(big), match skewness(plain) { Some(g) => g, None => 0.0 / 0.0 }, 1.0e-12)
+  assert isSomeNear(kurtosis(big), match kurtosis(plain) { Some(k) => k, None => 0.0 / 0.0 }, 1.0e-12)
+  -- stdDev scales with the data: tiny * 1e200 recovers the plain-scale value
+  assert relNear(match stdDev(tiny) { Some(v) => v * 1.0e200, None => 0.0 / 0.0 }, match stdDev(plain) { Some(v) => v, None => 0.0 / 0.0 }, 1.0e-12)
+}
+
+test "quantile does not interpolate when the position is exactly on an element" {
+  let inf = 1.0 / 0.0
+  let xs = fromList([1.0, inf, 3.0])
+  assert isSomeNear(median(xs), 3.0, 1.0e-15)
+  assert isSomeNear(quantile(xs, 0.0), 1.0, 1.0e-15)
+  assert isSomeNear(quantile(xs, 0.5), 3.0, 1.0e-15)
+  assert isSomeNear(quantile(xs, 0.25), 2.0, 1.0e-15)
+  -- A fractional position between the last element and infinity is still infinity
+  assert quantile(xs, 0.75) == Some(inf)
+
+  -- Finite data: exact positions return the element, as before
+  let ys = fromList([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0])
+  assert isSomeNear(quantile(ys, 0.25), 2.75, 1.0e-15)
+  assert isSomeNear(median(ys), 4.5, 1.0e-15)
+}
+
+test "NaN in the data still passes through the moment functions" {
+  let nan = 0.0 / 0.0
+  let x = fromList([1.0, nan, 3.0, 2.0])
+  let skIsNaN = match skewness(x) { Some(v) => isNaN(v), None => false }
+  assert skIsNaN
+  let kuIsNaN = match kurtosis(x) { Some(v) => isNaN(v), None => false }
+  assert kuIsNaN
+  let sdIsNaN = match stdDev(x) { Some(v) => isNaN(v), None => false }
+  assert sdIsNaN
 }
