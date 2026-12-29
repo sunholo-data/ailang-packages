@@ -1,5 +1,11 @@
 # Changelog — sunholo/uri
 
+## 0.3.0
+
+- `Uri.query` is now `Option[string]`: the query exactly as written, percent-encoded. It was a list of decoded pairs, which `format` had to write anew, so `?y` became `?y=`, and `/`, `:` and `+` were rewritten. That breaks a signed address. **Code that reads `u.query` as a list should call the new `queryParams(u)`.**
+- `withQuery`, `withQueryParams` and `removeQuery` leave the other parameters exactly as written.
+- A bare `?` is kept, also when it is the reference in `resolveRelative`.
+
 ## 0.2.0
 
 **Security fix. Upgrade from 0.1.0 and 0.1.1.** Those versions decoded `%XX` in paths and

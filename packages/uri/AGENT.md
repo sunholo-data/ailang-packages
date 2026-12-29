@@ -9,30 +9,37 @@ import pkg/sunholo/uri/uri (
   QueryParam, Uri, UriError, InvalidUri,
   parse, format, normalizeDotSegments, joinPath,
   resolveRelative, withQuery, withQueryParams,
-  removeQuery, withoutFragment, expandTemplate
+  queryParams, removeQuery, withoutFragment, expandTemplate
 )
 ```
 
 ## Public API
 
 - `type QueryParam = { name: string, value: string }`
-- `type Uri = { scheme: string, hasAuthority: bool, userinfo: string, host: string, port: string, path: string, query: [QueryParam], fragment: string }`
+- `type Uri = { scheme: string, hasAuthority: bool, userinfo: string, host: string, port: string, path: string, query: Option[string], fragment: string }`
 - `type UriError = InvalidUri(string)`
 - `parse(raw: string) -> Result[Uri, UriError] ! {}` — refuses control characters, malformed `%XX`, and hosts with an encoded ASCII character.
 - `format(u: Uri) -> string ! {}` — re-brackets IPv6 hosts, preserves scheme-relative URLs, and percent-encodes anything a component may not hold.
 - `normalizeDotSegments(path: string) -> string ! {}` — RFC 3986 §5.2.4, except that `/..//x` gives `/.//x`, not `//x`, which would read as a host.
 - `joinPath(base: string, seg: string) -> string ! {}`
-- `resolveRelative(base: Uri, ref: string) -> Result[Uri, UriError] ! {}` — RFC 3986 §5.2.2 (the 5.4 examples, and Python `urllib.parse.urljoin` on 300 generated references; queries are decoded and re-encoded, so `?y` gives `?y=`).
+- `resolveRelative(base: Uri, ref: string) -> Result[Uri, UriError] ! {}` — RFC 3986 §5.2.2 (the 5.4 examples, and Python `urllib.parse.urljoin` on 300 generated references).
+- `queryParams(u: Uri) -> [QueryParam] ! {}` — the query as decoded pairs, in order.
 - `withQuery(u: Uri, key: string, value: string) -> Uri ! {}`
 - `withQueryParams(u: Uri, params: [QueryParam]) -> Uri ! {}`
 - `removeQuery(u: Uri, key: string) -> Uri ! {}`
 - `withoutFragment(u: Uri) -> Uri ! {}`
+
+The three functions that change a query leave the other parameters exactly as written.
 - `expandTemplate(tmpl: string, vars: Map[string, string]) -> string ! {}` — RFC 6570 Level 1–3 (`{var}`, `{+var}`, `{#var}`, `{.var}`, `{/var}`, `{;var}`, `{?var}`, `{&var}`).
 
 ## What is encoded and what is not
 
-`userinfo`, `host`, `path` and `fragment` hold the text as written in the address, percent-encoded.
-`query` holds decoded pairs.
+`userinfo`, `host`, `path`, `query` and `fragment` hold the text as written in the address, percent-encoded.
+So `format(parse(s))` keeps a signed query valid. Exceptions: characters a URI may not hold are encoded, a `%` in a
+query that starts no `%XX` becomes `%25`, and a `#` with nothing after it is dropped.
+
+- **Reading the query:** `queryParams(u)` decodes it. Both `+` and `%20` are a space.
+- **No query and an empty one:** `query` is `None` without `?` and `Some("")` for a bare `?`.
 
 - **Reading a path as text:** split on `/` first, then decode each segment. `std/net.parseUrl` decodes:
   `parseUrl("/${segment}")` gives `/` and the decoded text in `path`. Treat the result as untrusted:
