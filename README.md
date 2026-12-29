@@ -79,6 +79,7 @@ Parts for building a coding agent or any other chat program. Start with `new_har
 | [sunholo/mcp_login](packages/mcp-login/) | Signs in to remote MCP servers through the browser, and keeps the token fresh | IO, FS, Process, Clock, Net, Rand | [Guide](packages/mcp-login/AGENT.md) |
 | [sunholo/model_choice](packages/model-choice/) | Short names for models, a list of your own, and keys fetched by a command | FS, Env, Process | [Guide](packages/model-choice/AGENT.md) |
 | [sunholo/acp](packages/acp/) | Editors and other programs drive your agent: the Agent Client Protocol, agent side | IO, Stream, Process | [Guide](packages/acp/AGENT.md) |
+| [sunholo/permissions](packages/permissions/) | Ask the person before a command runs or a file outside the project changes | FS, Process, Clock | [Guide](packages/permissions/AGENT.md) |
 | [sunholo/questions](packages/questions/) | An agent asks the person to choose; their next message is the answer | none | [Guide](packages/questions/AGENT.md) |
 | [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, goes on with it later, and goes back to an earlier message | FS | [Guide](packages/sessions/AGENT.md) |
 | [sunholo/skills](packages/skills/) | Folders of instructions (`SKILL.md`) an agent opens only when a job needs them | FS | [Guide](packages/skills/AGENT.md) |

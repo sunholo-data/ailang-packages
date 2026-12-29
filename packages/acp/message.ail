@@ -13,8 +13,11 @@ export type Wish = { cwd: string, servers: [Json] }
 -- `Reopen` is session/load if the client wants to be told what was said before, and else session/resume.
 export type Request = Initialize | Create(Wish) | Reopen({ id: string, wish: Wish, tell: bool }) | Prompt({ id: string, text: string }) | Close(string) | Cancel(string)
 
--- `Wrong` needs an answer: the request's id, a code and the reason. `Ignored` doesn't.
-export type Incoming = Asked({ id: Json, request: Request }) | Wrong({ id: Json, code: int, why: string }) | Ignored
+-- What the person chose when they were asked (`Permission`).
+export type Choice = Once | Always | Refused deriving (Eq)
+
+-- `Wrong` needs an answer: the request's id, a code and the reason. `Ignored` doesn't. `Chose` answers a `Permission`; `id` is `asking`'s.
+export type Incoming = Asked({ id: Json, request: Request }) | Chose({ id: string, choice: Choice }) | Wrong({ id: Json, code: int, why: string }) | Ignored
 
 -- JSON-RPC's codes, and the protocol's own.
 export pure func unreadable() -> int = -32700
@@ -64,13 +67,19 @@ pure func request(method: string, p: Json) -> Option[Result[Request, string]] = 
 
 pure func reopen(id: string, p: Json, tell: bool) -> Result[Request, string] = match wish(p) { Ok(w) => Ok(Reopen({ id: id, wish: w, tell: tell })), Err(e) => Err(e) }
 
--- A line from the client. Notifications that aren't known, and answers, need nothing.
+-- Whatever isn't a clear yes is a no: the turn was stopped, an error, an option that wasn't offered.
+pure func choice(j: Json) -> Choice {
+  let outcome = getOr(getOr(j, "result", jo([])), "outcome", jo([]))
+  match (text(outcome, "outcome"), text(outcome, "optionId")) { ("selected", "once") => Once, ("selected", "always") => Always, _ => Refused }
+}
+
+-- A line from the client. Notifications that aren't known need nothing.
 export pure func read(line: string) -> Incoming = if trim(line) == "" then Ignored else match decode(line) {
   Err(_) => Wrong({ id: JNull, code: unreadable(), why: "that is not JSON" }),
   Ok(j) => {
     let id = getOr(j, "id", JNull)
     match getString(j, "method") {
-      None => if has(j, "result") || has(j, "error") then Ignored else Wrong({ id: id, code: notNow(), why: "there is no method" }),
+      None => if has(j, "result") || has(j, "error") then Chose({ id: getOrElse(getString(j, "id"), ""), choice: choice(j) }) else Wrong({ id: id, code: notNow(), why: "there is no method" }),
       Some(method) => match (request(method, getOr(j, "params", jo([]))), has(j, "id")) {
         (Some(Ok(r)), true) => Asked({ id: id, request: r }),
         (Some(Ok(Cancel(s))), false) => Asked({ id: JNull, request: Cancel(s) }),
@@ -109,6 +118,8 @@ export type Shown = Words(string) | Change({ path: string, old: string, new: str
 export type Step = { text: string, state: Progress }
 export type Progress = NotYet | InProgress | Completed deriving (Eq)
 
+-- `Permission` asks the person about a tool call. `id` is your name for the question, `about` all they need to know, and `always` says
+-- what a lasting yes would allow ("" doesn't offer one).
 -- `CallMore` adds a better title or something to show, or only one of them ("" and []). With [] in `CallEnded`, what was shown stays.
 export type Update = Said(string) | Thought(string) | PersonSaid(string)
   | CallStarted({ id: string, name: string, title: string, kind: Kind, path: string, input: string })
@@ -117,6 +128,7 @@ export type Update = Said(string) | Thought(string) | PersonSaid(string)
   | Plan([Step])
   | Used({ tokens: int, room: int })
   | Commands([{ name: string, about: string }])
+  | Permission({ id: string, call: string, title: string, about: string, always: string })
 
 pure func kind(k: Kind) -> string = match k { Reads => "read", Edits => "edit", Searches => "search", Runs => "execute", Fetches => "fetch", Thinks => "think", Other => "other" }
 
@@ -141,12 +153,26 @@ pure func body(u: Update) -> (string, [{ key: string, value: Json }]) = match u 
   CallEnded(c) => ("tool_call_update", [kv("toolCallId", js(c.id)), kv("status", js(if c.ok then "completed" else "failed"))] ++ content(c.shown)),
   Plan(steps) => ("plan", [kv("entries", ja(map(\s. jo([kv("content", js(s.text)), kv("priority", js("medium")), kv("status", js(state(s.state)))]), steps)))]),
   Used(n) => ("usage_update", [kv("used", jint(n.tokens)), kv("size", jint(n.room))]),
-  Commands(cs) => ("available_commands_update", [kv("availableCommands", ja(map(\c. jo([kv("name", js(c.name)), kv("description", js(c.about))]), cs)))])
+  Commands(cs) => ("available_commands_update", [kv("availableCommands", ja(map(\c. jo([kv("name", js(c.name)), kv("description", js(c.about))]), cs)))]),
+  Permission(_) => ("", [])
 }
 
-export pure func update(session: string, u: Update) -> string = match body(u) {
+-- The id of the request that asks a question.
+export pure func asking(session: string, question: string) -> string = "${session}:${question}"
+
+pure func option(id: string, name: string, kind: string) -> Json = jo([kv("optionId", js(id)), kv("name", js(name)), kv("kind", js(kind))])
+
+pure func permission(session: string, p: { id: string, call: string, title: string, about: string, always: string }) -> string = encode(jo([
+  kv("jsonrpc", js("2.0")), kv("id", js(asking(session, p.id))), kv("method", js("session/request_permission")), kv("params", jo([
+    kv("sessionId", js(session)),
+    kv("toolCall", jo([kv("toolCallId", js(p.call)), kv("title", js(p.title)), kv("status", js("pending"))] ++ content([Words(p.about)]))),
+    kv("options", ja([option("once", "Allow", "allow_once")] ++ (if p.always == "" then [] else [option("always", "Always allow ${p.always}", "allow_always")]) ++ [option("no", "Don't allow", "reject_once")]))
+  ]))
+]))
+
+export pure func update(session: string, u: Update) -> string = match u { Permission(p) => permission(session, p), _ => match body(u) {
   (name, more) => encode(jo([kv("jsonrpc", js("2.0")), kv("method", js("session/update")), kv("params", jo([kv("sessionId", js(session)), kv("update", jo(kv("sessionUpdate", js(name)) :: more))]))]))
-}
+} }
 
 -- How a turn ended. `Broke` is an error for the client, and the others are not.
 export type Ending = Finished | CutOff | StepLimit | Declined | Stopped | Broke(string) deriving (Eq)
