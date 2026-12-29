@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+Digit-leading `.env` keys are now accepted (`fix`):
+- `parseDotenv` / `parseDotenvMap` no longer reject keys starting with a digit: `1A=2` parses with key `1A` (`Err("Invalid .env line 1: invalid key '1A'")` before).
+- This is the agreed answer with `sunholo/dotenv` 0.1.1 (same joint report) and matches the credited python-dotenv interface; keys are `[A-Za-z0-9_]+`.
+- `AGENT.md` now documents the key rule and when to use `sunholo/dotenv` instead (typed `DotenvError` vs plain `string` errors).
+- No export, signature, or effect changes; `[effects] max` unchanged.
+
 ## 0.2.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
