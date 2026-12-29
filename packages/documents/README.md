@@ -31,16 +31,17 @@ Markdown written to `report.docx` becomes a Word file. The same goes for `pptx`,
 ```markdown
 ---
 title: Tea report
-template: house.docx
+template: modern
 ---
 # Tea report
 
 ![Prices](chart.png)
 ```
 
-- **`template`** takes the look of another file of the same kind: `docx`, `pptx` or `odt`.
+- **`template`** is one of the looks that come with this, `minimal`, `modern` or `classic` for Word and `paper`, `bold` or `midnight` for slides, or a
+  file of your own (`docx`, `pptx` or `odt`), such as a letterhead. The first of each is used if you name none.
 - **A document that is there already is left alone**, unless the top says `replace: true`. It may have a layout and comments that the Markdown doesn't.
-- **In slides, `---` starts the next one.** They are 4:3 without a template.
+- **In slides, `---` starts the next one.**
 - **In sheets, each table is one**, and columns of numbers and dates are stored as such. Formulas are stored as text.
 - **PDFs can be read, but not made.**
 
