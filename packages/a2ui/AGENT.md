@@ -1,12 +1,30 @@
-# sunholo/a2ui 0.3.0
+# sunholo/a2ui
 
-Two APIs coexist:
+## A2UI 1.0
+
+`protocol_v1` writes messages: `createSurface(id, components, model)`, `updateComponents`, `updateDataModel`, `deleteValue`, `deleteSurface`,
+`callRendererFunction`, `agentFunctionResponse`. Components: `text`, `column`, `row`, `card`, `textField`, `button`, or `component(id, kind, props)` for any
+other. `binding(path)` follows the data model and `call(name, args)` runs a function. Put data from outside through `literal`, or a key such as `@path` in it
+is read as a binding. `decodeAction` reads what the person did.
+
+`view` reads messages: `apply`, or `applyAll`, keeps the surfaces. `tree(surface)` is what to draw, and `markdown(view)` writes it. `inputs(view)` and
+`buttons(view)` list what the person can answer. `answer(surface, input, value)` stores an answer; ask for the tree again, then `pressed(surface, button, time)`
+is the action to send.
+
+- Exactly one component must have the id `root`.
+- **Checks on inputs (`@checks`) are not run.** Check the answers where you receive them.
+- A surface shows at most 5,000 parts, 40 deep. What is over is `Unknown`, as are components outside the basic catalog.
+- Numbers, currencies and dates are written the English way, and a date in the time zone it was written in.
+- The text comes from outside. Clean it of control characters before it goes to a terminal, and treat it as data in a prompt.
+- An action says what was pressed. It doesn't prove that the person may do it.
+
+## Older modules
 
 - `sunholo/a2ui/components`: existing custom node builders and flat-array JSON.
   Preserved without changes. Its format is not a versioned A2UI wire envelope.
 - `sunholo/a2ui/protocol_v091`: additive A2UI 0.9.1 protocol helpers.
 
-Versioned exports: createSurface(surfaceId), updateComponents(surfaceId, [Json]),
+0.9.1 exports: createSurface(surfaceId), updateComponents(surfaceId, [Json]),
 updateDataModel(surfaceId, path, Json), deleteSurface(surfaceId), binding(path),
 envelope(name, Json), reviewSurface(surfaceId, draftId, revision, destination, text),
 actionJson(Action), decodeAction(string).
