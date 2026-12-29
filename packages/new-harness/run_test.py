@@ -22,7 +22,7 @@ spec = importlib.util.spec_from_file_location("starter_test", HERE.parent / "har
 starter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(starter)
 
-ENV = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
+ENV = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "AILANG_MCP_URL": "http://127.0.0.1:9/"}
 CLI = ["ailang", "run", "--package-dir", str(HERE), "--caps", "IO,FS,Env,Process", "--process-allowlist", "sh", "--process-timeout", "3m", "--no-print", "--entry", "main", str(HERE / "cli.ail"), "--"]
 
 

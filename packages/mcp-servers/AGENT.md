@@ -1,5 +1,6 @@
 # sunholo/mcp_servers
 
+- `config.ailang()` is AILANG's own server: documentation, examples, feedback. `pool.extra(files, [ailang()])` gives it unless the person's files name `ailang`.
 - `pool`: `read`, `find`, `call`, `refresh`, `stop`. This is all a harness needs, with `schemas` below.
 - `offer` (pure): `schemas` for the model, `meant` for what a call means, `answer` for a result as text.
 - `signin`: `signIn` and `signOut`, the commands `/login` and `/logout`. `login`, `finish` and `logout` in `pool` are under them.
