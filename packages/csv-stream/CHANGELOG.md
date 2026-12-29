@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A line that holds a lone carriage return is now refused with an error that says so: `CSV stream invalid argument: expected a single CSV line: found a lone carriage return (\r) used as a line end; csv_stream reads lines that end in \n or \r\n, not lone \r`. Before, the message was the generic "expected a single CSV line, got multiple records", which did not name the cause. Reading files whose lines end in a bare `\r` stays unsupported (as documented in `AGENT.md`; use `sunholo/csv` for those) — the report that asked for support or a named error is answered with the named error, since supporting bare `\r` would cost the chunked streaming that this package exists for. Lines ending in `\n` or `\r\n`, and `\r` inside quoted fields, are unchanged. Found by reference-checks against `sunholo/csv` and Python's `csv`, which both read bare-`\r` files as rows.
+
 ## 0.2.1
 
 - Uses `csv` 0.1.2, so both can be installed together. No other change.
