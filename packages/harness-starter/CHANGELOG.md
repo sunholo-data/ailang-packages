@@ -2,7 +2,8 @@
 
 ## 0.16.0
 
-- `/login NAME` signs in to a remote MCP server through the browser, and `/logout NAME` forgets it. Needs `Rand`.
+- `/login NAME` signs in to a remote MCP server through the browser, and `/logout NAME` forgets it.
+- Breaking: `main` needs the capability `Rand`.
 
 ## 0.15.0
 
