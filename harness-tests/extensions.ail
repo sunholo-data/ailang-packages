@@ -1,0 +1,120 @@
+module sunholo/harness_tests/extensions
+
+-- Real extension files, checked and run by the compiler.
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, removeFile, writeFile)
+import std/io (exit)
+import std/json (Json, asString, decode, ja, jb, jo, js, kv)
+import std/list (filter, forEachE, map, nthOr)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (join, lines, replace, split, startsWith)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, start)
+
+pure func callArgs() -> string = "a: { arguments: string, tool: string }"
+pure func resultArgs() -> string = "a: { arguments: string, result: string, tool: string }"
+pure func streamArgs() -> string = "a: { text: string, tool: string }"
+pure func compactArgs() -> string = "a: { results: string, target: int, tokens: int }"
+
+pure func ext(name: string, functions: [string]) -> string = "module ${name}\n${join("\n", functions)}\n"
+
+pure func fn(name: string, args: string, body: string) -> string = told("-- About.", name, args, body)
+
+pure func told(comment: string, name: string, args: string, body: string) -> string = "${comment}\nexport pure func ${name}(${args}) -> string = ${body}"
+
+pure func effectful(effect: string, name: string, args: string, body: string) -> string = "-- About.\nexport func ${name}(${args}) -> string ! {${effect}} = ${body}"
+
+type Step = { do: string, name: string, text: string }
+
+pure func step(do: string, name: string, text: string) -> Step = { do: do, name: name, text: text }
+
+func run(d: string, files: [(string, string)], steps: [Step], few: bool, env: [(string, string)]) -> [string] ! {Env, FS, Process} {
+  mkdirAll("${d}/ext")
+  forEachE(\(name, text). writeFile("${d}/ext/${name}.ail", text), files)
+  let given = jo([kv("dir", js("${d}/ext")), kv("scratch", js("${d}/run")), kv("few", jb(few)), kv("steps", ja(map(\s. jo([kv("do", js(s.do)), kv("name", js(s.name)), kv("text", js(s.text))]), steps)))])
+  let r = start(d, env, "ailang", ailang(getEnvOr("CHECK_HERE", "."), "programs/extensions.ail", "IO,FS,Process", given), 60000)
+  let left = filter(\f. startsWith(f, "run"), listDir(d))
+  if r.code != 0 then ["code ${show(r.code)}: ${r.err}"] else if left != [] then ["arguments were left behind: ${show(left)}"]
+  else map(\l. match decode(l) { Ok(j) => (match asString(j) { Some(s) => s, None => l }), Err(e) => e }, filter(\l. l != "", lines(r.out)))
+}
+
+func do(d: string, files: [(string, string)], steps: [Step]) -> [string] ! {Env, FS, Process} = run(d, files, steps, false, [])
+
+pure func nth(said: [string], n: int) -> string = nthOr(said, n, "(it said nothing)")
+
+pure func begins(text: string, wanted: string) -> string = isTrue("\"${text}\" begins with \"${wanted}\"", startsWith(text, wanted))
+
+func lifeOfATool(d: string) -> string ! {Env, FS, Process} {
+  let file = "${d}/ext/n.ail"
+  let first = ext("n", [told("-- Doubles\n-- a number.", "twice", "a: { n: int, xs: [string] }", "\"\${show(a.n * 2)}\"")])
+  let use = step("call", "twice", "{\"n\": 4, \"xs\": []}")
+  let said = do(d, [], [step("write", file, first), step("list", "", ""), use, step("write", file, replace(first, "* 2", "* 3")), use])
+  let there = fileExists(file)
+  removeFile(file)
+  all([same("at first", nth(said, 0), ""), same("written", nth(said, 1), "wrote\nextension n loaded: twice"), same("listed", nth(said, 2), "grep:built in twice:Doubles a number."), same("called", nth(said, 3), "8"),
+    has(nth(said, 4), "loaded"), same("called when changed", nth(said, 5), "12"), isTrue("the file was there", there), same("removed", nth(do(d, [], [step("call", "twice", "{}")]), 1), "no tool")])
+}
+
+func onlyItsEffects(d: string) -> string ! {Env, FS, Process} {
+  let peek = "import std/fs (readFile)\n${fn("peek", "a: { path: string }", "readFile(a.path)")}"
+  let key = "import std/env (getEnvOr)\n${effectful("Env", "key", "u: ()", "\"\${getEnvOr(\"SECRET\", \"none\")}\${getEnvOr(\"DB_PASSWORD\", \"\")}\${getEnvOr(\"OTHER\", \"\")}\"")}"
+  let think = "import std/ai (call)\n${effectful("AI", "think", "a: { q: string }", "call(a.q)")}"
+  let said = run(d, [("a", ext("a", [peek])), ("b", ext("b", [key])), ("c", ext("c", [think]))], [step("call", "key", "{}")], false, [("SECRET", "hush"), ("DB_PASSWORD", "hush"), ("OTHER", "seen")])
+  let loaded = nth(said, 0)
+  all([has(loaded, "extension a was not loaded"), has(loaded, "Missing effects: FS"), has(loaded, "extension b loaded: key (Env)"), same("what it sees", nth(said, 1), "noneseen"), has(loaded, "think uses AI, which extensions may not")])
+}
+
+func whatIsWrong(d: string) -> string ! {Env, FS, Process} {
+  let files = [("a", ext("a", [told("", "f", "a: { s: string }", "a.s")])), ("b", ext("b", [fn("g", "a: string, b: string", "a")])), ("c", ext("c", [fn("on_call", "a: { tool: string }", "\"\"")])),
+    ("d", ext("d", [fn("on_cal", callArgs(), "\"\"")])), ("e", "module e\nlet")]
+  match split(nth(do(d, files, []), 0), "extension ") {
+    [_, a, b, c, d2, e] => all([has(a, "f needs a comment"), has(b, "g must take one record"), has(c, "on_call must have the type"), has(d2, "on_cal is not a hook"), has(e, "was not loaded")]),
+    other => "one part for each file wanted: ${show(other)}"
+  }
+}
+
+func hooksNotRun(d: string) -> string ! {Env, FS, Process} {
+  let files = [("a", ext("a", [fn("on_stream", streamArgs(), "\"\"")])), ("b", ext("b", [fn("on_call", callArgs(), "\"\"")])), ("c", ext("c", [fn("cmd_x", "a: { text: string }", "a.text")]))]
+  let loaded = nth(run(d, files, [], true, []), 0)
+  let every = nth(do(d, files, []), 0)
+  all([has(loaded, "this harness does not run on_stream"), has(loaded, "extension b loaded"), has(loaded, "does not run commands"), has(every, "extension a loaded"), lacks(every, "not loaded")])
+}
+
+func inOrder(d: string) -> string ! {Env, FS, Process} {
+  let boom = "show(1 / 0)"
+  let good = ext("a", [fn("on_call", callArgs(), "if a.tool == \"bash\" then \"no bash\" else \"\""), fn("on_result", resultArgs(), "\"<\${a.result}>\""), fn("on_stream", streamArgs(), "if a.text == \"bad\" then \"stop\" else \"\"")])
+  let bad = ext("b", [fn("on_call", callArgs(), boom), fn("on_result", resultArgs(), boom), fn("on_stream", streamArgs(), boom), fn("on_compact", compactArgs(), boom)])
+  let one = do(d, [("a", good)], [step("ask", "bash", "{}"), step("ask", "read", "{}"), step("rewrite", "read", "x"), step("stop", "", "bad"), step("stop", "", "fine"), step("choose", "", "{}")])
+  let two = do(d, [("b", bad)], [step("ask", "read", "{}"), step("rewrite", "read", "x"), step("stop", "", "fine"), step("choose", "", "{\"results\":\"\",\"target\":1,\"tokens\":2}")])
+  all([same("one that works", [nth(one, 1), nth(one, 2), nth(one, 3), nth(one, 4), nth(one, 5), nth(one, 6)], ["refused by extension a: no bash", "", "<x>", "[extension a: stop] ", "[] ", "none"]),
+    begins(nth(two, 1), "extension b failed"), begins(nth(two, 2), "<x>\n[extension b failed"), begins(nth(two, 3), "[] extension b failed"), begins(nth(two, 4), "error extension b failed")])
+}
+
+func firstWins(d: string) -> string ! {Env, FS, Process} {
+  let said = do(d, [("a", ext("a", [told("-- A's.", "grep", "a: { s: string }", "\"a\"")])), ("b", ext("b", [told("-- B's.", "grep", "a: { s: string }", "\"b\"")]))], [step("list", "", ""), step("call", "grep", "{\"s\": \"\"}")])
+  same("listed and called", [nth(said, 1), nth(said, 2)], ["grep:A's.", "a"])
+}
+
+func neverEnds(d: string) -> string ! {Env, FS, Process} {
+  let wait = "import std/clock (sleep)\n-- Waits.\nexport func wait(u: ()) -> string ! {Clock} {\n  sleep(60000)\n  \"\"\n}"
+  same("called", nth(do(d, [("a", ext("a", [wait]))], [step("call", "wait", "{}")]), 1), "error stopped after 5 s")
+}
+
+func everyCrash(d: string) -> string ! {Env, FS, Process} {
+  let boom = fn("on_stream", streamArgs(), "show(1 / 0)")
+  let out = nth(do(d, [("a", ext("a", [boom])), ("b", ext("b", [boom]))], [step("stop", "", "x")]), 1)
+  all([has(out, "extension a failed"), has(out, "extension b failed")])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("a tool is written, used, changed and removed", lifeOfATool),
+  ("a tool gets only the effects in its type", onlyItsEffects),
+  ("what is wrong with a file is said", whatIsWrong),
+  ("a hook the harness does not run is said", hooksNotRun),
+  ("hooks run in order, and a crash means what it should", inOrder),
+  ("the first extension with a name wins, and can replace a built-in", firstWins),
+  ("a tool that never ends is stopped", neverEnds),
+  ("every rule that crashes is named", everyCrash)
+], 6, 60))
