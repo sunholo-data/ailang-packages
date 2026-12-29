@@ -55,8 +55,9 @@ def marked(s):
     swap("    done.result\n⟧", '    done.result\n⟧⟦!undo:    run(decodeAction(c.name, c.arguments), { edit: "text", seen: "", keep: s.host.keep }, noCheck)\n⟧')
     swap("that commands, extensions and MCP servers get besides", "that commands⟦mcp:, extensions and MCP servers⟧⟦!mcp: and extensions⟧ get besides")
     block("undo", "-- The file a call changes, so", "-- ---- Extensions")
-    swap('  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) } }',
-         '  None => ⟦helpers:if c.name == "task" && s.command != "" then help(s, c.arguments) else ⟧⟦mcp:match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => ⟧⟦web:match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => ⟧use(s, c, chat.log)⟦web: }⟧⟦mcp: }⟧')
+    swap('  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.callWithCards(s.mcp, s.found, 12, c.name, c.arguments) { Some(a) => showCards(a), None => match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) } }',
+         '  None => ⟦helpers:if c.name == "task" && s.command != "" then help(s, c.arguments) else ⟧⟦mcp:match Mcp.callWithCards(s.mcp, s.found, 12, c.name, c.arguments) { Some(a) => showCards(a), None => ⟧⟦web:match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => ⟧use(s, c, chat.log)⟦web: }⟧⟦mcp: }⟧')
+    block("mcp", "-- Draws the cards a tool sent", "-- ---- Helpers: parts")
     block("helpers", "-- ---- Helpers: parts", "-- ---- The screen")
     swap('arguments: ["-m", s.model, "--undo", s.undo.dir, "--helper", brief(t)]', 'arguments: ["-m", s.model, ⟦undo:"--undo", s.undo.dir, ⟧"--helper", brief(t)]')
     # The loop

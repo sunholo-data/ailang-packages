@@ -6,6 +6,11 @@ import sys
 import time
 
 TOOLS = ["echo", "big", "env", "fail", "slow", "ask", "die", "count", "pieces"]
+A2UI = "application/a2ui+json"
+UI = "org.a2ui/ui"
+LAYOUT = [{"version": "1.0", "createSurface": {"surfaceId": "w", "components": [{"id": "root", "component": "Card", "child": "c"}, {"id": "c", "component": "Column", "children": ["t", "d"]},
+    {"id": "t", "component": "Text", "text": {"@path": "/town"}}, {"id": "d", "component": "Text", "text": {"@call": "formatString", "args": {"value": "${/degrees} degrees"}}}]}}]
+CARDS = [{"name": "weather", "_meta": {UI: {"resourceUri": "a2ui://weather"}}}, {"name": "gone", "_meta": {UI: {"resourceUri": "a2ui://gone"}}}, {"name": "only_card"}, {"name": "next_page", "_meta": {UI: {"visibility": ["app"]}}}]
 state = {"count": 0, "ids": set()}
 
 
@@ -22,9 +27,18 @@ def handle(m, send=None):
         return {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
     if how == "tools/list":  # two pages
         rest = TOOLS[5:] if p.get("cursor") else TOOLS[:5]
+        if "cards" in sys.argv:
+            return {"tools": [{"inputSchema": {"type": "object"}, **t} for t in CARDS]}
         return {"tools": [{"name": n, "description": f"Does {n}", "inputSchema": {"type": "object", "properties": {}}} for n in rest], **({} if p.get("cursor") else {"nextCursor": "2"})}
+    if how == "resources/read":
+        return {"contents": [{"uri": p["uri"], "mimeType": A2UI, "text": json.dumps(LAYOUT)}]} if p["uri"] == "a2ui://weather" else {"contents": []}
     name, a = p["name"], p.get("arguments", {})
     state["count"] += 1
+    if name in ("weather", "gone"):
+        return {**result("It is 3 degrees in Ulm."), "structuredContent": {"town": "Ulm", "degrees": 3}}
+    if name == "only_card":
+        card = [{"version": "1.0", "createSurface": {"surfaceId": "x", "components": [{"id": "root", "component": "Text", "text": "Just a card"}]}}]
+        return {"content": [{"type": "resource", "resource": {"uri": "a2ui://x", "mimeType": A2UI, "text": json.dumps(card)}}]}
     if name == "echo":
         return result(a.get("text", ""))
     if name == "big":

@@ -1,5 +1,6 @@
 # sunholo/mcp_servers
 
+- `pool.callWithCards` is `call` with the cards a tool sent for the person (A2UI 1.0): `text` is Markdown, `messages` is for a program that draws A2UI. Clean the text before it goes to a terminal.
 - `config.ailang()` is AILANG's own server: documentation, examples, feedback. `pool.extra(files, [ailang()])` gives it unless the person's files name `ailang`.
 - `pool`: `read`, `find`, `call`, `refresh`, `stop`. This is all a harness needs, with `schemas` below.
 - `offer` (pure): `schemas` for the model, `meant` for what a call means, `answer` for a result as text.

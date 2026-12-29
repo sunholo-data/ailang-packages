@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.0
+
+- A card that an MCP server's tool sends (A2UI 1.0) is shown as one, and the model gets its text instead of the raw data.
+
 ## 0.19.0
 
 - The model can look things up in AILANG's documentation, and send the AILANG team feedback if you ask it to, through AILANG's own MCP server. Nothing is

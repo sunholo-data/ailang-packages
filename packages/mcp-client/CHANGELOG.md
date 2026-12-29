@@ -1,5 +1,9 @@
 # Changelog — sunholo/mcp_client
 
+## 0.2.0
+
+- feature: `request` sends any method in an open session, such as `resources/read`, and gives the result as JSON.
+
 ## 0.1.0
 
 - feature: first release. MCP Streamable-HTTP client over std/net: `connect`

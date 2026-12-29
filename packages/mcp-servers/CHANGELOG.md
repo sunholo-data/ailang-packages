@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+Cards. A tool can send the person a card as data (A2UI 1.0 over MCP), with a layout that the server keeps apart from it.
+
+- `callWithCards` in `pool` gives the text for the model and the cards. Each has its messages, for a program that draws A2UI, and Markdown.
+- `call` no longer gives the model a card's raw data. If a tool sends nothing but a card, the model gets it as text.
+- Tools that only a card's buttons may call are not offered to the model.
+- **Breaking:** `Tool` has `layouts`.
+- Not yet: pressing a card's buttons, changing a card from an earlier answer, and telling a server beforehand that cards can be shown.
+
 ## 0.5.0
 
 - `ailang()` in `config`: AILANG's own public server, with its documentation, examples and standard library, and a way to send feedback. It needs no login.
