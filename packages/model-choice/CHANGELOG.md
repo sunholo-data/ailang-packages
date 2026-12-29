@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- New module `size`: how many tokens an Ollama model is served with, and `limitFor`, when to start making room.
+
 ## 0.2.0
 
 - `keyName` knows Gemini (`gemini-`): `GEMINI_API_KEY`.
