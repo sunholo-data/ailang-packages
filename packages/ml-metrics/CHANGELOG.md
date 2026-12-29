@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- `rocAuc` and `prAuc` never returned when a score was NaN: they used a full processor core until stopped. They now return `None`. **If scores can come from outside your program, upgrade.**
+- `AGENT.md` says what the metrics do with NaN.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.

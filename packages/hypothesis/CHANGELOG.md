@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- The t-tests, `oneWayAnova` and the chi-squared tests return `Err` when the calculation leaves the range of a float. Before, `twoSampleTTest` on values near 1e200 returned `Ok` with statistic NaN and p = 0.0, which reads as a certain difference (the true p was 0.17).
+- `clampP(NaN)` is 1.0, not 0.0: a failed calculation is no evidence.
+- New in `types`: `checkedResult`, which makes that check.
+- Uses `sunholo/stats_desc` 0.2.0.
+
 ## 0.2.1
 
 - Uses `sunholo/prng` 0.1.1, `sunholo/stats_desc` 0.1.1.
