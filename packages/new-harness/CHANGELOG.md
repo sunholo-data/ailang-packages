@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- The part `documents` also makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and changes words in a Word file.
+- From `harness_starter` 0.22.0.
+
 ## 0.7.0
 
 - A new part, `documents`: `read` gives PDF, Office and e-book files as Markdown, and the text in scans and pictures.

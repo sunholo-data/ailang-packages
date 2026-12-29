@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.0
+
+- `write` makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and `edit` changes words in a Word file, with `documents` 0.2.0. `/undo`
+  takes both back.
+- With `web_pages` 0.2.1.
+
 ## 0.21.0
 
 - `read` gives PDF, Office and e-book files as Markdown, and the text in scans and pictures, with [`documents`](../documents). PDFs need poppler, and

@@ -2,7 +2,8 @@
 
 ## Modules
 
-- `sunholo/documents/tool`: `offered`, `answer`, `refusal`, for the file tools you have. Effects of `answer`: `FS`, `Process`.
+- `sunholo/documents/tool`: `offered`, `answer`, `written`, `edited`, `refusal`, for the file tools you have. Effects of `answer`: `FS`, `Process`; of `written` and `edited`: `FS`.
+- `sunholo/documents/write`: `make`, `replace`, `canMake`. Effects: `FS`.
 - `sunholo/documents/read`: `read`, and the type `Reader`. Effects: `FS`, `Process`.
 - `sunholo/documents/ocr`: the type `Ocr` (`Off`, `Small`, `Docling`), `ocrNamed` for a setting, `picture`. Effects: `FS`, `Process`.
 - `sunholo/documents/kind`, `sunholo/documents/part`, `sunholo/documents/page` (pure): `kindOf`, `part`, `inLines`.
@@ -13,20 +14,22 @@
 import pkg/sunholo/documents/ocr (Small)
 import pkg/sunholo/documents/tool as Documents (offered)
 
-let tools = Documents.offered(schemas("text"))   -- the tool called `read` now says that it reads documents
+let tools = Documents.offered(schemas("text"))   -- `read`, `write` and `edit` now say what they do with documents
 let reader = { ocr: Small, keep: "${session}.documents" }
 
 -- When the model calls a tool:
 match action {
   Read(path, from, _) => match Documents.answer(reader, path, from) { Some(text) => text, None => ... read it as before ... },
-  Write(path, _) => match Documents.refusal(path) { Some(why) => why, None => ... write it as before ... },
+  Write(path, text) => match Documents.written(path, text) { Some(said) => said, None => ... write it as before ... },
+  Edit(path, old, new) => match Documents.edited(path, old, new) { Some(said) => said, None => ... edit it as before ... },
   ...
 }
 ```
 
 ## Rules
 
-- **Without `refusal`, a model can spoil a document** by writing text to it, or by editing what looked to it like text.
+- **Send every `write` and `edit` through these**, or a model can spoil a document by writing text to it. Use `refusal` for any other way you have to change a file.
+- **Keep a copy before a write**, if you have an undo: `replace: true` in the Markdown replaces a document. A file is made beside its place, as `NAME.new`, and then moved there.
 - **`keep` holds the text of what was read**, so that the next part of a long scan doesn't take minutes again. Give it a folder that only this user
   can read, or `""` to keep nothing. A file that changed is read again.
 - **Programs it runs**, if you limit them: `sh`, `mktemp`, `rm`, `pdftotext`, `pdftohtml`, `pdftoppm`, `pdfinfo`, `pdfimages`. `uv` is started through `sh`.

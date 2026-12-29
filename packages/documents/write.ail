@@ -1,0 +1,122 @@
+module sunholo/documents/write
+
+-- Makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and changes words in a Word file.
+import std/fs (fileExists, mkdirAllResult, readFileBase64, removeFileResult, renameFileResult)
+import std/list (any, filter, flatMapE, length as count, map, nthOr, take)
+import std/option (None, Option, Some)
+import std/result (Err, Ok, Result)
+import std/string (find, join, length, split, startsWith, substring, toLower, trim)
+import pkg/sunholo/ailang_parse/services/docx_edit (docxEditApply, docxEditEmptyOps)
+import pkg/sunholo/ailang_parse/services/docx_generator (generateDocxWithReferenceResult)
+import pkg/sunholo/ailang_parse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
+import pkg/sunholo/ailang_parse/services/odp_generator (generateOdpResult)
+import pkg/sunholo/ailang_parse/services/ods_generator (generateOdsResult)
+import pkg/sunholo/ailang_parse/services/odt_generator (generateOdtWithReferenceResult)
+import pkg/sunholo/ailang_parse/services/pptx_generator (generatePptxWithReferenceResult)
+import pkg/sunholo/ailang_parse/services/xlsx_generator (generateXlsxResult)
+import pkg/sunholo/ailang_parse/types/document (Block, ImageBlock, SectionBlock, mkImageFull, mkNamedSection)
+import ./kind (kindOf)
+
+-- The kinds that can be made.
+export pure func canMake(kind: string) -> bool ! {}
+tests [("docx", true), ("odp", true), ("pdf", false), ("rtf", false)] { any(\k. k == kind, ["docx", "pptx", "xlsx", "odt", "ods", "odp"]) }
+
+-- The kinds that can take the look of another file.
+pure func takesTemplate(kind: string) -> bool tests [("pptx", true), ("xlsx", false)] { any(\k. k == kind, ["docx", "pptx", "odt"]) }
+
+-- The value of `key:` in the lines between the first two `---`, or "".
+export pure func setting(markdown: string, key: string) -> string ! {}
+tests [(("---\ntitle: Tea\nTemplate: \"a b.docx\"\n---\nx", "template"), "a b.docx"), (("---\na: 1\n---\nreplace: true", "replace"), ""), (("replace: true", "replace"), ""), (("---\nreplace: true", "replace"), "")] {
+  let rest = if startsWith(markdown, "---\n") then substring(markdown, 4, length(markdown)) else ""
+  let end = find(rest, "\n---")
+  let rows = if end < 0 then [] else filter(\l. startsWith(toLower(trim(l)), "${key}:"), split(substring(rest, 0, end), "\n"))
+  let row = trim(nthOr(rows, 0, ""))
+  let value = if row == "" then "" else trim(substring(row, length(key) + 1, length(row)))
+  let n = length(value)
+  if n > 1 && startsWith(value, "\"") && substring(value, n - 1, n) == "\"" then substring(value, 1, n - 1) else value
+}
+
+pure func folderOf(path: string) -> string tests [("a/b.docx", "a"), ("b.docx", "."), ("/b.docx", "/")] {
+  let parts = split(path, "/")
+  if count(parts) == 1 then "." else { let up = join("/", take(count(parts) - 1, parts)); if up == "" then "/" else up }
+}
+
+pure func mimeOf(path: string) -> string tests [("a.JPG", "image/jpeg"), ("a.png", "image/png"), ("a.svg", "image/unknown")] {
+  match kindOf(path) { Some("jpg") => "image/jpeg", Some(k) => "image/${k}", None => "image/unknown" }
+}
+
+-- The Markdown parser leaves a picture as its path. This puts the picture itself there, and names those that it can't.
+func withPicture(folder: string, b: Block) -> [(Block, [string])] ! {FS} = match b {
+  ImageBlock(i) => {
+    let near = if startsWith(i.data, "/") then i.data else "${folder}/${i.data}"
+    let path = if fileExists(near) then near else i.data
+    if mimeOf(path) == "image/unknown" || not fileExists(path) then [(b, [i.data])] else match readFileBase64(path) {
+      Ok(data) => [(mkImageFull(data, i.description, mimeOf(path), i.width, i.height, i.srcset, i.title, i.loading), [])],
+      Err(_) => [(b, [i.data])]
+    }
+  },
+  SectionBlock(s) => {
+    let inner = withPictures(folder, s.blocks)
+    [(mkNamedSection(s.kind, s.name, inner.blocks), inner.missing)]
+  },
+  _ => [(b, [])]
+}
+
+func withPictures(folder: string, bs: [Block]) -> { blocks: [Block], missing: [string] } ! {FS} {
+  let done = flatMapE(\b. withPicture(folder, b), bs)
+  { blocks: map(\x. match x { (b, _) => b }, done), missing: flatMapE(\x. match x { (_, m) => m }, done) }
+}
+
+-- The file is written beside its place and then moved there, so a failure leaves what was there.
+func swapIn(path: string, act: string -> Result[string, string] ! {FS}) -> Result[(), string] ! {FS} {
+  let beside = "${path}.new"
+  match act(beside) {
+    Err(e) => { let _ = removeFileResult(beside); Err(e) },
+    Ok(_) => renameFileResult(beside, path)
+  }
+}
+
+-- Makes the document at `path` from Markdown, and says what it did. Lines at the top between `---` may give title, author, date,
+-- `template: FILE` (Word, PowerPoint and OpenDocument text: take the look of that file) and `replace: true`, without which a document that is there
+-- already is left alone.
+export func make(path: string, markdown: string) -> Result[string, string] ! {FS}
+ensures { match result { Ok(s) => s != "", Err(e) => e != "" } }
+= match kindOf(path) {
+  Some(kind) if canMake(kind) => {
+    let template = setting(markdown, "template")
+    if fileExists(path) && setting(markdown, "replace") != "true" then Err("it is there already, and making it anew would lose its layout, comments and all else that is not in your Markdown. Use another name, or put `replace: true` between `---` lines at the top")
+    else if template != "" && not takesTemplate(kind) then Err("a ${kind} file can't take a template")
+    else if template != "" && kindOf(template) != Some(kind) then Err("the template must be a ${kind} file too")
+    else if template != "" && not fileExists(template) then Err("there is no template ${template}")
+    else match mkdirAllResult(folderOf(path)) {
+      Err(e) => Err(e),
+      Ok(_) => {
+        let body = withPictures(folderOf(path), parseMarkdown(markdown))
+        let doc = { format: "markdown", filename: path, metadata: parseMarkdownMeta(markdown), blocks: body.blocks }
+        match swapIn(path, \out. match kind {
+          "docx" => generateDocxWithReferenceResult(doc, out, template, 0, ""),
+          -- A template keeps its own size. Without one, ailang_parse lays out every slide for 4:3, even a wide one.
+          "pptx" => generatePptxWithReferenceResult(doc, out, if template == "" then "4:3" else "", template),
+          "xlsx" => generateXlsxResult(doc, out),
+          "odt" => generateOdtWithReferenceResult(doc, out, template),
+          "ods" => generateOdsResult(doc, out),
+          _ => generateOdpResult(doc, out)
+        }) {
+          Err(e) => Err(if e == "" then "it could not be made" else e),
+          Ok(_) => Ok("made ${path} from the Markdown${if template == "" then "" else ", with the look of ${template}"}${if count(body.missing) == 0 then "" else ". These pictures could not be put in: ${join(", ", body.missing)}"}")
+        }
+      }
+    }
+  },
+  _ => Err("only docx, pptx, xlsx, odt, ods and odp files can be made")
+}
+
+-- Changes `old`, which must be there once and within one paragraph, to `new` in a Word file. All else stays as it is.
+export func replace(path: string, old: string, new: string) -> Result[string, string] ! {FS}
+ensures { match result { Ok(s) => s != "", Err(e) => e != "" } }
+= if kindOf(path) != Some("docx") then Err("only docx files can be changed")
+  else if old == "" || old == new then Err("`old` must be some text, and `new` another")
+  else match swapIn(path, \out. match docxEditApply(path, out, { docxEditEmptyOps() | bodySubs: [(old, new)] }) { Ok(_) => Ok(out), Err(e) => Err(e) }) {
+    Err(e) => Err("${e}. Give plain words as they are in the document, without Markdown, from one paragraph and only there"),
+    Ok(_) => Ok("edited ${path}")
+  }

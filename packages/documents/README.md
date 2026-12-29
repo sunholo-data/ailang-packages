@@ -1,6 +1,7 @@
 # Documents for AILANG agents
 
-An agent's `read` tool gives it garbage for a PDF or a Word file. This gives it the text as Markdown, on your machine and without a model.
+An agent's `read` tool gives it garbage for a PDF or a Word file, and its `write` can only make text. With this, `read` gives the text as Markdown,
+`write` makes documents from Markdown, and `edit` changes words in a Word file, on your machine and without a model.
 [AGENT.md](AGENT.md) has the interface. [`harness_starter`](../harness-starter), [`web_pages`](../web-pages) and
 [Oh My AILANG](https://github.com/sunholo-data/ohmyailang) use it.
 
@@ -8,7 +9,9 @@ An agent's `read` tool gives it garbage for a PDF or a Word file. This gives it 
 ailang install sunholo/documents
 ```
 
-[`ailang_parse`](https://github.com/sunholo-data/ailang-parse) does the reading. This package chooses how, and fits it to the tools that a harness has.
+[`ailang_parse`](https://github.com/sunholo-data/ailang-parse) does the reading and writing. This package chooses how, and fits it to the tools that a harness has.
+
+## Reading
 
 | File | Needs |
 |---|---|
@@ -20,5 +23,27 @@ The first time it meets a scan, uv fetches a small OCR program and what that nee
 network, at about a second for each page. That program gets none of your keys. `docling` can be used in its place. It
 finds headings, but it is some GB to fetch, took about 12 seconds for one page here, and left out a table that it took for a picture. OCR makes
 mistakes, and the model is told so.
+
+## Writing
+
+Markdown written to `report.docx` becomes a Word file. The same goes for `pptx`, `xlsx`, `odt`, `ods` and `odp`.
+
+```markdown
+---
+title: Tea report
+template: house.docx
+---
+# Tea report
+
+![Prices](chart.png)
+```
+
+- **`template`** takes the look of another file of the same kind: `docx`, `pptx` or `odt`.
+- **A document that is there already is left alone**, unless the top says `replace: true`. It may have a layout and comments that the Markdown doesn't.
+- **In slides, `---` starts the next one.** They are 4:3 without a template.
+- **In sheets, each table is one**, and columns of numbers and dates are stored as such. Formulas are stored as text.
+- **PDFs can be read, but not made.**
+
+An `edit` of a `docx` changes words that are in one paragraph and there once. Its layout, comments and all else stay as they are.
 
 Nothing is sent anywhere, and no model is asked.
