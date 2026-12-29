@@ -1,6 +1,6 @@
 # sunholo/raster — Agent Guide
 
-Layer 3 pure raster image codec & pixel ops package (`[effects] max = []`, zero external package dependencies).
+Layer 3 pure raster image codec, pixel ops & chart drawing package (`[effects] max = []`, zero external package dependencies).
 
 Requires AILANG >=1.7.0 (`std/bytes` and `std/deflate`).
 
@@ -12,6 +12,7 @@ import pkg/sunholo/raster/crc (crc32)
 import pkg/sunholo/raster/ppm (encodePpm, decodePpm)
 import pkg/sunholo/raster/png (encodePng, decodePng)
 import pkg/sunholo/raster/ops (grayscale, flipHorizontal, crop, boxBlur)
+import pkg/sunholo/raster/draw (fillRect, drawLine, drawText, font, glyphWidth, glyphHeight, glyphAdvance, textWidth)
 ```
 
 ## Module Signatures
@@ -49,6 +50,28 @@ import pkg/sunholo/raster/ops (grayscale, flipHorizontal, crop, boxBlur)
 - `crop(img: Image, x: int, y: int, w: int, h: int) -> Result[Image, RasterError]` — bounds-checked sub-image extraction.
 - `boxBlur(img: Image, radius: int) -> Image` — clamped-border `(2r+1) x (2r+1)` box blur on all 4 RGBA channels (`radius <= 0` returns `img`).
 
+### `sunholo/raster/draw`
+
+Chart drawing primitives (0.2.0+). All pure; each collects its pixel writes and applies them with one `Array.updateMany`, so a primitive costs one array copy regardless of how many pixels it touches (unlike `setPixel`, which copies per pixel).
+
+- `fillRect(img: Image, x: int, y: int, w: int, h: int, color: Pixel) -> Image` — filled rectangle, clipped to bounds; `w <= 0` or `h <= 0` returns `img` unchanged (contract requires `w >= 0 && h >= 0`).
+- `drawLine(img: Image, x0: int, y0: int, x1: int, y1: int, color: Pixel) -> Image` — Bresenham line, any direction, clipped to bounds; a degenerate line plots one pixel.
+- `drawText(img: Image, x: int, y: int, text: string, color: Pixel) -> Image` — text at `(x, y)` (top-left of the first glyph) in the built-in font; the input is uppercased; characters not in the font (e.g. `?`, lowercase after uppercasing that have no glyph) are skipped — nothing drawn — but still advance the cursor by 6 px.
+- `font() -> Map[string, [int]]` — built-in 5x7 font: 7 rows of 5 bits per glyph, bit 4 = leftmost column. Covers `A-Z`, `0-9` and `space ! ( ) + , - . / 0-9 : < > %` (49 glyphs).
+- `glyphWidth() -> int` (5), `glyphHeight() -> int` (7), `glyphAdvance() -> int` (6 = width + 1 px spacing).
+- `textWidth(text: string) -> int` — `6 * len - 1` px (`0` for the empty string); use to centre or right-align labels.
+
+Example: bar chart with axis and label
+
+```ailang
+import pkg/sunholo/raster/types (makeImage, pixel)
+import pkg/sunholo/raster/draw (fillRect, drawLine, drawText, textWidth)
+
+let canvas = makeImage(120, 80, pixel(255, 255, 255, 255));
+let withAxes = drawLine(fillRect(canvas, 10, 40, 20, 30, pixel(66, 133, 244, 255)), 0, 79, 119, 79, pixel(0, 0, 0, 255));
+let labelled = drawText(withAxes, (120 - textWidth("SALES")) / 2, 0, "SALES", pixel(0, 0, 0, 255))
+```
+
 ## Validation
 
 ```sh
@@ -58,6 +81,7 @@ ailang check --strict-bytecode crc.ail
 ailang check --strict-bytecode ppm.ail
 ailang check --strict-bytecode png.ail
 ailang check --strict-bytecode ops.ail
+ailang check --strict-bytecode draw.ail
 ailang test --package .
 HOME=/tmp AILANG_DEV_STDLIB=1 ailang pkg quality --strict .
 ```
