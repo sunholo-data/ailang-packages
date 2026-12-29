@@ -6,12 +6,12 @@
 
 module sunholo/agui/events_test
 
-import std/json (decode, encode, getString, get, jo, kv, js, jint)
-import std/option (Some, None, getOrElse)
+import std/json (Json, decode, encode, getString, get, ja, jo, kv, js, jint)
+import std/option (Option, Some, None, getOrElse)
 import std/result (Result, Ok, Err, isOk, isErr)
 import std/string (join, concat, startsWith, endsWith, length as strLength)
-import std/list (map, length as listLength)
-import pkg/sunholo/agui/events (RunStarted, RunFinished, RunError, TextStart, TextContent, TextEnd, ToolStart, ToolArgs, ToolEnd, ToolResult, StateSnapshot, Custom, eventName, eventJson, encodeEvent, jsonLines, sseFrame, decodeEvent, validateRun)
+import std/list (all, map, length as listLength)
+import pkg/sunholo/agui/events (RunStarted, RunFinished, RunError, TextStart, TextContent, TextEnd, ToolStart, ToolArgs, ToolEnd, ToolResult, StateSnapshot, Custom, Event, RunEnded, Success, Interrupted, Cancelled, StepStarted, StepFinished, ReasoningStart, ReasoningTextStart, ReasoningContent, ReasoningTextEnd, ReasoningEnd, SubagentStarted, SubagentFinished, SubagentError, StateDelta, MessagesSnapshot, ActivitySnapshot, eventName, eventJson, encodeEvent, jsonLines, sseFrame, decodeEvent, validateRun)
 
 pure func isError[a, b](r: Result[a, b]) -> bool = match r { Err(_) => true, Ok(_) => false }
 
@@ -137,4 +137,55 @@ test "validateRun requires complete JSON tool arguments before results" {
 test "validateRun allows error to terminate a run" {
   isOk(validateRun([RunStarted("t", "r"), RunError("boom")])) &&
   isErr(validateRun([RunStarted("t", "r"), RunError("boom"), TextStart("m")]))
+}
+
+pure func question() -> {id: string, reason: string, message: string, toolCallId: string, schema: Option[Json]} =
+  {id: "i1", reason: "input_required", message: "Which one?", toolCallId: "", schema: Some(jo([kv("type", js("string"))]))}
+
+pure func approval() -> {id: string, reason: string, message: string, toolCallId: string, schema: Option[Json]} =
+  {id: "i2", reason: "tool_call", message: "", toolCallId: "c1", schema: None}
+
+pure func newer() -> [Event] = [
+  RunEnded("t", "r", Success, [{provider: "p", model: "m", input: 10, output: 5, cached: 4, reasoning: 2}]),
+  RunEnded("t", "r", Interrupted([question(), approval()]), []),
+  RunEnded("t", "r", Cancelled, []),
+  StepStarted("s"), StepFinished("s"),
+  ReasoningStart("m"), ReasoningTextStart("m"), ReasoningContent("m", "hm"), ReasoningTextEnd("m"), ReasoningEnd("m"),
+  SubagentStarted("h", "looker"), SubagentFinished("h"), SubagentError("h", "lost"),
+  StateDelta(ja([jo([kv("op", js("replace")), kv("path", js("/n")), kv("value", jint(2))])])),
+  MessagesSnapshot(ja([jo([kv("id", js("m1")), kv("role", js("user")), kv("content", js("hi"))])])),
+  ActivitySnapshot("a", "todo", jo([kv("items", ja([]))]))
+]
+
+test "the 1.0 events survive a round trip" {
+  all(\e. match decodeEvent(encodeEvent(e)) { Ok(back) => encodeEvent(back) == encodeEvent(e), Err(_) => false }, newer())
+}
+
+test "a plain end stays a plain end" {
+  match decodeEvent("{\"type\":\"RUN_FINISHED\",\"threadId\":\"t\",\"runId\":\"r\"}") { Ok(e) => match e { RunFinished(_, _) => true, _ => false }, Err(_) => false }
+}
+
+test "broken outcomes are refused" {
+  let ended = \outcome. decodeEvent("{\"type\":\"RUN_FINISHED\",\"threadId\":\"t\",\"runId\":\"r\",\"outcome\":${outcome}}");
+  isErr(ended("{\"type\":\"interrupt\",\"interrupts\":[]}")) && isErr(ended("{\"type\":\"later\"}")) &&
+  isErr(ended("{\"type\":\"interrupt\",\"interrupts\":[{\"id\":\"i\"}]}")) &&
+  isErr(ended("{\"type\":\"interrupt\",\"interrupts\":[{\"id\":\"i\",\"reason\":\"tool_call\"}]}"))
+}
+
+test "a run may stop to ask, and may leave that call without a result" {
+  let call = [RunStarted("t", "r"), ToolStart("c1", "pay"), ToolArgs("c1", "{}"), ToolEnd("c1")];
+  isOk(validateRun(call ++ [RunEnded("t", "r", Interrupted([approval()]), [])])) &&
+  isErr(validateRun(call ++ [RunEnded("t", "r", Success, [])])) &&
+  isErr(validateRun(call ++ [RunEnded("t", "r", Interrupted([]), [])])) &&
+  isErr(validateRun([RunStarted("t", "r"), ToolStart("c1", "pay"), RunEnded("t", "r", Interrupted([approval()]), [])])) &&
+  isErr(validateRun([RunStarted("t", "r"), RunEnded("t", "other", Cancelled, [])]))
+}
+
+test "reasoning, steps and subagents open and close in order" {
+  let within = \es. validateRun([RunStarted("t", "r")] ++ es ++ [RunFinished("t", "r")]);
+  isOk(within([StepStarted("s"), ReasoningStart("m"), ReasoningTextStart("m"), ReasoningContent("m", "x"), ReasoningTextEnd("m"), ReasoningEnd("m"), StepFinished("s")])) &&
+  isOk(within([SubagentStarted("a", "one"), SubagentStarted("b", "two"), SubagentFinished("a"), SubagentError("b", "lost")])) &&
+  isErr(within([StepStarted("s")])) && isErr(within([StepFinished("s")])) && isErr(within([StepStarted("s"), StepStarted("s")])) &&
+  isErr(within([ReasoningContent("m", "x")])) && isErr(within([ReasoningStart("m"), ReasoningTextStart("m"), ReasoningEnd("m")])) && isErr(within([ReasoningStart("m")])) &&
+  isErr(within([SubagentFinished("a")])) && isErr(within([SubagentStarted("a", "one"), SubagentStarted("a", "one")]))
 }
