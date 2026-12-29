@@ -1,0 +1,85 @@
+module sunholo/openai_chat/client
+
+-- One streaming call to an OpenAI-compatible Chat Completions endpoint over
+-- std/ai/transport (! {AI}). Requires zero Env, Stream, or SharedMem caps.
+import std/ai (AIError, Message, ToolSchema)
+import std/ai/transport (AIHttpHeader, AIUsageSummary, SseFrame, SseEvent, SseLine, FoldStep, Continue, Stop, postSseFold, reportUsage)
+import std/list (foldl)
+import std/result (Result, Ok, Err)
+import std/string (startsWith, substring, trim, length)
+import ./wire (Dialect, Native, Finished, Trouble, Piece, StreamState, emptyStream, defaultPath, request, foldChunk, finishStream, isDone)
+
+-- Request parameters for a single Chat Completions call.
+-- Leave `path` empty to use defaultPath(dialect) ("/chat/completions").
+export type Request = {
+  model: string,
+  dialect: Dialect,
+  effort: string,
+  providerRouting: string,
+  path: string,
+  headers: [AIHttpHeader],
+  messages: [Message],
+  native: [Native],
+  tools: [ToolSchema]
+}
+
+pure func payloadOf(frame: SseFrame) -> string = match frame {
+  SseEvent(ev) => ev.data,
+  SseLine(line) => {
+    let t = trim(line)
+    if startsWith(t, "data:") then trim(substring(t, 5, length(t))) else t
+  }
+}
+
+func emitPieces[e](hear: Piece -> () ! {e}, pieces: [Piece]) -> () ! {e} =
+  match pieces {
+    [] => (),
+    p :: rest => {
+      hear(p)
+      emitPieces(hear, rest)
+    }
+  }
+
+func onFrame[e](hear: Piece -> () ! {e}, st: StreamState, frame: SseFrame) -> Result[FoldStep[StreamState], AIError] ! {e} {
+  let payload = payloadOf(frame)
+  if payload == "" then Ok(Continue(st))
+  else if isDone(payload) then Ok(Stop({ st | done: true }))
+  else {
+    let (next, pieces) = foldChunk(st, payload)
+    emitPieces(hear, pieces)
+    Ok(Continue(next))
+  }
+}
+
+pure func troubleOfError(err: AIError) -> Trouble =
+  { why: err.message, retryable: err.retryable }
+
+pure func usageOf(model: string, f: Finished) -> AIUsageSummary = {
+  model: model,
+  input_tokens: f.tokensIn,
+  output_tokens: f.tokensOut,
+  reasoning_tokens: f.thinking,
+  cache_read_input_tokens: f.cached,
+  cache_creation_input_tokens: 0,
+  finish_reason: f.finish
+}
+
+-- Execute one streaming Chat Completions call against a host-configured AI route
+-- ("" = primary --ai handler). Charges 1 AI budget unit via postSseFold; reports
+-- normalized usage (0 budget units) on success for OTLP span enrichment.
+export func ask[e](route: string, r: Request, hear: Piece -> () ! {e}) -> Result[Finished, Trouble] ! {AI, e}
+ensures { match result { Ok(f) => f.finish != "" && f.tokensOut >= 0, Err(t) => t.why != "" } }
+{
+  let path = if r.path == "" then defaultPath(r.dialect) else r.path
+  let body = request(r.model, r.dialect, r.effort, r.providerRouting, r.messages, r.native, r.tools)
+  match postSseFold(route, path, body, r.headers, emptyStream(), \st frame. onFrame(hear, st, frame)) {
+    Err(err) => Err(troubleOfError(err)),
+    Ok(st) => match finishStream(st, r.dialect) {
+      Err(tr) => Err(tr),
+      Ok(f) => {
+        reportUsage(usageOf(r.model, f))
+        Ok(f)
+      }
+    }
+  }
+}
