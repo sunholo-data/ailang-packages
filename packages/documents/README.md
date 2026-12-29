@@ -17,7 +17,8 @@ ailang install sunholo/documents
 | Scanned pages of a PDF, and pictures of text | [uv](https://docs.astral.sh/uv), and poppler for PDFs |
 
 The first time it meets a scan, uv fetches a small OCR program and what that needs, always in the same versions. After that it works without a
-network, at about a second for each page. That program gets none of your keys. `docling` can be used in its place: it knows headings and columns
-better, but it is some GB to fetch and took about a minute for one page here. OCR makes mistakes, and the model is told so.
+network, at about a second for each page. That program gets none of your keys. `docling` can be used in its place. It
+finds headings, but it is some GB to fetch, took about 12 seconds for one page here, and left out a table that it took for a picture. OCR makes
+mistakes, and the model is told so.
 
 Nothing is sent anywhere, and no model is asked.
