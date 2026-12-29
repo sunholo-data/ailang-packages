@@ -2,7 +2,8 @@
 
 ## 0.22.1
 
-- With `terminal_ui` 0.6.0. Nothing else changes.
+- Uses `sunholo/compaction` 0.2.2, `sunholo/sessions` 0.2.2 and `sunholo/model_choice` 0.3.0.
+- With `terminal_ui` 0.6.0.
 
 ## 0.22.0
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Uses `sunholo/compaction` 0.2.2, which no longer leaves results out when the model wrote no notes on them.
+
 ## 0.2.1
 
 - With `sunholo/compaction` 0.2.1.

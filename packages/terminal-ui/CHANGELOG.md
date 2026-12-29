@@ -2,6 +2,7 @@
 
 ## 0.6.0
 
+- `adapter` also compiles with the AILANG after 1.9.0, which has one more terminal event.
 New, pure:
 
 - `status`: tells the terminal whether the program works, waits for the person, or has finished or failed, with the Program Status Protocol (OSC 7501). Tern and Rex mark the tab with it and can notify you. Other terminals ignore it.
