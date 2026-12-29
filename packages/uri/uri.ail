@@ -1,17 +1,18 @@
 module sunholo/uri/uri
 
-import std/list (all, any, filter, foldl, length as listLen, map as listMap, reverse)
+import std/list (all, any, filter, foldl, length as listLen, reverse)
 import std/map (lookup)
 import std/net (parseQuery, urlEncode)
-import std/option (Option, Some, None)
+import std/option (Option, Some, None, map as mapOption)
 import std/result (Result, Ok, Err)
 import std/string (chars, charCode, contains, find, join, length as strLen, split, startsWith, substring, toLower)
 
 -- Order-preserving query parameter pair.
 export type QueryParam = { name: string, value: string } deriving (Eq)
 
--- Parsed URI. userinfo, host, path and fragment are percent-encoded, exactly as they
--- appear in the address: "%2F" stays "%2F". Query pairs are decoded.
+-- Parsed URI. userinfo, host, path, query and fragment are percent-encoded, exactly as they
+-- appear in the address: "%2F" stays "%2F". queryParams gives the query as decoded pairs.
+-- query is None without a "?", and Some("") when nothing follows it.
 -- hasAuthority records that "//" was present, which an empty host cannot show (file:///etc/hosts).
 export type Uri = {
   scheme: string,
@@ -20,7 +21,7 @@ export type Uri = {
   host: string,
   port: string,
   path: string,
-  query: [QueryParam],
+  query: Option[string],
   fragment: string
 } deriving (Eq)
 
@@ -53,6 +54,9 @@ func userinfoChars() -> string ! {} = "${regNameChars()}:"
 func pathChars() -> string ! {} = "${regNameChars()}:@/"
 
 func fragmentChars() -> string ! {} = "${pathChars()}?"
+
+-- "[" and "]" are not allowed by RFC 3986 but common ("ids[]=1"), and cannot end a query.
+func queryChars() -> string ! {} = "${fragmentChars()}[]"
 
 func isHex(c: string) -> bool ! {} = contains("0123456789abcdefABCDEF", c)
 
@@ -232,7 +236,7 @@ func assemble(p: Parts) -> Result[Uri, UriError] ! {} {
       host: a.host,
       port: a.port,
       path: encodeComponent(pathChars(), p.path),
-      query: parseQuery(orEmpty(p.query)),
+      query: mapOption(\q. encodeComponent(queryChars(), q), p.query),
       fragment: encodeComponent(fragmentChars(), orEmpty(p.fragment))
     })
   }
@@ -295,10 +299,6 @@ func formatPath(u: Uri, authority: string) -> string ! {} {
   else path
 }
 
-func formatQueryPairs(params: [QueryParam]) -> string ! {} {
-  join("&", listMap(\p. "${urlEncode(p.name)}=${urlEncode(p.value)}", params))
-}
-
 -- Format a Uri as an RFC 3986 string (section 5.3). Characters a component may not hold are
 -- percent-encoded, so no field can add a line break or run into the next component.
 export pure func format(u: Uri) -> string ! {}
@@ -310,8 +310,8 @@ ensures {
   let authority = formatAuthority(u)
   let path = formatPath(u, authority)
   let query = match u.query {
-    [] => "",
-    ps => "?${formatQueryPairs(ps)}"
+    None => "",
+    Some(q) => "?${encodeComponent(queryChars(), q)}"
   }
   let fragment = if strLen(u.fragment) == 0 then "" else "#${encodeComponent(fragmentChars(), u.fragment)}"
   "${scheme}${authority}${path}${query}${fragment}"
@@ -400,7 +400,7 @@ ensures { strLen(ref) != 0 || (match result { Ok(_) => true, Err(_) => false }) 
       if parts.scheme != None then Ok({ r | path: removeDotSegments(r.path) })
       else if r.hasAuthority then Ok({ r | scheme: base.scheme, path: removeDotSegments(r.path) })
       else if strLen(r.path) == 0 then
-        Ok({ base | query: if parts.query == None then base.query else r.query, fragment: r.fragment })
+        Ok({ base | query: if r.query == None then base.query else r.query, fragment: r.fragment })
       else {
         let target = if startsWith(r.path, "/") then r.path else mergePaths(base, r.path)
         Ok({ base | path: removeDotSegments(target), query: r.query, fragment: r.fragment })
@@ -408,12 +408,30 @@ ensures { strLen(ref) != 0 || (match result { Ok(_) => true, Err(_) => false }) 
   }
 }
 
--- Set or replace a single query parameter, preserving order of other parameters.
-export pure func withQuery(u: Uri, key: string, value: string) -> Uri ! {}
-ensures { listLen(result.query) >= 1 }
+-- The query as decoded name and value pairs, in order. "+" and "%20" are both a space.
+export pure func queryParams(u: Uri) -> [QueryParam] ! {}
+ensures { u.query != None || listLen(result) == 0 }
 {
-  let kept = filter(\p. p.name != key, u.query);
-  { u | query: kept ++ [{ name: key, value: value }] }
+  parseQuery(orEmpty(u.query))
+}
+
+func hasName(key: string, piece: string) -> bool ! {} = any(\p. p.name == key, parseQuery(piece))
+
+-- The parts between "&", as written, except those called key.
+func otherPieces(u: Uri, key: string) -> [string] ! {} {
+  match u.query {
+    None => [],
+    Some("") => [],
+    Some(q) => filter(\piece. not hasName(key, piece), split(q, "&"))
+  }
+}
+
+-- Set or replace a single query parameter. The others keep their order and their exact text.
+export pure func withQuery(u: Uri, key: string, value: string) -> Uri ! {}
+ensures { result.query != None }
+{
+  let added = "${urlEncode(key)}=${urlEncode(value)}";
+  { u | query: Some(join("&", otherPieces(u, key) ++ [added])) }
 }
 
 -- Apply multiple query parameters sequentially.
@@ -423,11 +441,15 @@ ensures { listLen(params) != 0 || result.query == u.query }
   foldl(\acc p. withQuery(acc, p.name, p.value), u, params)
 }
 
--- Remove all query parameters matching key.
+-- Remove all query parameters matching key. The others keep their exact text.
 export pure func removeQuery(u: Uri, key: string) -> Uri ! {}
-ensures { listLen(result.query) <= listLen(u.query) }
+ensures { u.query != None || result.query == None }
 {
-  { u | query: filter(\p. p.name != key, u.query) }
+  if not any(\p. p.name == key, queryParams(u)) then u
+  else match otherPieces(u, key) {
+    [] => { u | query: None },
+    kept => { u | query: Some(join("&", kept)) }
+  }
 }
 
 -- Clear the fragment component of a URI.
