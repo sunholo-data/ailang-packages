@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.1
+
+- With `terminal_ui` 0.6.0. Nothing else changes.
+
 ## 0.22.0
 
 - `write` makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and `edit` changes words in a Word file, with `documents` 0.2.0. `/undo`
