@@ -22,7 +22,8 @@ import pkg/sunholo/timezone/tz (
 - `isoWeek` follows ISO 8601 (`weekday`: `1=Monday..7=Sunday`, week 1 contains Jan 4 / first Thursday).
 - `businessDaysBetween` and `addBusinessDays` use Monday–Friday (no holiday calendars). `businessDaysBetween` counts the end date and not the start date; `numpy.busday_count` does the reverse.
 - `isDst` can be wrong in a year when a zone changed its standard offset, such as Kathmandu in 1986 or Lord Howe in 1981.
-- When clocks go back over the end of a day, `endOfDayInTz` returns the later 23:59:59.999. On a day whose midnight or 23:59 was skipped, `startOfDayInTz` and `endOfDayInTz` return `Err("invalid calendar date ...")` in some zones, such as Sao Paulo until 2018, because `std/datetime.parseInTimezone` refuses that time.
+- `startOfDayInTz` and `endOfDayInTz` give the first and last moment of the day. When clocks go forward over midnight, the day starts at the clock change, for example at 01:00, or the day before ends just before it. When clocks go back over midnight, they give the first 00:00:00.000 and the last 23:59:59.999.
+- `parseInTz` is `std/datetime.parseInTimezone`. Up to ailang 1.8.0 that refuses a skipped midnight in some zones, such as Sao Paulo until 2018, with `Err("invalid calendar date ...")`.
 
 ## Validation
 
