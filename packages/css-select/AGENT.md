@@ -27,7 +27,7 @@ import pkg/sunholo/css_select/css_select (parseSelector, selectAll, selectFirst,
 - Attribute values may be unquoted, single-quoted, or double-quoted (with backslash escapes). Empty values for `^=`, `$=`, and `*=` match nothing per CSS Selectors Level 3.
 
 ## Notes
-- Sibling combinators (`+`, `~`) and `:first-child`/`:last-child` consider **element** siblings only (`Text` and `Comment` nodes are ignored).
+- Sibling combinators (`+`, `~`) and `:first-child`/`:last-child` consider **element** siblings only (`Text` and `Comment` nodes are ignored). The root element matches neither, as in Selectors Level 3; Selectors Level 4 and soupsieve let it match.
 - `selectAll` and `selectFirst` inspect `root` itself and all descendant elements in pre-order.
 - `matches(sel, node)` evaluates `node` without parent or sibling context (useful for simple and compound selectors).
 - Tag matching is exact (note that `std/html` lowercases HTML tag and attribute names during parsing).

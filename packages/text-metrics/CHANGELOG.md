@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- `AGENT.md` says that `jaroWinkler` always adds the prefix bonus. No behaviour change.
+
 ## 0.2.0
 
 - `jaro` has new code, in the new module `sunholo/text_metrics/jaro`: ported from RapidFuzz 4.0.1 (MIT), with

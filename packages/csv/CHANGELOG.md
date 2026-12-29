@@ -1,5 +1,9 @@
 # Changelog — sunholo/csv
 
+## 0.1.2
+
+- `stringify` and `stringifyWith` write a row that holds one empty field as `""`, as Python `csv.writer` does. It was a blank line, which `parse` and other readers skip, so the row was lost.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

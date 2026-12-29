@@ -26,6 +26,7 @@ import pkg/sunholo/s3_sigv4/sigv4 (
 
 ## Notes
 
+- For S3 only. The path is signed as it is, which is the S3 rule. Other AWS services remove `.`, `..` and double slashes from the path before signing, so a request to them with such a path is refused, whatever `service` says.
 - `signRequest` automatically adds `host`, `x-amz-date`, `x-amz-content-sha256`, and (when `sessionToken` is `Some(tok)`) `x-amz-security-token` if not already present (case-insensitive).
 - `presignUrl` adds `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders`, and optional `X-Amz-Security-Token`, signs with `UNSIGNED-PAYLOAD` (or `req.payloadHash` if non-empty), and appends `X-Amz-Signature`.
 - `deriveSigningKey` chains raw 32-byte HMAC-SHA256 digests (`hmacSha256Bytes(message, key)`) — never hex intermediates — matching AWS SigV4.

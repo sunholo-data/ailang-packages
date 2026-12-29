@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- NaN or infinite coordinates, and a NaN `eps`, give `None` in every function. They gave ordinary-looking clusters before.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
