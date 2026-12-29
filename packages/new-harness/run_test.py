@@ -66,7 +66,7 @@ def test_the_template_is_the_starter_as_it_is_now():
     assert (HERE / "template.ail").read_text() == mark.template(text), "run: python3 mark.py"
 
 
-@pytest.mark.parametrize("api", [starter.OpenAI, starter.Claude], ids=["openai", "claude"])
+@pytest.mark.parametrize("api", starter.APIS, ids=starter.IDS)
 @pytest.mark.parametrize("flags, parts", [(["--all"], mark.PARTS), (["--only", ""], []), (["--without", "web, mcp"], mark.PARTS[2:])], ids=["all", "none", "some"])
 def test_a_new_harness_works(tmp_path, monkeypatch, api, flags, parts):
     code, said = make(tmp_path, "my-tidy", "--about", 'You tidy "folders".\nCosts ${5}. .harness', *flags)

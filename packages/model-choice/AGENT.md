@@ -32,5 +32,5 @@ let key = keyFor(h, model)                                            -- Ok("sk-
 - **The key is a plain string.** Don't print it, save it, or put it in a command line. Commands your agent runs don't see a key that
   was fetched this way, but they do see one that came from the environment.
 - **Listing never fetches a key.** `available` counts a model as ready if there is a command for its key.
-- **Other providers:** pass your own function as `keyOf`. `keyName` knows OpenAI (`gpt-`), Anthropic (`claude-`) and OpenRouter (`openrouter:`).
+- **Other providers:** pass your own function as `keyOf`. `keyName` knows OpenAI (`gpt-`), Anthropic (`claude-`), Gemini (`gemini-`) and OpenRouter (`openrouter:`).
 - `pick` takes any text with a `-` or `:` as a model's full name, and doesn't check that it exists.

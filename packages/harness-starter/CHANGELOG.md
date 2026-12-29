@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.0
+
+- Runs on Gemini too, with `sunholo/gemini_messages`: `-m flash-lite`, or any name that starts with `gemini-`.
+
 ## 0.16.0
 
 - `/login NAME` signs in to a remote MCP server through the browser, and `/logout NAME` forgets it.

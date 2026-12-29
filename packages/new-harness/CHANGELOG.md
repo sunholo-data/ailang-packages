@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- From `harness_starter` 0.17.0: a harness runs on Gemini too.
+
 ## 0.2.0
 
 - From `harness_starter` 0.16.0: a harness with MCP servers has `/login` and `/logout`.
