@@ -56,7 +56,9 @@ export pure func isLast(kind: string) -> bool ! {}
 ensures { not result || startsWith(kind, "response.") || kind == "error" }
 = kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" || kind == "error"
 
-pure func texts(item: Json) -> [string] = if getString(item, "type") == Some("message") then filterMap(\c. match getString(c, "text") { Some(t) => Some(t), None => getString(c, "refusal") }, getOrElse(getArray(item, "content"), [])) else []
+pure func texts(item: Json) -> [string] = if getString(item, "type") == Some("message") then filterMap(\c. if getString(c, "type") == Some("refusal") then None else getString(c, "text"), getOrElse(getArray(item, "content"), [])) else []
+
+pure func refusals(item: Json) -> [string] = if getString(item, "type") == Some("message") then filterMap(\c. match getString(c, "refusal") { Some(r) => Some(r), None => if getString(c, "type") == Some("refusal") then getString(c, "text") else None }, getOrElse(getArray(item, "content"), [])) else []
 
 pure func callOf(item: Json) -> Option[ToolCall] = if getString(item, "type") == Some("function_call") then Some({ id: getOrElse(getString(item, "call_id"), ""), name: getOrElse(getString(item, "name"), ""), arguments: getOrElse(getString(item, "arguments"), "{}") }) else None
 
@@ -91,18 +93,20 @@ ensures { match result { Ok(f) => f.finish != "", Err(t) => t.why != "" } }
     let r = at(j, "response")
     let out = getOrElse(getArray(r, "output"), [])
     let calls = filterMap(callOf, out)
+    let refusedParts = filter(\s. s != "", flatMap(refusals, out))
     let usage = at(r, "usage")
     let thinking = count(at(usage, "output_tokens_details"), "reasoning_tokens")
-    match getString(j, "type") {
-      Some("response.failed") => Err(trouble(at(r, "error"))),
-      Some("error") => Err(trouble(j)),
-      Some(kind) => Ok({
+    match (getString(j, "type"), refusedParts) {
+      (Some("response.failed"), _) => Err(trouble(at(r, "error"))),
+      (Some("error"), _) => Err(trouble(j)),
+      (Some(_), _ :: _) => Err({ why: "openai: model refused (finish_reason=refusal, refusal=${join("\n", refusedParts)})", retryable: false }),
+      (Some(kind), []) => Ok({
         content: join("", flatMap(texts, out)), calls: calls, native: out,
         finish: if kind == "response.incomplete" then "length" else match calls { [] => "stop", _ => "tool_calls" },
         tokensIn: count(usage, "input_tokens"), cached: count(at(usage, "input_tokens_details"), "cached_tokens"),
         thinking: thinking, tokensOut: count(usage, "output_tokens") - thinking
       }),
-      None => Err({ why: "openai: an event without a type", retryable: true })
+      (None, _) => Err({ why: "openai: an event without a type", retryable: true })
     }
   }
 }
