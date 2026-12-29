@@ -1,0 +1,92 @@
+module sunholo/documents/ocr
+
+-- Reads pictures of text with one of ailang_parse's programs, which uv starts. It gets no keys or passwords of this program, and
+-- always the same versions of what it is made of. uv fetches those the first time; after that, nothing here uses the network.
+import std/bytes (toString)
+import std/json (Json, decode)
+import std/list (map)
+import std/option (None, Some)
+import std/package (assetPath)
+import std/process (execWith, ProcessOutput, Timeout)
+import std/result (Err, Ok, Result)
+import std/string (contains, find, join, lines, substring, trim)
+import docparse/services/markdown_writer (renderMarkdown)
+import docparse/services/pdf_backend_external (decodeAdapterDocPages)
+import pkg/sunholo/worker_rpc/env (baseAnd, cleanCommand)
+import ./page (inLines, pieces)
+
+-- `Small` is about 35 MB, and other programs it needs. `Docling` finds headings, but is some GB, slower, and may
+-- leave out a table that it takes for a picture.
+export type Ocr = Off | Small | Docling deriving (Eq)
+
+-- For a setting of the person.
+export pure func ocrNamed(name: string) -> Result[Ocr, string] ! {}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+tests [("", Ok(Small)), ("small", Ok(Small)), ("off", Ok(Off)), ("docling", Ok(Docling)), ("x", Err("there is no OCR x: choose small, docling or off"))] {
+  match name { "" => Ok(Small), "small" => Ok(Small), "off" => Ok(Off), "docling" => Ok(Docling), _ => Err("there is no OCR ${name}: choose small, docling or off") }
+}
+
+export pure func nameOf(o: Ocr) -> string ! {}
+ensures { result != "" }
+{ match o { Off => "off", Small => "small", Docling => "docling" } }
+
+pure func parts(o: Ocr) -> [string] = match o {
+  Small => ["--with", "rapidocr-onnxruntime==1.4.4", "--with", "pillow==13.0.0"],
+  -- Without onnxruntime, docling reads pictures with another program, which fails.
+  Docling => ["--with", "docling", "--with", "onnxruntime"],
+  Off => []
+}
+
+-- The last line that a failed program printed says most.
+pure func lastLine(t: string) -> string tests [("a\nb\n", "b"), ("", "it said nothing")] {
+  match lines(trim(t)) { [] => "it said nothing", ls => lastOf(ls) }
+}
+
+pure func lastOf(ls: [string]) -> string = match ls { [l] => if l == "" then "it said nothing" else l, _ :: rest => lastOf(rest), [] => "it said nothing" }
+
+func started(o: Ocr, more: [string], args: [string]) -> Result[ProcessOutput, string] ! {FS, Process} = match assetPath("sunholo/ailang_parse", "pdf_backends/adapter.py") {
+  Err(e) => Err(e),
+  Ok(adapter) => {
+    let uv = ["run", "--no-project", "--quiet", "--exclude-newer", "2026-12-28T00:00:00Z"] ++ more ++ parts(o) ++ ["python", adapter] ++ args
+    let c = cleanCommand(baseAnd(["XDG_CACHE_HOME", "XDG_DATA_HOME", "UV_CACHE_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HF_HOME"]), "uv", uv)
+    match execWith({ cmd: c.cmd, args: c.args, env: [], clearEnv: false, cwd: "", timeoutMs: 600000 }) {
+      Ok(r) => Ok(r),
+      Err(Timeout(_, _, _)) => Err("it took more than 10 minutes"),
+      Err(e) => Err(show(e))
+    }
+  }
+}
+
+func printed(o: Ocr, args: [string]) -> Result[Json, string] ! {FS, Process} {
+  let here = started(o, ["--offline"], args)
+  let done = match here { Ok(r) if r.exitCode != 0 && r.exitCode != 127 && not contains(toString(r.stderr), "ERR: ") => started(o, [], args), _ => here }
+  match done {
+    Err(e) => Err(e),
+    Ok(r) => if r.exitCode == 127 then Err("it needs uv (https://docs.astral.sh/uv)")
+      else if r.exitCode != 0 then Err("the program for it failed: ${lastLine(toString(r.stderr))}")
+      else decode(toString(r.stdout))
+  }
+}
+
+pure func asPages(j: Json) -> string {
+  let d = decodeAdapterDocPages(j, true)
+  trim(renderMarkdown({ format: "pdf", filename: "", metadata: d.metadata, blocks: d.blocks }))
+}
+
+-- The text in a picture file; "" if there is none.
+@allow_empty_ok("empty means a picture without text")
+export func picture(o: Ocr, path: string) -> Result[string, string] ! {FS, Process}
+ensures { match result { Ok(_) => o != Off, Err(e) => e != "" } }
+= match o {
+  Off => Err("reading pictures of text is turned off"),
+  Small => match printed(o, ["rapidocr-image", path]) {
+    Err(e) => Err(e),
+    Ok(j) => match pieces(j) { Some(ps) => Ok(inLines(ps)), None => Err("the program for it printed something else") }
+  },
+  Docling => match printed(o, ["docling-image", path]) { Ok(j) => Ok(asPages(j)), Err(e) => Err(e) }
+}
+
+-- Pages of a PDF with docling, which draws them itself.
+export func doclingPages(path: string, pages: [int]) -> Result[string, string] ! {FS, Process}
+requires { pages != [] }
+= match printed(Docling, ["docling-pages", path, join(",", map(\p. show(p), pages))]) { Ok(j) => Ok(asPages(j)), Err(e) => Err(e) }

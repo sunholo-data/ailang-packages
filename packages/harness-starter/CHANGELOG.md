@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.0
+
+- `read` gives PDF, Office and e-book files as Markdown, and the text in scans and pictures, with [`documents`](../documents). PDFs need poppler, and
+  pictures need uv. `HARNESS_OCR` chooses what reads pictures: `small`, `docling` or `off`.
+- `write` and `edit` refuse those files, as text would spoil them.
+- With `web_pages` 0.2.0.
+
 ## 0.20.3
 
 - With `coding_tools` 0.2.1, `extensions` 0.3.0 and `skills` 0.1.1: a folder that can't be read no longer ends the harness.

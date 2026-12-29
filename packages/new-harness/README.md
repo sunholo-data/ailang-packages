@@ -11,6 +11,7 @@ new-harness tidy --about "You tidy folders." --without web,mcp
 
 | Part | What it adds | Package |
 |---|---|---|
+| `documents` | Reads PDFs, Office files, e-books, scans and pictures of text | [`documents`](../documents) |
 | `web` | Reads web pages, and searches the web | [`web_pages`](../web-pages) |
 | `mcp` | Tools from MCP servers | [`mcp_servers`](../mcp-servers) |
 | `helpers` | Hands parts of a job to helpers | [`subagents`](../subagents) |

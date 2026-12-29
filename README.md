@@ -73,6 +73,7 @@ Parts for building a coding agent or any other chat program. Start with `new_har
 | [sunholo/background_jobs](packages/background-jobs/) | Commands and helpers that run while an agent goes on, and tell it when they end | FS, Process, Clock | [Guide](packages/background-jobs/AGENT.md) |
 | [sunholo/coding_tools](packages/coding-tools/) | Read, write, edit, bash, grep and glob, with two ways to edit | FS, Process | [Guide](packages/coding-tools/AGENT.md) |
 | [sunholo/compaction](packages/compaction/) | Keeps long conversations inside the model's limit; swap in your own method | Pure | [Guide](packages/compaction/AGENT.md) |
+| [sunholo/documents](packages/documents/) | Reads PDF, Office and e-book files, scans and pictures of text as Markdown, on this machine and without a model | FS, Process | [Guide](packages/documents/AGENT.md) |
 | [sunholo/extensions](packages/extensions/) | The model writes its own tools and hooks as AILANG files, and uses them at once | FS, Process | [Guide](packages/extensions/AGENT.md) |
 | [sunholo/mcp_servers](packages/mcp-servers/) | MCP servers for agents: reads `mcp.json`, starts local servers, calls and signs in to remote ones | IO, FS, Env, Process, Stream, SharedMem, Clock, Net, Rand | [Guide](packages/mcp-servers/AGENT.md) |
 | [sunholo/mcp_login](packages/mcp-login/) | Signs in to remote MCP servers through the browser, and keeps the token fresh | IO, FS, Process, Clock, Net, Rand | [Guide](packages/mcp-login/AGENT.md) |

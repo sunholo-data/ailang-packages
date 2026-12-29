@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0
+
+- A new part, `documents`: `read` gives PDF, Office and e-book files as Markdown, and the text in scans and pictures.
+- From `harness_starter` 0.21.0.
+
 ## 0.6.3
 
 - New harnesses get `coding_tools` 0.2.1, `extensions` 0.3.0 and `skills` 0.1.1: a folder that can't be read no longer ends them.
