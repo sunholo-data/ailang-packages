@@ -1,0 +1,352 @@
+module sunholo/a2ui/view
+
+-- Reads A2UI 1.0 messages from any agent or tool: keeps the surfaces, works out what each shows, and writes it as Markdown.
+import std/json (Json, encode, get, getString, getObject, getArray, getOr, getInt, getBool, asObject, asArray, asString, asNumber, asBool, jo, kv, js, ja, jn, jint)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/list (map, foldl, filter, find, any, take, enumerate, filterMap, mapAccumL, nth, length as listLength)
+import std/string (split, join, length, substring, startsWith, trim, replace, contains, indexOf, stringToInt, stringToFloat, formatFixed, padLeft, chars, find as findText)
+import std/math (floor, absFloat, floatToInt, intToFloat)
+import std/datetime (parseRFC3339, parseISODate, year, month, day, weekday, hour, minute, second)
+import sunholo/a2ui/protocol_v1 (Action)
+
+type Entry = { key: string, value: Json }
+
+export type Surface = { id: string, components: [Json], model: Json }
+
+-- `path` is where an input's value lives in the data model. `event` is empty for a button that only runs a renderer's function.
+export type Button = { id: string, label: string, event: string, context: Json, message: string, primary: bool }
+
+export type Input = { id: string, kind: string, label: string, path: string, value: Json, options: [{ label: string, value: string }], many: bool }
+
+export type View = Words(string, bool) | Picture(string, string) | Media(string, string, string) | Icon(string) | Across([View]) | Down([View])
+  | Card(View) | Tabs([{ title: string, body: View }]) | Popup(View, View) | Line | Press(Button) | Ask(Input) | Unknown(string)
+
+type Scope = { model: Json, at: string, index: [int] }
+
+-- ---- Messages ----
+
+export pure func apply(surfaces: [Surface], message: Json) -> Result[[Surface], string] ! {}
+ensures { match result { Ok(_) => true, Err(e) => e != "" } }
+{
+  if getOrElse(getString(message, "version"), "") != "1.0" then Err("Expected A2UI 1.0")
+  else match (getObject(message, "createSurface"), getObject(message, "updateComponents"), getObject(message, "updateDataModel"), getObject(message, "deleteSurface")) {
+    (Some(p), _, _, _) => {
+      let id = nameOf(p)
+      if id == "" then Err("A surface needs a surfaceId") else if any(\s. s.id == id, surfaces) then Err("The surface ${id} already exists")
+      else Ok(surfaces ++ [{ id: id, components: merge([], getOrElse(getArray(p, "components"), [])), model: getOr(p, "dataModel", jo([])) }])
+    },
+    (_, Some(p), _, _) => change(surfaces, nameOf(p), \s. { s | components: merge(s.components, getOrElse(getArray(p, "components"), [])) }),
+    (_, _, Some(p), _) => match get(p, "value") {
+      None => Err("updateDataModel needs a value"),
+      Some(v) => change(surfaces, nameOf(p), \s. { s | model: put(s.model, steps(getOrElse(getString(p, "path"), "")), v) })
+    },
+    (_, _, _, Some(p)) => Ok(filter(\s. s.id != nameOf(p), surfaces)),
+    _ => Err("Not a message that changes a surface")
+  }
+}
+
+-- Stops at the first message that is wrong.
+export pure func applyAll(surfaces: [Surface], messages: [Json]) -> Result[[Surface], string] = foldl(\acc m. match acc { Ok(s) => apply(s, m), Err(e) => Err(e) }, Ok(surfaces), messages)
+
+pure func nameOf(p: Json) -> string = getOrElse(getString(p, "surfaceId"), "")
+
+pure func idOf(c: Json) -> string = getOrElse(getString(c, "id"), "")
+
+pure func change(surfaces: [Surface], id: string, f: Surface -> Surface) -> Result[[Surface], string] =
+  if any(\s. s.id == id, surfaces) then Ok(map(\s. if s.id == id then f(s) else s, surfaces)) else Err("There is no surface ${id}")
+
+pure func merge(old: [Json], new: [Json]) -> [Json] = filter(\c. not any(\n. idOf(n) == idOf(c), new), old) ++ new
+
+-- ---- The data model ----
+
+pure func steps(path: string) -> [string] = map(\s. replace(replace(s, "~1", "/"), "~0", "~"), filter(\s. s != "", split(path, "/")))
+
+pure func look(j: Json, path: [string]) -> Json = match path {
+  [] => j,
+  p :: rest => match asArray(j) {
+    Some(xs) => match stringToInt(p) { Some(n) => if n < 0 then jn() else match nth(xs, n) { Some(x) => look(x, rest), None => jn() }, None => jn() },
+    None => look(getOr(j, p, jn()), rest)
+  }
+}
+
+-- Null removes the value. Objects on the way are made when they are missing.
+pure func put(j: Json, path: [string], v: Json) -> Json = match path {
+  [] => if v == jn() then jo([]) else v,
+  p :: rest => match asArray(j) {
+    Some(xs) => match stringToInt(p) {
+      Some(n) => if n >= 0 && n < listLength(xs) then ja(map(\pair. match pair { (i, x) => if i != n then x else if rest == [] then v else put(x, rest, v) }, enumerate(xs))) else if n == listLength(xs) then ja(xs ++ [if rest == [] then v else put(jo([]), rest, v)]) else j,
+      None => j
+    },
+    None => {
+      let entries = getOrElse(asObject(j), [])
+      if rest == [] && v == jn() then jo(filter(\e. e.key != p, entries)) else {
+        let new = if rest == [] then v else put(getOr(j, p, jo([])), rest, v)
+        if any(\e. e.key == p, entries) then jo(map(\e. if e.key == p then kv(p, new) else e, entries)) else jo(entries ++ [kv(p, new)])
+      }
+    }
+  }
+}
+
+pure func absolute(path: string, at: string) -> string = if startsWith(path, "/") then path else if path == "" || path == "." then at else "${at}/${path}"
+
+pure func bound(path: string, s: Scope) -> Json = look(s.model, steps(absolute(path, s.at)))
+
+-- ---- Values ----
+
+pure func resolve(j: Json, s: Scope) -> Json = match j {
+  JArray(xs) => ja(map(\x. resolve(x, s), xs)),
+  JObject(entries) => match (getString(j, "@path"), getString(j, "@call")) {
+    (Some(p), _) => bound(p, s),
+    (_, Some(name)) => run(name, getOr(j, "args", jo([])), s),
+    _ => jo(map(\e. kv(if startsWith(e.key, "@@") then substring(e.key, 1, length(e.key)) else e.key, resolve(e.value, s)), entries))
+  },
+  _ => j
+}
+
+pure func words(j: Json) -> string = match j {
+  JNull => "", JString(t) => t, JBool(b) => if b then "true" else "false", JInt(n) => show(n),
+  JNumber(x) => if x == floor(x) && absFloat(x) < 1000000000000000.0 then show(floatToInt(x)) else show(x),
+  _ => encode(j)
+}
+
+pure func isTrue(j: Json) -> bool = match j { JBool(b) => b, JObject(_) => getOrElse(getBool(j, "valid"), false), _ => false }
+
+-- The basic catalog's functions that make something to show. The checks on inputs are left to whoever takes the answer.
+pure func run(name: string, args: Json, s: Scope) -> Json {
+  let arg = \k. resolve(getOr(args, k, jn()), s)
+  let value = arg("value")
+  let grouped = arg("grouping") != JBool(false)
+  let places = \usual. match asNumber(arg("decimals")) { Some(d) => floatToInt(d), None => usual }
+  if name == "formatString" then js(fill(words(value), s))
+  else if name == "formatNumber" then match asNumber(value) { Some(x) => js(number(x, places(if x == floor(x) then 0 else 2), grouped)), None => js(words(value)) }
+  else if name == "formatCurrency" then match asNumber(value) { Some(x) => js(money(x, words(arg("currency")), places(-1), grouped)), None => js(words(value)) }
+  else if name == "formatDate" then js(date(words(value), words(arg("format"))))
+  else if name == "pluralize" then {
+    let n = getOrElse(asNumber(value), 0.0)
+    let own = if n == 0.0 then arg("zero") else if n == 1.0 then arg("one") else if n == 2.0 then arg("two") else jn()
+    if own == jn() then arg("other") else own
+  }
+  else if name == "@index" then jint(match s.index { i :: _ => i + getOrElse(getInt(args, "offset"), 0), [] => 0 })
+  else if name == "and" then JBool(not any(\v. not isTrue(v), getOrElse(asArray(arg("values")), [])))
+  else if name == "or" then JBool(any(isTrue, getOrElse(asArray(arg("values")), [])))
+  else if name == "not" then JBool(not isTrue(value))
+  else jn()
+}
+
+pure func grouping(digits: string) -> string = if length(digits) <= 3 then digits else "${grouping(substring(digits, 0, length(digits) - 3))},${substring(digits, length(digits) - 3, length(digits))}"
+
+pure func number(x: float, places: int, grouped: bool) -> string
+tests [((1234567.5, 1, true), "1,234,567.5"), ((-1000.0, 0, true), "-1,000"), ((1000.0, 0, false), "1000"), ((-0.001, 2, true), "0.00")] {
+  let t = formatFixed(absFloat(x), if places < 0 then 0 else if places > 20 then 20 else places)
+  let whole = match indexOf(t, ".") { Some(n) => substring(t, 0, n), None => t }
+  let rest = substring(t, length(whole), length(t))
+  let zero = not any(\c. contains("123456789", c), chars(t))
+  "${if x < 0.0 && not zero then "-" else ""}${if grouped then grouping(whole) else whole}${rest}"
+}
+
+pure func money(x: float, currency: string, places: int, grouped: bool) -> string
+tests [((12458.32, "USD", -1, true), "$12,458.32"), ((-5.0, "EUR", -1, true), "-€5.00"), ((900.0, "JPY", -1, true), "¥900"), ((3.0, "DKK", 0, true), "DKK 3")] {
+  let sign = if currency == "USD" then "$" else if currency == "EUR" then "€" else if currency == "GBP" then "£" else if currency == "JPY" then "¥" else "${currency} "
+  let t = number(x, if places >= 0 then places else if currency == "JPY" || currency == "KRW" then 0 else 2, grouped)
+  if startsWith(t, "-") then "-${sign}${substring(t, 1, length(t))}" else "${sign}${t}"
+}
+
+-- ---- Dates, with the patterns of Unicode TR35, in the time zone they are written in ----
+
+pure func date(value: string, format: string) -> string
+tests [
+  (("2026-01-16T14:05:00Z", "EEEE, d MMMM yyyy 'at' h:mm a"), "Friday, 16 January 2026 at 2:05 PM"), (("2026-01-16T14:05:00+02:00", "E MMM dd HH:mm"), "Fri Jan 16 14:05"),
+  (("2026-01-06", "M/d/yy"), "1/6/26"), (("soon", "yyyy"), "soon")
+] {
+  let wall = if length(value) >= 19 then "${substring(value, 0, 19)}Z" else value
+  match (parseRFC3339(wall), parseISODate(value)) { (Some(t), _) => pattern(chars(format), t), (_, Some(t)) => pattern(chars(format), t), _ => value }
+}
+
+pure func pattern(cs: [string], t: int) -> string = match cs {
+  [] => "",
+  "'" :: rest => match quoted(rest, "") { (said, after) => "${said}${pattern(after, t)}" },
+  c :: rest => {
+    let more = run1(c, rest)
+    "${part(c, more + 1, t)}${pattern(skip(more, rest), t)}"
+  }
+}
+
+pure func run1(c: string, cs: [string]) -> int = match cs { x :: rest => if x == c && contains("yMdEhHmsa", c) then 1 + run1(c, rest) else 0, [] => 0 }
+
+pure func skip(n: int, cs: [string]) -> [string] = if n <= 0 then cs else match cs { _ :: rest => skip(n - 1, rest), [] => [] }
+
+pure func quoted(cs: [string], said: string) -> (string, [string]) = match cs { [] => (said, []), "'" :: rest => (if said == "" then "'" else said, rest), c :: rest => quoted(rest, "${said}${c}") }
+
+pure func named(names: string, n: int, short: bool) -> string = match nth(split(names, " "), n) { Some(w) => if short then substring(w, 0, 3) else w, None => "" }
+
+pure func part(c: string, n: int, t: int) -> string {
+  let two = \v. if n >= 2 then padLeft(show(v), 2, "0") else show(v)
+  if c == "y" then (if n == 2 then padLeft(show(year(t) % 100), 2, "0") else show(year(t)))
+  else if c == "M" then (if n >= 3 then named("January February March April May June July August September October November December", month(t) - 1, n == 3) else two(month(t)))
+  else if c == "d" then two(day(t))
+  else if c == "E" then named("Sunday Monday Tuesday Wednesday Thursday Friday Saturday", weekday(t), n <= 3)
+  else if c == "H" then two(hour(t))
+  else if c == "h" then two(if hour(t) % 12 == 0 then 12 else hour(t) % 12)
+  else if c == "m" then two(minute(t))
+  else if c == "s" then two(second(t))
+  else if c == "a" then (if hour(t) < 12 then "AM" else "PM")
+  else c
+}
+
+-- ---- formatString: text with ${...} in it ----
+
+pure func fill(t: string, s: Scope) -> string = match indexOf(t, "\${") {
+  None => t,
+  Some(n) => {
+    let after = substring(t, n + 2, length(t))
+    if n > 0 && substring(t, n - 1, n) == "\\" then "${substring(t, 0, n - 1)}\${${fill(after, s)}"
+    else match closing(after, 0, 0, false) {
+      None => t,
+      Some(end) => "${substring(t, 0, n)}${words(value(trim(substring(after, 0, end)), s))}${fill(substring(after, end + 1, length(after)), s)}"
+    }
+  }
+}
+
+-- Where the brace that opened just before `t` closes.
+pure func closing(t: string, i: int, depth: int, inQuotes: bool) -> Option[int] = if i >= length(t) then None else {
+  let c = substring(t, i, i + 1)
+  if c == "'" then closing(t, i + 1, depth, not inQuotes)
+  else if inQuotes then closing(t, i + 1, depth, true)
+  else if c == "{" then closing(t, i + 1, depth + 1, false)
+  else if c == "}" then (if depth == 0 then Some(i) else closing(t, i + 1, depth - 1, false))
+  else closing(t, i + 1, depth, false)
+}
+
+-- One expression: a path, a literal, another ${...}, or a function with named arguments.
+pure func value(t: string, s: Scope) -> Json {
+  let end = length(t)
+  if startsWith(t, "\${") && substring(t, end - 1, end) == "}" then value(trim(substring(t, 2, end - 1)), s)
+  else if end >= 2 && startsWith(t, "'") && substring(t, end - 1, end) == "'" then js(substring(t, 1, end - 1))
+  else if t == "true" || t == "false" then JBool(t == "true")
+  else if t == "null" then jn()
+  else match (stringToFloat(t), findText(t, "(")) {
+    (Some(x), _) => JNumber(x),
+    (_, n) => if n > 0 && substring(t, end - 1, end) == ")" then run(trim(substring(t, 0, n)), jo(filterMap(\a. argument(a, s), arguments(chars(substring(t, n + 1, end - 1)), "", 0, false))), s) else bound(t, s)
+  }
+}
+
+pure func arguments(cs: [string], now: string, depth: int, inQuotes: bool) -> [string] = match cs {
+  [] => if trim(now) == "" then [] else [now],
+  c :: rest =>
+    if c == "'" then arguments(rest, "${now}${c}", depth, not inQuotes)
+    else if inQuotes then arguments(rest, "${now}${c}", depth, true)
+    else if c == "," && depth == 0 then now :: arguments(rest, "", 0, false)
+    else arguments(rest, "${now}${c}", if c == "{" || c == "(" then depth + 1 else if c == "}" || c == ")" then depth - 1 else depth, false)
+}
+
+pure func argument(t: string, s: Scope) -> Option[Entry] = match indexOf(t, ":") {
+  Some(n) => Some(kv(trim(substring(t, 0, n)), value(trim(substring(t, n + 1, length(t))), s))),
+  None => None
+}
+
+-- ---- What a surface shows ----
+
+-- How many parts one surface may have, so that a small message can't unfold into an endless one.
+pure func most() -> int = 5000
+
+-- `None` until the component called `root` has arrived.
+export pure func tree(surface: Surface) -> Option[View] = match find(\c. idOf(c) == "root", surface.components) {
+  Some(_) => match build(surface.components, "root", { model: surface.model, at: "", index: [] }, 40, most()) { (v, _) => Some(v) },
+  None => None
+}
+
+pure func build(all: [Json], id: string, s: Scope, deep: int, left: int) -> (View, int) = if deep == 0 || left <= 0 then (Unknown("too much to show"), left) else match find(\c. idOf(c) == id, all) {
+  None => (Unknown("missing: ${id}"), left - 1),
+  Some(c) => {
+    let kind = getOrElse(getString(c, "component"), "")
+    let prop = \k. resolve(getOr(c, k, jn()), s)
+    let said = \k. words(prop(k))
+    let one = \k. build(all, getOrElse(getString(c, k), ""), s, deep - 1, left - 1)
+    let leaf = \v. (v, left - 1)
+    let ask = \kind2 options many. leaf(Ask({ id: id, kind: kind2, label: said("label"), path: match get(c, "value") { Some(v) => match getString(v, "@path") { Some(p) => absolute(p, s.at), None => "" }, None => "" }, value: prop("value"), options: options, many: many }))
+    if kind == "Text" then leaf(Words(said("text"), said("variant") == "caption"))
+    else if kind == "Row" then match several(all, c, s, deep, left) { (vs, n) => (Across(vs), n) }
+    else if kind == "Column" || kind == "List" then match several(all, c, s, deep, left) { (vs, n) => (if said("direction") == "horizontal" then Across(vs) else Down(vs), n) }
+    else if kind == "Card" then match one("child") { (v, n) => (Card(v), n) }
+    else if kind == "Divider" then leaf(Line)
+    else if kind == "Icon" then leaf(Icon(match prop("name") { JString(name) => name, _ => "" }))
+    else if kind == "Image" then leaf(Picture(said("url"), said("description")))
+    else if kind == "Video" || kind == "AudioPlayer" then leaf(Media(if kind == "Video" then "Video" else "Audio", said("url"), said("description")))
+    else if kind == "Tabs" then match mapAccumL(\n t. match build(all, getOrElse(getString(t, "child"), ""), s, deep - 1, n) { (v, rest) => ({ title: words(resolve(getOr(t, "title", getOr(t, "label", jn())), s)), body: v }, rest) }, left - 1, getOrElse(getArray(c, "tabs"), [])) { (ts, n) => (Tabs(ts), n) }
+    else if kind == "Modal" then match one("trigger") { (t, n) => match build(all, getOrElse(getString(c, "content"), ""), s, deep - 1, n) { (v, rest) => (Popup(t, v), rest) } }
+    else if kind == "Button" then match one("child") { (v, n) => {
+      let event = getOr(getOr(c, "action", jn()), "event", jn())
+      (Press({ id: id, label: trim(plain(v)), event: getOrElse(getString(event, "name"), ""), context: resolve(getOr(event, "context", jo([])), s), message: words(resolve(getOr(event, "userMessage", jn()), s)), primary: said("variant") == "primary" }), n)
+    } }
+    else if kind == "TextField" then ask(if said("variant") == "" then "shortText" else said("variant"), [], false)
+    else if kind == "CheckBox" then ask("yesNo", [], false)
+    else if kind == "ChoicePicker" then ask("choice", map(\o. { label: words(resolve(getOr(o, "label", jn()), s)), value: words(getOr(o, "value", jn())) }, getOrElse(getArray(c, "options"), [])), said("variant") != "mutuallyExclusive")
+    else if kind == "Slider" then ask("number", [], false)
+    else if kind == "DateTimeInput" then ask(if prop("enableTime") != JBool(true) then "date" else if prop("enableDate") != JBool(true) then "time" else "dateTime", [], false)
+    else leaf(Unknown(kind))
+  }
+}
+
+pure func several(all: [Json], c: Json, s: Scope, deep: int, left: int) -> ([View], int) = match get(c, "children") {
+  Some(JArray(ids)) => mapAccumL(\n id. build(all, words(id), s, deep - 1, n), left - 1, take(left, ids)),
+  Some(t) => {
+    let at = absolute(getOrElse(getString(t, "path"), ""), s.at)
+    let items = getOrElse(asArray(look(s.model, steps(at))), [])
+    mapAccumL(\n pair. match pair { (i, _) => build(all, getOrElse(getString(t, "componentId"), ""), { model: s.model, at: "${at}/${show(i)}", index: i :: s.index }, deep - 1, n) }, left - 1, take(left, enumerate(items)))
+  },
+  None => ([], left - 1)
+}
+
+-- ---- Answers ----
+
+export pure func inputs(v: View) -> [Input] = match v { Ask(i) => [i], _ => gather(inputs, v) }
+
+export pure func buttons(v: View) -> [Button] = match v { Press(b) => [b], _ => gather(buttons, v) }
+
+pure func gather[a](f: View -> [a], v: View) -> [a] = match v {
+  Across(vs) => foldl(\acc x. acc ++ f(x), [], vs), Down(vs) => foldl(\acc x. acc ++ f(x), [], vs),
+  Card(x) => f(x), Tabs(ts) => foldl(\acc t. acc ++ f(t.body), [], ts), Popup(t, x) => f(t) ++ f(x), _ => []
+}
+
+-- Puts what the person typed or chose into the data model. Ask for the tree again before pressing a button.
+export pure func answer(surface: Surface, i: Input, v: Json) -> Surface = if i.path == "" then surface else { surface | model: put(surface.model, steps(i.path), v) }
+
+export pure func pressed(surface: Surface, b: Button, timestamp: string) -> Action = { name: b.event, surfaceId: surface.id, sourceComponentId: b.id, timestamp: timestamp, context: b.context, userMessage: b.message }
+
+-- ---- Markdown ----
+
+-- Text in A2UI is Markdown already. Clean it of control characters before it goes to a terminal, as with any text from outside.
+export pure func markdown(v: View) -> string = match v {
+  Words(t, _) => t,
+  Picture(url, said) => "[${if said == "" then "Image" else said}](${url})",
+  Media(kind, url, said) => "[${if said == "" then kind else "${kind}: ${said}"}](${url})",
+  Icon(_) => "",
+  Across(vs) => {
+    let parts = written(vs)
+    if any(\p. contains(p, "\n") || startsWith(p, "#"), parts) then join("\n\n", parts) else join("  ", parts)
+  },
+  Down(vs) => join("\n\n", written(vs)),
+  Card(x) => markdown(x),
+  Tabs(ts) => join("\n\n", map(\t. "**${t.title}**\n\n${markdown(t.body)}", ts)),
+  Popup(_, x) => markdown(x),
+  Line => "---",
+  Press(b) => "[ ${b.label} ]",
+  Ask(i) => "${if i.label == "" then "" else "**${i.label}:** "}${shown(i)}",
+  Unknown(what) => "(can't show ${if what == "" then "an unnamed part" else what})"
+}
+
+pure func written(vs: [View]) -> [string] = filter(\t. t != "", map(markdown, vs))
+
+pure func plain(v: View) -> string = match v { Words(t, _) => t, Icon(name) => name, Across(vs) => join(" ", map(plain, vs)), Down(vs) => join(" ", map(plain, vs)), Card(x) => plain(x), _ => "" }
+
+pure func shown(i: Input) -> string {
+  let now = words(i.value)
+  if i.kind == "obscured" then (if now == "" then "____" else "••••")
+  else if i.kind == "yesNo" then (if i.value == JBool(true) then "yes" else "no")
+  else if i.kind == "choice" then {
+    let chosen = map(words, getOrElse(asArray(i.value), [i.value]))
+    join(" / ", map(\o. if any(\c. c == o.value, chosen) then "**${o.label}**" else o.label, i.options))
+  }
+  else if now == "" then "____" else now
+}
