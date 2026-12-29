@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- Uses `mcp_apps` 0.1.1, which shows an app on another port if one is taken.
+
 ## 0.7.0
 
 Apps. A tool can answer with a small web page (MCP Apps, 2026-01-26), which `sunholo/mcp_apps` shows.

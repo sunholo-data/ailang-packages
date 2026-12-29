@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- A folder of extensions that can't be read counts as empty. Before, it ended the harness.
+- Uses `coding_tools` 0.2.1.
+
 ## 0.2.0
 
 Security fix. Extensions got every environment variable except those in `hidden`, so a key nobody had thought of could be read.
