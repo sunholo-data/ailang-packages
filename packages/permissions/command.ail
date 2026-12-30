@@ -1,0 +1,145 @@
+module sunholo/permissions/command
+
+-- What programs a shell command runs, for rules about "git push" and the like. Only simple commands joined by && || ; | & or new lines are
+-- told apart. Anything that could hide another command ($, `, parentheses, redirects to files, loops, settings in front) is not, and then
+-- no general permission covers it. Pure.
+import std/list (all, any, filter, foldl, map, reverse)
+import std/option (Option, Some, None)
+import std/string (chars, contains, foldChars, indexOf, join, length, split, startsWith, substring, trim)
+
+-- One program with its arguments. `text` is how it was written, without redirects to nowhere.
+export type Part = { words: [string], text: string } deriving (Eq)
+
+pure func has(x: string, xs: [string]) -> bool = any(\y. y == x, xs)
+
+type Quote = Bare | Single | Double deriving (Eq)
+
+-- `open` if a word has begun, `to` where a redirect goes, while that is read.
+type Reading = { quote: Quote, word: string, open: bool, words: [string], text: string, to: Option[string], parts: [Part], bad: bool }
+
+pure func hidden() -> [string] = ["$", "`", "\\", "(", ")", "{", "}", "\r", "\u{0}", "#"]
+
+pure func isNumber(s: string) -> bool = s != "" && all(\c. contains("0123456789", c), chars(s))
+
+pure func endWord(s: Reading) -> Reading = match s.to {
+  Some("") => s,
+  Some(t) => { s | to: None, bad: s.bad || not has(t, ["/dev/null", "&1", "&2"]) },
+  None => if s.open then { s | words: s.word :: s.words, word: "", open: false } else s
+}
+
+pure func endPart(s: Reading) -> Reading {
+  let e = endWord(s)
+  let done = { e | bad: e.bad || e.to != None, to: None, words: [], text: "" }
+  if e.words == [] then done else { done | parts: { words: reverse(e.words), text: trim(e.text) } :: e.parts }
+}
+
+pure func add(s: Reading, c: string) -> Reading = { s | word: "${s.word}${c}", open: true, text: "${s.text}${c}" }
+
+-- A number just before a redirect says which output is meant, and is no argument.
+pure func redirect(s: Reading) -> Reading =
+  if s.open && isNumber(s.word) then { s | word: "", open: false, text: substring(s.text, 0, length(s.text) - length(s.word)), to: Some("") } else { endWord(s) | to: Some("") }
+
+pure func next(s: Reading, c: string) -> Reading = if s.bad then s else match s.quote {
+  Single => if c == "'" then { s | quote: Bare, text: "${s.text}'" } else add(s, c),
+  Double => if c == "\"" then { s | quote: Bare, text: "${s.text}\"" } else if c == "$" || c == "`" || c == "\\" then { s | bad: true } else add(s, c),
+  Bare => match s.to {
+    Some(t) =>
+      if c == " " || c == "\t" then endWord(s)
+      else if c == ">" && t == "" then s
+      else if c == "\n" || c == ";" || c == "|" || (c == "&" && t != "") then endPart(s)
+      else if c == "<" || c == ">" || c == "'" || c == "\"" || has(c, hidden()) then { s | bad: true }
+      else { s | to: Some("${t}${c}") },
+    None =>
+      if c == " " || c == "\t" then { endWord(s) | text: "${s.text} " }
+      else if c == "\n" || c == ";" || c == "|" || c == "&" then endPart(s)
+      else if c == ">" || c == "<" then redirect(s)
+      else if c == "'" then { s | quote: Single, open: true, text: "${s.text}'" }
+      else if c == "\"" then { s | quote: Double, open: true, text: "${s.text}\"" }
+      else if has(c, hidden()) then { s | bad: true }
+      else add(s, c)
+  }
+}
+
+pure func isName(s: string) -> bool = s != "" && all(\c. contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+[]", c), chars(s))
+
+-- NAME=value, which sets something for the program after it.
+export pure func setting(word: string) -> bool ! {}
+tests [("A=1", true), ("A+=1", true), ("--a=1", false), ("a", false), ("=a", false)] {
+  match indexOf(word, "=") { Some(n) => isName(substring(word, 0, n)), None => false }
+}
+
+pure func reserved() -> [string] = ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "select", "time", "coproc", "!", "[["]
+
+pure func plain(p: Part) -> bool = match p.words { w :: _ => w != "" && not has(w, reserved()) && not setting(w), [] => false }
+
+-- The programs a command runs, or `None` if that can't be told for certain.
+export pure func parts(command: string) -> Option[[Part]] ! {}
+tests [
+  ("git push", Some([{ words: ["git", "push"], text: "git push" }])),
+  ("cd a && git log 2>&1 | tail -3", Some([{ words: ["cd", "a"], text: "cd a" }, { words: ["git", "log"], text: "git log" }, { words: ["tail", "-3"], text: "tail -3" }])),
+  ("git commit -m 'a; b'\"c && d\"", Some([{ words: ["git", "commit", "-m", "a; bc && d"], text: "git commit -m 'a; b'\"c && d\"" }])),
+  ("ls >/dev/null 2>/dev/null & rm x\n", Some([{ words: ["ls"], text: "ls" }, { words: ["rm", "x"], text: "rm x" }])), ("ls\nrm x;", Some([{ words: ["ls"], text: "ls" }, { words: ["rm", "x"], text: "rm x" }])), ("a &>/dev/null b", Some([{ words: ["a"], text: "a" }, { words: ["b"], text: "b" }])),
+  ("git $(rm x)", None), ("git `rm x`", None), ("git \"$(rm x)\"", None), ("git > f", None), ("git >> f", None), ("git 2>f", None), ("git > \"f\"", None), ("git < f", None), ("a <(b)", None), ("git >", None), ("git 'x", None), ("(ls)", None), ("A=1 git", None), ("if a; then b; fi", None), ("ls \\\nx", None), ("a # b", None), ("{ ls; }", None), ("! ls", None), ("", None), ("  ", None),
+  ("a >&1 >f", None), ("a >&1&& b", Some([{ words: ["a"], text: "a" }, { words: ["b"], text: "b" }])), ("a '' b", Some([{ words: ["a", "", "b"], text: "a '' b" }])), ("'' b", None)
+] {
+  if length(command) > 10000 then None else {
+    let r = foldChars(next, { quote: Bare, word: "", open: false, words: [], text: "", to: None, parts: [], bad: false }, command)
+    let done = endPart(r)
+    let found = reverse(done.parts)
+    if done.bad || r.quote != Bare || found == [] || not all(plain, found) then None else Some(found)
+  }
+}
+
+-- Programs that only run what follows. `timeout` also takes a time.
+pure func runner(words: [string]) -> Option[[string]] = match words {
+  "timeout" :: t :: rest => if startsWith(t, "-") then None else Some(rest),
+  w :: rest => if has(w, ["nohup", "command", "builtin", "noglob", "nice", "time", "exec"]) && (match rest { x :: _ => not startsWith(x, "-"), [] => false }) then Some(rest) else None,
+  [] => None
+}
+
+-- Without `nohup` and the like in front.
+export pure func unwrapped(words: [string]) -> [string] ! {}
+tests [(["nohup", "timeout", "5", "git", "push"], ["git", "push"]), (["timeout", "-k", "1", "2", "x"], ["timeout", "-k", "1", "2", "x"]), (["command", "-v", "x"], ["command", "-v", "x"]), (["time"], ["time"])] {
+  match runner(words) { Some(rest) if rest != [] => unwrapped(rest), _ => words }
+}
+
+pure func settled(words: [string]) -> [string] = match words { w :: rest => if setting(w) || has(w, reserved()) then settled(rest) else { let u = unwrapped(words); if u == words then words else settled(u) }, [] => [] }
+
+pure func cut(text: string, at: string) -> [string] = split(text, at)
+
+-- Everything in a command that looks like the start of a program, for rules that forbid one. It may find too much, never less than `parts`.
+export pure func pieces(command: string) -> [[string]] ! {}
+tests [("A=1 git push; x", [["git", "push"], ["x"]]), ("echo \"$(rm -rf /)\"", [["echo", "\""], ["rm", "-rf", "/"], ["\""]]), ("if a; then rm x; fi", [["a"], ["rm", "x"]]), ("nohup rm x > log", [["rm", "x", ">", "log"]]), ("git commit -m 'a; rm b'", [["git", "commit", "-m", "a; rm b"]])] {
+  match parts(command) {
+    Some(ps) => map(\p. settled(p.words), ps),
+    None => {
+      let bits = foldl(\acc at. foldl(\ys x. ys ++ cut(x, at), [], acc), [command], ["\\\n", "\n", ";", "&", "|", "(", ")", "{", "}", "`", "$"])
+      filter(\w. w != [], map(\b. settled(filter(\w. w != "", split(join(" ", split(b, "\t")), " "))), bits))
+    }
+  }
+}
+
+-- As it could be typed, for a person to read.
+export pure func quoted(word: string) -> string ! {}
+tests [("a-b", "a-b"), ("a b", "'a b'"), ("", "''")] {
+  if word == "" || any(\c. contains(word, c), [" ", "\t", "\n", ";", "&", "|", "\"", "*"]) then "'${word}'" else word
+}
+
+-- Programs whose arguments name any other program to run, so that a few words of theirs say nothing about what is allowed.
+export pure func runsAnything(words: [string]) -> bool ! {}
+tests [(["python3", "-c"], true), (["bash"], true), (["python3", "x.py"], false), (["git"], false), (["/usr/bin/env", "A"], true), ([], false)] {
+  match words {
+    [] => false,
+    w :: rest => {
+      let name = match reverse(split(w, "/")) { n :: _ => n, [] => w }
+      has(name, ["sudo", "doas", "env", "xargs", "ssh", "eval", "watch", "setsid", "npx", "uvx", "nice", "timeout", "nohup", "exec", "command"])
+        || (has(name, ["sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl", "ruby", "php", "osascript", "docker", "deno", "bun", "awk"]) && all(\x. startsWith(x, "-"), rest))
+    }
+  }
+}
+
+-- `find` with these does more than find, and a general permission for it doesn't mean that.
+export pure func sneaky(words: [string]) -> bool ! {}
+tests [(["find", ".", "-delete"], true), (["find", ".", "-name", "x"], false), (["git", "-delete"], false)] {
+  match words { "find" :: rest => any(\w. any(\f. startsWith(w, f), ["-exec", "-ok", "-delete", "-fprint", "-fls"]), rest), _ => false }
+}
