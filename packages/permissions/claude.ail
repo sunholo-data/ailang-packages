@@ -1,0 +1,71 @@
+module sunholo/permissions/claude
+
+-- Rules from Claude Code's settings files: those about commands and about tools of MCP servers. Those about files and the web are left out;
+-- `leftOut` counts them, so that the person can be told. https://code.claude.com/docs/en/permissions. Pure.
+import std/json (asBool, asString, decode, get, getArray)
+import std/list (filter, filterMap, map, length as count)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains, endsWith, indexOf, length, split, startsWith, substring)
+import ./allowed (Allow, Ask, Deny, Exactly, Like, Pattern, Rule, Tool, Verdict)
+
+pure func dropEnd(s: string, n: int) -> string = substring(s, 0, length(s) - n)
+
+pure func command(t: string) -> Pattern = if endsWith(t, ":*") then Like("${dropEnd(t, 2)} *") else if contains(t, "*") then Like(t) else Exactly(t)
+
+pure func upToStar(t: string) -> string = match indexOf(t, "*") { Some(n) => "${substring(t, 0, n)}*", None => t }
+
+-- A server's name must be written out where something is allowed.
+pure func tool(v: Verdict, t: string) -> Option[Rule] = match split(t, "(") {
+  name :: _ :: _ => if v == Allow then None else Some({ verdict: Ask, pattern: Tool(upToStar(name)), from: "" }),
+  _ => match split(t, "__") {
+    "mcp" :: s :: [] => if v == Allow && (s == "" || contains(s, "*")) then None else Some({ verdict: v, pattern: Tool(if contains(s, "*") then upToStar(t) else "${t}__*"), from: "" }),
+    "mcp" :: s :: _ => if v == Allow && (s == "" || contains(s, "*") || (contains(t, "*") && upToStar(t) != t)) then None else Some({ verdict: v, pattern: Tool(upToStar(t)), from: "" }),
+    _ => None
+  }
+}
+
+export pure func rule(v: Verdict, t: string) -> Option[Rule] ! {}
+tests [
+  ((Allow, "Bash(git push:*)"), Some({ verdict: Allow, pattern: Like("git push *"), from: "" })), ((Allow, "Bash(ls)"), Some({ verdict: Allow, pattern: Exactly("ls"), from: "" })), ((Deny, "Bash"), Some({ verdict: Deny, pattern: Like("*"), from: "" })), ((Allow, "Bash(a:* b)"), Some({ verdict: Allow, pattern: Like("a:* b"), from: "" })), ((Allow, "Bash()"), None),
+  ((Allow, "mcp__a"), Some({ verdict: Allow, pattern: Tool("mcp__a__*"), from: "" })), ((Allow, "mcp__a__b"), Some({ verdict: Allow, pattern: Tool("mcp__a__b"), from: "" })), ((Allow, "mcp__*"), None), ((Deny, "mcp__*"), Some({ verdict: Deny, pattern: Tool("mcp__*"), from: "" })), ((Allow, "mcp__a__b(x:1)"), None), ((Deny, "mcp__a__b(x:1)"), Some({ verdict: Ask, pattern: Tool("mcp__a__b"), from: "" })), ((Allow, "mcp__a__*x"), None),
+  ((Allow, "Edit(/x)"), None), ((Allow, "BashOutput"), None)
+] {
+  if t == "Bash" then Some({ verdict: v, pattern: Like("*"), from: "" })
+  else if startsWith(t, "Bash(") && endsWith(t, ")") && length(t) > 6 then Some({ verdict: v, pattern: command(substring(t, 5, length(t) - 1)), from: "" })
+  else if startsWith(t, "mcp__") then tool(v, t) else None
+}
+
+pure func listed(text: string, key: string) -> [string] = match decode(text) {
+  Ok(j) => match get(j, "permissions") { Some(p) => filterMap(asString, getOrElse(getArray(p, key), [])), None => [] },
+  Err(_) => []
+}
+
+pure func from(name: string, v: Verdict, ts: [string]) -> [Rule] = filterMap(\t. match rule(v, t) { Some(r) => Some({ r | from: name }), None => None }, ts)
+
+-- `trusted` is whether the file may allow things. One that comes with a project may only forbid, until the person trusts the project.
+export pure func read(text: string, name: string, trusted: bool) -> [Rule] ! {}
+tests [
+  (("{\"permissions\":{\"allow\":[\"Bash(ls)\",3,\"Read(x)\"],\"deny\":[\"Bash(rm:*)\"]}}", "s", true), [{ verdict: Deny, pattern: Like("rm *"), from: "s" }, { verdict: Allow, pattern: Exactly("ls"), from: "s" }]),
+  (("{\"permissions\":{\"allow\":[\"Bash(ls)\"],\"ask\":[\"Bash(a)\"]}}", "s", false), [{ verdict: Ask, pattern: Exactly("a"), from: "s" }]), (("{", "s", true), [])
+] {
+  from(name, Deny, listed(text, "deny")) ++ from(name, Ask, listed(text, "ask")) ++ (if trusted then from(name, Allow, listed(text, "allow")) else [])
+}
+
+-- How many rules that forbid something, or say to ask, are not used here.
+export pure func leftOut(text: string) -> int ! {}
+tests [("{\"permissions\":{\"deny\":[\"Read(.env)\",\"Bash(rm)\"],\"allow\":[\"Edit\"]}}", 1)] {
+  count(filter(\t. match rule(Deny, t) { None => true, Some(_) => false }, listed(text, "deny") ++ listed(text, "ask")))
+}
+
+-- Whether the person told Claude Code that they trust this folder, by the text of ~/.claude.json.
+export pure func trusts(text: string, folder: string) -> bool ! {}
+tests [(("{\"projects\":{\"/w\":{\"hasTrustDialogAccepted\":true}}}", "/w"), true), (("{\"projects\":{\"/w\":{}}}", "/w"), false), (("{\"projects\":{\"/\":{\"hasTrustDialogAccepted\":true}}}", "/w"), false), (("", "/w"), false)] {
+  match decode(text) {
+    Ok(j) => match get(j, "projects") {
+      Some(ps) => match get(ps, folder) { Some(p) => match get(p, "hasTrustDialogAccepted") { Some(b) => asBool(b) == Some(true), None => false }, None => false },
+      None => false
+    },
+    Err(_) => false
+  }
+}

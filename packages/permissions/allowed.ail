@@ -1,0 +1,211 @@
+module sunholo/permissions/allowed
+
+-- What the person has allowed or forbidden, and whether that covers something. A forbidding rule beats one that says to ask, and that beats
+-- one that allows, wherever they come from. Pure.
+import std/json (Json, JString, asArray, asString, decode, encode, get, getString, ja, jo, js, kv)
+import std/list (all, any, drop, filter, filterMap, foldl, map, take, length as count)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (endsWith, indexOf, join, length, split, startsWith, substring, trim)
+import ./command (Part, parts, pieces, quoted, runsAnything, sneaky, unwrapped)
+
+export type Verdict = Allow | Ask | Deny deriving (Eq)
+
+-- `Exactly` this command. `Begins` with these words, each one of some choices. `Like` a pattern in which * is any text. `File` is a real
+-- path. `Tool` is a name, and a * at its end is any more of it.
+export type Pattern = Exactly(string) | Begins([[string]]) | Like(string) | File(string) | Tool(string) deriving (Eq)
+
+-- `from` says where the rule is written, for the person.
+export type Rule = { verdict: Verdict, pattern: Pattern, from: string } deriving (Eq)
+
+pure func has(x: string, xs: [string]) -> bool = any(\y. y == x, xs)
+
+pure func begins(choices: [[string]], words: [string]) -> bool = match choices {
+  [] => true,
+  c :: more => match words { w :: rest => has(w, c) && begins(more, rest), [] => false }
+}
+
+pure func inOrder(bits: [string], text: string) -> bool = match bits {
+  [] => true,
+  [end] => endsWith(text, end),
+  b :: more => match indexOf(text, b) { Some(n) => inOrder(more, substring(text, n + length(b), length(text))), None => false }
+}
+
+-- * is any text, spaces too. A single one at the end after a space also fits without anything there: "ls *" fits "ls", not "lsof".
+export pure func like(pattern: string, text: string) -> bool ! {}
+tests [(("ls *", "ls -la"), true), (("ls *", "ls"), true), (("ls *", "lsof"), false), (("ls*", "lsof"), true), (("ls", "ls"), true), (("ls", "ls a"), false), (("* --help *", "npm --help"), false), (("git log * main", "git log main"), false), (("git log * main", "git log x y main"), true), (("*", "a b"), true), (("a*a", "a"), false), (("a*b*c", "a-b-b-c"), true), (("", ""), true)] {
+  match split(pattern, "*") {
+    [] => text == "",
+    [only] => only == text,
+    first :: rest => (count(rest) == 1 && endsWith(pattern, " *") && text == substring(pattern, 0, length(pattern) - 2))
+      || (startsWith(text, first) && inOrder(rest, substring(text, length(first), length(text))))
+  }
+}
+
+pure func named(pattern: string, name: string) -> bool = if endsWith(pattern, "*") then startsWith(name, substring(pattern, 0, length(pattern) - 1)) else pattern == name
+
+-- A general permission is about the program as it is written. One whose arguments run something else needs an exact one.
+pure func covers(p: Pattern, x: Part) -> bool = match p {
+  Exactly(c) => trim(c) == x.text,
+  Begins(cs) => { let w = unwrapped(x.words); cs != [] && begins(cs, w) && not sneaky(w) },
+  Like(t) => like(t, x.text) && not sneaky(unwrapped(x.words)),
+  _ => false
+}
+
+pure func ofVerdict(rs: [Rule], v: Verdict) -> [Rule] = filter(\r. r.verdict == v, rs)
+
+pure func allows(rs: [Rule], x: Part) -> bool = any(\r. covers(r.pattern, x), rs)
+
+-- For rules that forbid: any program in the command, however it is hidden, as far as that can be seen.
+pure func touches(p: Pattern, command: string, found: [[string]]) -> bool = match p {
+  Exactly(c) => trim(c) == trim(command) || any(\w. join(" ", w) == trim(c), found),
+  Begins(cs) => any(\w. begins(cs, w), found),
+  Like(t) => like(t, trim(command)) || any(\w. like(t, join(" ", w)), found),
+  _ => false
+}
+
+pure func first(rs: [Rule], fits: Pattern -> bool) -> Option[Rule] = match filter(\r. fits(r.pattern), rs) { r :: _ => Some(r), [] => None }
+
+pure func strict(rs: [Rule], fits: Pattern -> bool) -> Option[Rule] = match first(ofVerdict(rs, Deny), fits) { Some(r) => Some(r), None => first(ofVerdict(rs, Ask), fits) }
+
+-- `Some(Deny, _)` and `Some(Ask, _)` name the rule. `None` when no rule says anything.
+export type Said = Nothing | Yes | Must(Rule) deriving (Eq)
+
+export pure func onCommand(rs: [Rule], command: string) -> Said ! {}
+tests [
+  (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }], "git push && git log | tail"), Nothing),
+  (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }, { verdict: Allow, pattern: Like("tail *"), from: "" }], "git push && git log | tail"), Yes),
+  (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }], "git status; rm x"), Nothing), (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }], "git log > ~/.zshrc"), Nothing), (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }], "git log $(rm x)"), Nothing), (([{ verdict: Allow, pattern: Like("*"), from: "" }], "a $(b)"), Nothing),
+  (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }], "gitx"), Nothing), (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }], "git -c alias.x=!sh x"), Nothing), (([{ verdict: Allow, pattern: Begins([]), from: "" }], "ls"), Nothing),
+  (([{ verdict: Allow, pattern: Exactly("git log > x"), from: "" }], "git log > x"), Yes), (([{ verdict: Allow, pattern: Exactly("git log > x"), from: "" }], "git log > x; ls"), Nothing),
+  (([{ verdict: Allow, pattern: Begins([["git"]]), from: "" }, { verdict: Deny, pattern: Begins([["git"], ["push", "pull"]]), from: "c" }], "ls; A=1 git push"), Must({ verdict: Deny, pattern: Begins([["git"], ["push", "pull"]]), from: "c" })),
+  (([{ verdict: Ask, pattern: Like("rm *"), from: "a" }, { verdict: Deny, pattern: Like("rm -rf *"), from: "d" }], "echo $(rm -rf /)"), Must({ verdict: Deny, pattern: Like("rm -rf *"), from: "d" })),
+  (([{ verdict: Allow, pattern: Exactly("rm x"), from: "" }, { verdict: Ask, pattern: Like("rm *"), from: "a" }], "rm x"), Must({ verdict: Ask, pattern: Like("rm *"), from: "a" }))
+] {
+  let found = pieces(command)
+  match strict(rs, \p. touches(p, command, found)) {
+    Some(r) => Must(r),
+    None => {
+      let yes = ofVerdict(rs, Allow)
+      if any(\r. match r.pattern { Exactly(c) => trim(c) == trim(command), _ => false }, yes) then Yes
+      else match parts(command) { Some(ps) => if all(\x. allows(yes, x), ps) then Yes else Nothing, None => Nothing }
+    }
+  }
+}
+
+pure func simply(rs: [Rule], fits: Pattern -> bool) -> Said = match strict(rs, fits) {
+  Some(r) => Must(r),
+  None => match first(ofVerdict(rs, Allow), fits) { Some(_) => Yes, None => Nothing }
+}
+
+export pure func onTool(rs: [Rule], name: string) -> Said ! {}
+tests [(([{ verdict: Allow, pattern: Tool("mcp__a__*"), from: "" }], "mcp__a__b"), Yes), (([{ verdict: Allow, pattern: Tool("mcp__a__b"), from: "" }], "mcp__a__bc"), Nothing), (([{ verdict: Allow, pattern: Like("*"), from: "" }], "mcp__a__b"), Nothing)] {
+  simply(rs, \p. match p { Tool(t) => named(t, name), _ => false })
+}
+
+export pure func onFile(rs: [Rule], path: string) -> Said ! {}
+tests [(([{ verdict: Allow, pattern: File("/a"), from: "" }], "/a"), Yes), (([{ verdict: Allow, pattern: File("/a"), from: "" }], "/a/b"), Nothing), (([{ verdict: Allow, pattern: File(""), from: "" }], ""), Nothing)] {
+  if path == "" then Nothing else simply(rs, \p. match p { File(f) => f == path, _ => false })
+}
+
+-- One way to say "always": what it would allow, in words and as rules.
+export type Offer = { shown: string, note: string, patterns: [Pattern] } deriving (Eq)
+
+export pure func shown(p: Pattern) -> string ! {}
+tests [(Begins([["git"], ["push"]]), "git push …"), (Begins([["git"], ["push", "pull"]]), "git push|pull …"), (Exactly("a b"), "a b"), (Tool("mcp__a__*"), "mcp__a__*")] {
+  match p { Exactly(c) => c, Begins(cs) => "${join(" ", map(\c. join("|", map(quoted, c)), cs))} …", Like(t) => t, File(f) => f, Tool(t) => t }
+}
+
+-- The first `n` words of a program, but never so few that they would allow running anything.
+pure func shorter(words: [string], n: int) -> Option[Pattern] {
+  let some = take(n, words)
+  if n < 1 then None else if runsAnything(some) || sneaky(words) then None else Some(Begins(map(\w. [w], some)))
+}
+
+pure func most(ps: [Part]) -> int = foldl(\n p. { let c = count(unwrapped(p.words)); if c > n then c else n }, 0, ps)
+
+pure func atMost(x: Part, n: int) -> Pattern {
+  let w = unwrapped(x.words)
+  if n > count(w) then Exactly(x.text) else match shorter(w, n) { Some(p) => p, None => if n < count(w) then atMost(x, n + 1) else Exactly(x.text) }
+}
+
+pure func offers(ps: [Part], n: int) -> [Offer] = if n < 1 then [] else {
+  let found = foldl(\acc x. { let p = atMost(x, n); if any(\q. q == p, acc) then acc else acc ++ [p] }, [], ps)
+  let one = { shown: join("  and  ", map(shown, found)), note: "", patterns: found }
+  one :: offers(ps, n - 1)
+}
+
+pure func distinct(os: [Offer]) -> [Offer] = foldl(\acc o. if any(\x. x.patterns == o.patterns, acc) then acc else acc ++ [o], [], os)
+
+-- A long command has too many: the exact one and the shortest are kept.
+pure func few(os: [Offer]) -> [Offer] = match os { exact :: more => if count(more) > 6 then exact :: drop(count(more) - 6, more) else os, [] => [] }
+
+-- From exactly this command to all that its programs can do, a word less each time. Parts of a chain that are allowed already are left out.
+-- The first offer is always the command as it stands, and the only one if it can't be told what else it runs.
+export pure func forCommand(rs: [Rule], command: string) -> [Offer] ! {}
+tests [
+  (([], "git push origin main"), [{ shown: "git push origin main", note: "exactly this", patterns: [Exactly("git push origin main")] }, { shown: "git push origin main …", note: "", patterns: [Begins([["git"], ["push"], ["origin"], ["main"]])] }, { shown: "git push origin …", note: "", patterns: [Begins([["git"], ["push"], ["origin"]])] }, { shown: "git push …", note: "", patterns: [Begins([["git"], ["push"]])] }, { shown: "git …", note: "", patterns: [Begins([["git"]])] }]),
+  (([{ verdict: Allow, pattern: Begins([["cd"]]), from: "" }], "cd a && ls"), [{ shown: "cd a && ls", note: "exactly this", patterns: [Exactly("cd a && ls")] }, { shown: "ls …", note: "", patterns: [Begins([["ls"]])] }]),
+  (([], "ls $(x)"), [{ shown: "ls $(x)", note: "exactly this", patterns: [Exactly("ls $(x)")] }]), (([], "sudo"), [{ shown: "sudo", note: "exactly this", patterns: [Exactly("sudo")] }]),
+  (([], "bash a.sh"), [{ shown: "bash a.sh", note: "exactly this", patterns: [Exactly("bash a.sh")] }, { shown: "bash a.sh …", note: "", patterns: [Begins([["bash"], ["a.sh"]])] }])
+] {
+  let exact = { shown: trim(command), note: "exactly this", patterns: [Exactly(trim(command))] }
+  match parts(command) {
+    None => [exact],
+    Some(ps) => { let left = filter(\x. not allows(ofVerdict(rs, Allow), x), ps); few(distinct(exact :: offers(left, most(left)))) }
+  }
+}
+
+export pure func forTool(name: string) -> [Offer] ! {}
+tests [("mcp__a__b", [{ shown: "mcp__a__b", note: "this tool", patterns: [Tool("mcp__a__b")] }, { shown: "mcp__a__*", note: "every tool of a", patterns: [Tool("mcp__a__*")] }]), ("show", [{ shown: "show", note: "this tool", patterns: [Tool("show")] }])] {
+  let one = { shown: name, note: "this tool", patterns: [Tool(name)] }
+  match split(name, "__") {
+    "mcp" :: server :: _ :: _ => if server == "" then [one] else [one, { shown: "mcp__${server}__*", note: "every tool of ${server}", patterns: [Tool("mcp__${server}__*")] }],
+    _ => [one]
+  }
+}
+
+pure func fields(p: Pattern) -> [{ key: string, value: Json }] = match p {
+  Exactly(c) => [kv("command", js(c))],
+  Begins(cs) => [kv("begins", ja(map(\c. ja(map(js, c)), cs)))],
+  Like(t) => [kv("like", js(t))],
+  File(f) => [kv("file", js(f))],
+  Tool(t) => [kv("tool", js(t))]
+}
+
+-- A line for a file of allowed things. `folder` is the project it is for, or "" for everywhere.
+export pure func written(folder: string, p: Pattern) -> string ! {} = encode(jo(fields(p) ++ (if folder == "" then [] else [kv("in", js(folder))])))
+
+pure func strings(j: Json) -> Option[[string]] = match asArray(j) {
+  Some(xs) => { let ss = filterMap(asString, xs); if count(ss) == count(xs) && ss != [] then Some(ss) else None },
+  None => None
+}
+
+pure func wordsOf(j: Json) -> Option[Pattern] = match asArray(j) {
+  Some(xs) => { let cs = filterMap(strings, xs); if count(cs) == count(xs) && cs != [] then Some(Begins(cs)) else None },
+  None => None
+}
+
+pure func patternOf(j: Json) -> Option[Pattern] = match (getString(j, "command"), get(j, "begins"), getString(j, "like"), getString(j, "file"), getString(j, "tool")) {
+  (Some(c), _, _, _, _) => Some(Exactly(c)),
+  (_, Some(b), _, _, _) => wordsOf(b),
+  (_, _, Some(t), _, _) => Some(Like(t)),
+  (_, _, _, Some(f), _) => Some(File(f)),
+  (_, _, _, _, Some(t)) => Some(Tool(t)),
+  _ => None
+}
+
+-- What is allowed in `folder` by a file of such lines. A line that can't be read allows nothing.
+export pure func read(text: string, folder: string, from: string) -> [Rule] ! {}
+tests [
+  (("{\"begins\":[[\"git\"]],\"in\":\"/w\"}\n{\"command\":\"ls\"}\nx\n{\"begins\":[]}\n{\"begins\":[[\"a\"],3]}\n", "/w", "f"), [{ verdict: Allow, pattern: Begins([["git"]]), from: "f" }, { verdict: Allow, pattern: Exactly("ls"), from: "f" }]),
+  (("{\"begins\":[[\"git\"]],\"in\":\"/w\"}", "/other", "f"), []), (("{\"command\":\"ls\",\"in\":3}", "/w", "f"), [])
+] {
+  filterMap(\l. match decode(l) {
+    Ok(j) => {
+      let here = match get(j, "in") { None => true, Some(JString(f)) => f == folder, Some(_) => false }
+      if here then match patternOf(j) { Some(p) => Some({ verdict: Allow, pattern: p, from: from }), None => None } else None
+    },
+    Err(_) => None
+  }, split(text, "\n"))
+}
