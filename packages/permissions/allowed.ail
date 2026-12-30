@@ -3,7 +3,7 @@ module sunholo/permissions/allowed
 -- What the person has allowed or forbidden, and whether that covers something. A forbidding rule beats one that says to ask, and that beats
 -- one that allows, wherever they come from. Pure.
 import std/json (Json, JString, asArray, asString, decode, encode, get, getString, ja, jo, js, kv)
-import std/list (all, any, drop, filter, filterMap, foldl, map, take, length as count)
+import std/list (all, any, drop, filter, filterMap, flatMap, foldl, map, take, length as count)
 import std/option (Option, Some, None, getOrElse)
 import std/result (Ok, Err)
 import std/string (endsWith, indexOf, join, length, split, startsWith, substring, trim)
@@ -108,8 +108,9 @@ tests [(([{ verdict: Allow, pattern: File("/a"), from: "" }], "/a"), Yes), (([{ 
   if path == "" then Nothing else simply(rs, \p. match p { File(f) => f == path, _ => false })
 }
 
--- One way to say "always": what it would allow, in words and as rules.
-export type Offer = { shown: string, note: string, patterns: [Pattern] } deriving (Eq)
+-- One way to say "always": what it would allow, in words and as rules. In a chain of commands, `group` is the program it is for, and the
+-- person can pick one offer for each of them. Those with "" are for the whole.
+export type Offer = { group: string, shown: string, note: string, patterns: [Pattern] } deriving (Eq)
 
 export pure func shown(p: Pattern) -> string ! {}
 tests [(Begins([["git"], ["push"]]), "git push …"), (Begins([["git"], ["push", "pull"]]), "git push|pull …"), (Exactly("a b"), "a b"), (Tool("mcp__a__*"), "mcp__a__*")] {
@@ -131,7 +132,7 @@ pure func atMost(x: Part, n: int) -> Pattern {
 
 pure func offers(ps: [Part], n: int) -> [Offer] = if n < 1 then [] else {
   let found = foldl(\acc x. { let p = atMost(x, n); if any(\q. q == p, acc) then acc else acc ++ [p] }, [], ps)
-  let one = { shown: join("  and  ", map(shown, found)), note: "", patterns: found }
+  let one = { group: "", shown: join(" and ", map(shown, found)), note: "", patterns: found }
   one :: offers(ps, n - 1)
 }
 
@@ -140,27 +141,41 @@ pure func distinct(os: [Offer]) -> [Offer] = foldl(\acc o. if any(\x. x.patterns
 -- A long command has too many: the exact one and the shortest are kept.
 pure func few(os: [Offer]) -> [Offer] = match os { exact :: more => if count(more) > 6 then exact :: drop(count(more) - 6, more) else os, [] => [] }
 
--- From exactly this command to all that its programs can do, a word less each time. Parts of a chain that are allowed already are left out.
+pure func program(x: Part) -> string = match unwrapped(x.words) { w :: _ => w, [] => "" }
+
+-- As it is written, with two words, and with one.
+pure func forProgram(name: string, ps: [Part]) -> [Offer] {
+  let some = \n. take(1, offers(ps, n))
+  map(\o. { o | group: name }, distinct(some(most(ps) + 1) ++ some(2) ++ some(1)))
+}
+
+-- From exactly this command to all that its programs can do, a word less each time. For a chain there are
+-- offers for each of its programs, without those that are allowed already.
 -- The first offer is always the command as it stands, and the only one if it can't be told what else it runs.
 export pure func forCommand(rs: [Rule], command: string) -> [Offer] ! {}
 tests [
-  (([], "git push origin main"), [{ shown: "git push origin main", note: "exactly this", patterns: [Exactly("git push origin main")] }, { shown: "git push origin main …", note: "", patterns: [Begins([["git"], ["push"], ["origin"], ["main"]])] }, { shown: "git push origin …", note: "", patterns: [Begins([["git"], ["push"], ["origin"]])] }, { shown: "git push …", note: "", patterns: [Begins([["git"], ["push"]])] }, { shown: "git …", note: "", patterns: [Begins([["git"]])] }]),
-  (([{ verdict: Allow, pattern: Begins([["cd"]]), from: "" }], "cd a && ls"), [{ shown: "cd a && ls", note: "exactly this", patterns: [Exactly("cd a && ls")] }, { shown: "ls …", note: "", patterns: [Begins([["ls"]])] }]),
-  (([], "ls $(x)"), [{ shown: "ls $(x)", note: "exactly this", patterns: [Exactly("ls $(x)")] }]), (([], "sudo"), [{ shown: "sudo", note: "exactly this", patterns: [Exactly("sudo")] }]),
-  (([], "bash a.sh"), [{ shown: "bash a.sh", note: "exactly this", patterns: [Exactly("bash a.sh")] }, { shown: "bash a.sh …", note: "", patterns: [Begins([["bash"], ["a.sh"]])] }])
+  (([], "git push origin main"), [{ group: "", shown: "git push origin main", note: "exactly this", patterns: [Exactly("git push origin main")] }, { group: "", shown: "git push origin main …", note: "", patterns: [Begins([["git"], ["push"], ["origin"], ["main"]])] }, { group: "", shown: "git push origin …", note: "", patterns: [Begins([["git"], ["push"], ["origin"]])] }, { group: "", shown: "git push …", note: "", patterns: [Begins([["git"], ["push"]])] }, { group: "", shown: "git …", note: "", patterns: [Begins([["git"]])] }]),
+  (([{ verdict: Allow, pattern: Begins([["cd"]]), from: "" }], "cd a && ls"), [{ group: "", shown: "cd a && ls", note: "exactly this", patterns: [Exactly("cd a && ls")] }, { group: "ls", shown: "ls", note: "", patterns: [Exactly("ls")] }, { group: "ls", shown: "ls …", note: "", patterns: [Begins([["ls"]])] }]),
+  (([], "git a b; git c | bash -x"), [{ group: "", shown: "git a b; git c | bash -x", note: "exactly this", patterns: [Exactly("git a b; git c | bash -x")] }, { group: "git", shown: "git a b and git c", note: "", patterns: [Exactly("git a b"), Exactly("git c")] }, { group: "git", shown: "git a … and git c …", note: "", patterns: [Begins([["git"], ["a"]]), Begins([["git"], ["c"]])] }, { group: "git", shown: "git …", note: "", patterns: [Begins([["git"]])] }, { group: "bash", shown: "bash -x", note: "", patterns: [Exactly("bash -x")] }]),
+  (([], "ls $(x)"), [{ group: "", shown: "ls $(x)", note: "exactly this", patterns: [Exactly("ls $(x)")] }]), (([], "sudo"), [{ group: "", shown: "sudo", note: "exactly this", patterns: [Exactly("sudo")] }]),
+  (([], "bash a.sh"), [{ group: "", shown: "bash a.sh", note: "exactly this", patterns: [Exactly("bash a.sh")] }, { group: "", shown: "bash a.sh …", note: "", patterns: [Begins([["bash"], ["a.sh"]])] }])
 ] {
-  let exact = { shown: trim(command), note: "exactly this", patterns: [Exactly(trim(command))] }
+  let exact = { group: "", shown: trim(command), note: "exactly this", patterns: [Exactly(trim(command))] }
   match parts(command) {
     None => [exact],
-    Some(ps) => { let left = filter(\x. not allows(ofVerdict(rs, Allow), x), ps); few(distinct(exact :: offers(left, most(left)))) }
+    Some(ps) => {
+      let left = filter(\x. not allows(ofVerdict(rs, Allow), x), ps)
+      let names = foldl(\acc x. { let n = program(x); if has(n, acc) then acc else acc ++ [n] }, [], left)
+      if count(ps) == 1 then few(distinct(exact :: offers(left, most(left)))) else exact :: flatMap(\n. forProgram(n, filter(\x. program(x) == n, left)), take(8, names))
+    }
   }
 }
 
 export pure func forTool(name: string) -> [Offer] ! {}
-tests [("mcp__a__b", [{ shown: "mcp__a__b", note: "this tool", patterns: [Tool("mcp__a__b")] }, { shown: "mcp__a__*", note: "every tool of a", patterns: [Tool("mcp__a__*")] }]), ("show", [{ shown: "show", note: "this tool", patterns: [Tool("show")] }])] {
-  let one = { shown: name, note: "this tool", patterns: [Tool(name)] }
+tests [("mcp__a__b", [{ group: "", shown: "mcp__a__b", note: "this tool", patterns: [Tool("mcp__a__b")] }, { group: "", shown: "mcp__a__*", note: "every tool of a", patterns: [Tool("mcp__a__*")] }]), ("show", [{ group: "", shown: "show", note: "this tool", patterns: [Tool("show")] }])] {
+  let one = { group: "", shown: name, note: "this tool", patterns: [Tool(name)] }
   match split(name, "__") {
-    "mcp" :: server :: _ :: _ => if server == "" then [one] else [one, { shown: "mcp__${server}__*", note: "every tool of ${server}", patterns: [Tool("mcp__${server}__*")] }],
+    "mcp" :: server :: _ :: _ => if server == "" then [one] else [one, { group: "", shown: "mcp__${server}__*", note: "every tool of ${server}", patterns: [Tool("mcp__${server}__*")] }],
     _ => [one]
   }
 }
