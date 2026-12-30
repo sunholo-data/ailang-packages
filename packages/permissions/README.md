@@ -8,4 +8,7 @@ limits by itself goes ahead without a question: files in the project's folder, a
 ailang install sunholo/permissions
 ```
 
+"Always" can mean exactly this command or all that begin with `git push`, for this session, this project or everywhere. A chain of commands goes ahead
+only if each one is allowed. The person's rules for Claude Code and Codex can count too; their files are only read.
+
 It asks; it doesn't confine. A command that the person allows can do whatever their account can.

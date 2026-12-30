@@ -5,6 +5,7 @@ import std/clock (now)
 import std/env (getEnvOr)
 import std/fs (fileExists, writeFile)
 import std/io (exit)
+import std/list (length)
 import std/result (isOk)
 import std/string (trim)
 import pkg/sunholo/harness_test/check as Check
@@ -12,7 +13,9 @@ import pkg/sunholo/harness_test/check (all, isTrue, same)
 import pkg/sunholo/harness_test/program (sh)
 import pkg/sunholo/permissions/place (real)
 import pkg/sunholo/permissions/relay (reply, wait)
-import pkg/sunholo/permissions/rule (Always, No, Once)
+import pkg/sunholo/permissions/rule (Always, No, Once, Project)
+import pkg/sunholo/permissions/allowed (onCommand, Yes, Nothing, Must)
+import pkg/sunholo/permissions/others (others)
 
 func home(d: string) -> string ! {Env, Process} = trim(sh(d, "mkdir -p w/sub out && cd w && pwd -P", []).out)
 
@@ -33,9 +36,27 @@ func outside(d: string) -> string ! {Env, FS, Process, Clock} {
 
 func answered(d: string) -> string ! {Env, FS, Process, Clock} {
   let _ = home(d)
-  let _ = sh(d, "(sleep 0.4; printf '{\"answer\":\"always\"}' > q2.new; mv q2.new q2.answer) >/dev/null 2>&1 &", [])
+  let _ = sh(d, "(sleep 0.4; printf '{\"answer\":\"always\",\"offer\":1,\"for\":\"project\"}' > q2.new; mv q2.new q2.answer) >/dev/null 2>&1 &", [])
   let said = reply(d, "q1", No("not \"now\""))
-  all([isTrue("it was written", isOk(said)), same("the reason", show(wait(d, "q1", 1000)), show(No("not \"now\""))), isTrue("read once", not fileExists("${d}/q1.answer")), same("another program", show(wait(d, "q2", 5000)), show(Always))])
+  all([isTrue("it was written", isOk(said)), same("the reason", show(wait(d, "q1", 1000)), show(No("not \"now\""))), isTrue("read once", not fileExists("${d}/q1.answer")), same("another program", show(wait(d, "q2", 5000)), show(Always(1, Project)))])
+}
+
+func fromOthers(d: string) -> string ! {Env, FS, Process, Clock} {
+  let w = home(d)
+  let _ = sh(d, "mkdir -p h/.claude h/.codex/rules w/.claude w/.codex/rules", [])
+  writeFile("${d}/h/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash(ls:*)\"],\"deny\":[\"Read(x)\"]}}")
+  writeFile("${d}/h/.codex/rules/a.rules", "prefix_rule(pattern=[\"ls\", \"-R\"], decision=\"forbidden\")")
+  writeFile("${d}/h/.codex/rules/b.rules", "nonsense")
+  writeFile("${w}/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash(cp:*)\"]}}")
+  writeFile("${w}/.codex/rules/c.rules", "prefix_rule(pattern=[\"mv\"])")
+  let first = others("${d}/h", w, true)
+  let says = \f c. match onCommand(f.rules, c) { Yes => "yes", Nothing => "nothing", Must(r) => r.from }
+  writeFile("${d}/h/.claude.json", "{\"projects\":{\"${w}\":{\"hasTrustDialogAccepted\":true}}}")
+  let trusted = others("${d}/h", w, true)
+  let model = others("${d}/h", w, false)
+  let nobody = others("${d}/none", "${d}/none", true)
+  all([same("the person's", says(first, "ls -l"), "yes"), same("forbidden", says(first, "ls -R"), "~/.codex/rules/a.rules"), same("a project's before trust", says(first, "cp a b"), "nothing"), same("a project's for Codex", says(trusted, "mv a b"), "nothing"),
+    same("a project's", says(trusted, "cp a b"), "yes"), same("one the model can write", says(model, "cp a b"), "nothing"), same("not read", show(length(first.unread)), "1"), same("not used", show(length(first.unused)), "1"), same("no files", show(length(nobody.rules)), "0")])
 }
 
 func silent(d: string) -> string ! {Env, FS, Process, Clock} {
@@ -50,5 +71,6 @@ export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.ma
   ("a path inside stays inside", plain),
   ("a link or .. can't hide where a path leads", outside),
   ("an answer from another program", answered),
+  ("rules for Claude Code and Codex", fromOthers),
   ("silence is a no", silent)
 ], 4, 60))
