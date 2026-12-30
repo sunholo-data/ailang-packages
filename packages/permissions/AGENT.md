@@ -1,5 +1,26 @@
 # sunholo/permissions
 
+## In a terminal
+
+Say what each call does, and `terminal` does the rest. [`harness_starter`](../harness-starter) uses it like this:
+
+```ailang
+import pkg/sunholo/permissions/rule (Deed, Free, Changes, Runs, ofServer)
+import pkg/sunholo/permissions/terminal (asker, refused, heard, Parent)
+
+let (a, unread) = asker(home, "${home}/.tidy", cwd, true)      -- once; print `unread`, rules it could not read
+let mine = { a | dir: "${sessionFile}.asks" }                  -- before the first call
+match refused(mine, Runs(command), "") { "" => run(), error => error }
+```
+
+- The third argument of `refused` is shown under the question: the new text of a file, say.
+- Nobody at the terminal means no. With `false` for `asking` there are no questions, and only what the person's rules for Claude Code and Codex forbid is stopped.
+- What is allowed for longer is in `~/.tidy/allowed`. The model can't change that folder, `.git`, `.claude` or `.codex` without a question.
+- **Helpers** that are processes of their own: give each `{ a | dir: theSameDir, who: Parent }`. It prints its question as a line; pass each line it prints to
+  `heard(mine, name, line)`, which asks and is true if the line was a question.
+
+## In a screen of your own
+
 Before each tool call, work out the deed and ask if there is a question:
 
 ```ailang

@@ -1,7 +1,7 @@
 module sunholo/harness_starter/main
 
 -- A small coding agent to copy and change. It asks a model, runs the tools the model calls, and goes
--- on until there are none. The model may run any command: use it where you accept that.
+-- on until there are none. It asks you before a command runs or a file outside the project changes.
 import std/ai (Message, ToolCall, ToolSchema)
 import std/bytes (fromString, toString)
 import std/clock (now)
@@ -15,7 +15,7 @@ import std/process (exec)
 import std/result (Result, Ok, Err)
 import std/sharedmem as Memory
 import std/string (join, split, trim, length, substring, startsWith, stringToInt)
-import pkg/sunholo/coding_tools/calls (Action, Read, Write, Edit, EditLines, decodeAction, schemas)
+import pkg/sunholo/coding_tools/calls (Action, Read, Write, Edit, EditLines, Bash, change, decodeAction, schemas)
 import pkg/sunholo/coding_tools/check (noCheck)
 import pkg/sunholo/coding_tools/run (buildNames, run)
 import pkg/sunholo/coding_tools/text (clip)
@@ -46,6 +46,9 @@ import pkg/sunholo/mcp_servers/config (Server, ailang)
 import pkg/sunholo/mcp_servers/offer as Offer (Found)
 import pkg/sunholo/mcp_servers/pool as Mcp (read)
 import pkg/sunholo/mcp_servers/signin (signIn, signOut)
+import pkg/sunholo/permissions/place (real)
+import pkg/sunholo/permissions/rule (Deed, Free, Changes, Runs, ofServer)
+import pkg/sunholo/permissions/terminal (Asker, Parent, asker, heard, refused)
 import pkg/sunholo/skills/file as Skills (Skill, catalog)
 import pkg/sunholo/skills/folder as SkillFolder (asked, find)
 import pkg/sunholo/subagents/pool (runAll)
@@ -58,7 +61,7 @@ import pkg/sunholo/undo/journal (Report, news as undoNews, rows as undoRows)
 import pkg/sunholo/undo/store as Undo (Place, backTo, copyTo, depth, saving, undo, redo)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found], search: Option[Search] }
+type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found], search: Option[Search], asker: Asker }
 type Chat = { log: [Entry], native: [Native], saved: int, exts: [Extension] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
@@ -165,7 +168,7 @@ pure func marker() -> string = "--- answer ---"
 func help(s: Setup, arguments: string) -> string ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match parse(arguments, rules()) {
   Err(e) => "error: ${e}",
   Ok(ts) => {
-    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--undo", s.undo.dir, "--helper", brief(t)], env: InheritAll }, ts), 4, \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
+    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--undo", s.undo.dir] ++ (if s.asker.asking then ["--asks", s.asker.dir] else ["--no-ask"]) ++ ["--helper", brief(t)], env: InheritAll }, ts), 4, \name line. if heard(s.asker, name, line) then () else if line == marker() then println(dim("  ${plain(name)} is done")) else ())
     report(map(\e. { name: e.name, failed: e.code != 0, answer: join("\n", drop(1, dropWhile(\l. l != marker(), e.lines))) }, done))
   }
 }
@@ -182,11 +185,23 @@ func show1(t: string) -> () ! {IO, SharedMem} {
   forEachE(println, drop(listLength(settled(standard(), before, columns())), settled(standard(), now, columns())))
 }
 
+-- ---- Permissions: what the person is asked about ----
+
+-- What a call does. Tools the model wrote itself are held to the effects they declare, and a helper asks for itself.
+func deed(s: Setup, exts: [Extension], c: ToolCall) -> Deed ! {Process} = match findTool(exts, c.name) {
+  Some(_) => Free,
+  None => if startsWith(c.name, "mcp__") then ofServer(c.name, c.arguments) else match decodeAction(c.name, c.arguments) {
+    Bash(command, _) => Runs(command),
+    a => match fileOf(a) { "" => Free, f => Changes(real(s.asker.cwd, f)) }
+  }
+}
+
 func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   println("${paint("36", "*")} ${c.name} ${dim(plain(substring(c.arguments, 0, if length(c.arguments) < 70 then length(c.arguments) else 70)))}")
   let chat = save(s, chat0)
-  let no = refusal(s.host, chat.exts, c.name, c.arguments)
-  let out = if no != "" then "error: ${no}" else rewrite(s.host, chat.exts, c.name, c.arguments, perform(s, chat, c))
+  let hook = refusal(s.host, chat.exts, c.name, c.arguments)
+  let no = if hook != "" then "error: ${hook}" else refused(s.asker, deed(s, chat.exts, c), change(decodeAction(c.name, c.arguments)))
+  let out = if no != "" then no else rewrite(s.host, chat.exts, c.name, c.arguments, perform(s, chat, c))
   forEachE(\r. println(dim("  ${r}")), firstRows(trim(out), 1, 4, columns() - 2))
   let (chat2, news) = renew(s, chat)
   say(chat2, Said(toolResult(c.id, join("\n", clip(out, 20000) :: news))))
@@ -354,12 +369,15 @@ func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Env, Process, Stream, SharedMem
   }
 }
 
-type Options = { said: string, undo: string, resume: bool, helper: bool, list: bool, words: [string] }
+type Options = { said: string, undo: string, ask: bool, asks: string, resume: bool, helper: bool, list: bool, words: [string] }
 
 pure func options(words: [string], o: Options) -> Options = match words {
   "-m" :: m :: rest => options(rest, { o | said: m }),
   "--resume" :: rest => options(rest, { o | resume: true }),
   "--undo" :: dir :: rest => options(rest, { o | undo: dir }),
+  "--no-ask" :: rest => options(rest, { o | ask: false }),
+  -- For a helper: where its questions are answered.
+  "--asks" :: dir :: rest => options(rest, { o | asks: dir }),
   "--helper" :: rest => { o | helper: true, words: rest },
   "--models" :: _ => { o | list: true },
   _ => { o | words: words }
@@ -376,7 +394,7 @@ func choose(h: Harness, said: string, old: Option[Session]) -> Result[Choice, st
   None => usual(h)
 }
 
-func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} = match keyFor(h, c.model) {
+func setup(h: Harness, c: Choice, a: Asker) -> Result[Setup, string] ! {FS, Env, Process} = match keyFor(h, c.model) {
   Err(e) => Err(e),
   -- Which service searches the web, or "off". Without it, the first one that has a key.
   Ok(key) => match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => if stringToInt(getEnvOr("HARNESS_CONTEXT", "1")) == None || startsWith(getEnvOr("HARNESS_CONTEXT", "1"), "-") then Err("HARNESS_CONTEXT must be a number of tokens") else Ok({
@@ -388,6 +406,7 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
     },
     key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "", asks: false,
     mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "", apps: false }, servers: [], found: [], search: search,
+    asker: a,
     host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", keep: kept(getEnvOr("HARNESS_KEEP", "")), hooks: [onCall(), onResult()] },
     undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },
     -- Your own first, so a project can't put another in place of one of them.
@@ -397,12 +416,13 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
 
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net, Rand} {
   let h = models(getEnvOr("HOME", "."))
-  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), undo: "", resume: false, helper: false, list: false, words: [] })
+  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), undo: "", ask: true, asks: "", resume: false, helper: false, list: false, words: [] })
+  let (permits, unread) = asker(getEnvOr("HOME", "."), h.dir, getEnvOr("PWD", ""), o.ask)
   if o.list then forEachE(println, rows(available(h), "")) else match previous(o.resume) {
     Err(e) => stop(e),
     Ok(old) => match choose(h, o.said, old) {
       Err(e) => stop(e),
-      Ok(c) => match setup(h, c) { Err(e) => stop(e), Ok(s) => {
+      Ok(c) => match setup(h, c, permits) { Err(e) => stop(e), Ok(s) => {
         -- A project's own .mcp.json could start any program, so only yours is read.
         let (servers, wrong) = Mcp.read(["${h.dir}/mcp.json"])
         let (found, bad) = Mcp.find(s.mcp, servers)
@@ -410,6 +430,7 @@ export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net,
         let more = Mcp.extra(["${h.dir}/mcp.json"], [ailang()])
         let (docs, _) = Mcp.find(s.mcp, more)
         forEachE(\w. println(plain(w)), wrong ++ bad)
+        if o.helper then () else forEachE(\w. println(plain(w)), unread)
         begin({ s | servers: servers ++ more, found: found ++ docs }, o, old, c)
         Mcp.stop(s.mcp, servers ++ more)
       } }
@@ -421,11 +442,11 @@ func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, 
   let asked = join(" ", o.words)
   if o.helper then {
     let (chat, _) = renew(s0, fresh(s0))
-    println("${marker()}\n${lastWords(answer({ s0 | command: "", undo: { s0.undo | dir: o.undo } }, say(chat, Said(message("user", asked))), 50))}")
+    println("${marker()}\n${lastWords(answer({ s0 | command: "", undo: { s0.undo | dir: o.undo }, asker: { s0.asker | dir: o.asks, who: Parent } }, say(chat, Said(message("user", asked))), 50))}")
   } else match open(s0, old, c) {
     Err(e) => stop(e),
     Ok((chat0, path)) => {
-      let s = { s0 | session: path, undo: { s0.undo | dir: "${path}.undo" } }
+      let s = { s0 | session: path, undo: { s0.undo | dir: "${path}.undo" }, asker: { s0.asker | dir: "${path}.asks" } }
       let (chat, _) = renew(s, chat0)
       if o.words == [] then { showQuestions(unanswered(chat)); talk({ s | asks: true }, chat) } else { let _ = respond(s, chat, asked); () }
     }
