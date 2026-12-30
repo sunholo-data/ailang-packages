@@ -13,7 +13,7 @@ let rules = { inside: real("/", cwd), guarded: [real("/", harnessHome), real(cwd
 match question(rules, Changes(real(cwd, path))) {
   Go => run(),
   Refuse(why) => "error: ${why}",
-  Put(q) => match ask(q) { Once => run(), Always(n, span) => { keep(q.offers, n, span); run() }, No(why) => refusal(why) }
+  Put(q) => match ask(q) { Once => run(), Always(ns, span) => { keep(q.offers, ns, span); run() }, No(why) => refusal(why) }
 }
 ```
 
@@ -22,7 +22,8 @@ match question(rules, Changes(real(cwd, path))) {
 - **Always pass the path through `real`.** It follows links and `..`. It gives "" when it can't tell, and that is asked about.
 - **Guard the harness's own folder and `.git`.** Extensions, settings and hooks in there run as code later.
 - **Show `q.what` whole**, cleaned for the terminal. It holds the model's text, so a cut-off command could hide its end.
-- **Show the offer that is chosen.** `q.offers` go from exactly this to a word less each time; `shown` is for the person. There are none where a rule
+- **Show the offer that is chosen.** `q.offers` go from exactly this to a word less each time; `shown` is for the person. For a chain, the first is
+  the whole of it, and then come those of each program, by `group`; let the person pick one of each, or none. `Always` has the numbers of all that were picked. There are none where a rule
   says to ask each time. Keep each of its `patterns` as a line, `written(folder, pattern)`, with the project's folder or "" for everywhere.
 - **Keep those files outside the project**, and guard them and `.claude`, `.codex`, `~/.claude`, `~/.claude.json` and `~/.codex`. Otherwise the model could allow itself things.
 - `others(home, root, own)` returns `unread` too: tell the person, since what such a file forbids is missed. Pass false for `own` if the model can change
