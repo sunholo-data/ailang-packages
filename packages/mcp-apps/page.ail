@@ -1,0 +1,153 @@
+module sunholo/mcp_apps/page
+
+-- The two pages around an app, and the server that gives them out. Pure.
+-- The scripts use no double quotes and no backslashes, so that they can be read here as they are.
+
+-- Run by `ailang serve-api` in a process of its own. It knows only the files in its folder.
+export pure func routes() -> string = "module app_routes
+import std/clock (sleep)
+import std/env (getEnvOr)
+import std/fs (fileExists, readFile, removeFile)
+import std/io (println)
+import std/json (Json, decode, encode, getString, jo, js, kv)
+import std/option (Some)
+import std/result (Ok)
+
+type Request = { body: string, headers: Json, method: string, path: string, query: Json }
+type Answer = { _body: string, _status: int, _headers: Json }
+
+func file(name: string) -> string ! {FS, Env} = readFile(\"\${getEnvOr(\"MCP_APP\", \"\")}/\${name}\")
+
+pure func answer(status: int, kind: string, policy: string, body: string) -> Answer = { _body: body, _status: status, _headers: jo([kv(\"Content-Type\", js(kind)), kv(\"Content-Security-Policy\", js(policy)), kv(\"Referrer-Policy\", js(\"no-referrer\")), kv(\"X-Content-Type-Options\", js(\"nosniff\")), kv(\"Cache-Control\", js(\"no-store\"))]) }
+
+pure func no() -> Answer = answer(404, \"text/plain; charset=utf-8\", \"default-src 'none'\", \"There is nothing here. The app may have been closed.\")
+
+func has(r: Request, key: string) -> bool ! {FS, Env} = getString(r.query, \"k\") == Some(file(key))
+
+@raw
+@route(\"GET\", \"/up\")
+export func up(request: Request) -> Answer ! {FS, Env} = if has(request, \"page-key\") then answer(200, \"text/plain\", \"default-src 'none'\", \"yes\") else no()
+
+@raw
+@route(\"GET\", \"/\")
+export func page(request: Request) -> Answer ! {FS, Env} = if not has(request, \"page-key\") then no() else answer(200, \"text/html; charset=utf-8\", file(\"page-policy\"), file(\"page\"))
+
+@raw
+@route(\"GET\", \"/frame\")
+export func frame(request: Request) -> Answer ! {FS, Env} = if has(request, \"frame-key\") then answer(200, \"text/html; charset=utf-8\", file(\"policy\"), file(\"frame\")) else no()
+
+@raw
+@route(\"GET\", \"/facts\")
+export func facts(request: Request) -> Answer ! {FS, Env} = if has(request, \"page-key\") then answer(200, \"application/json\", \"default-src 'none'\", file(\"facts\")) else no()
+
+func wait(path: string, left: int) -> string ! {FS, Clock} = if fileExists(path) then {
+  let t = readFile(path)
+  removeFile(path)
+  t
+} else if left <= 0 then \"{\\\"error\\\":{\\\"code\\\":-32000,\\\"message\\\":\\\"no answer came\\\"}}\" else {
+  sleep(40)
+  wait(path, left - 1)
+}
+
+@raw
+@route(\"POST\", \"/ask\")
+export func ask(request: Request) -> Answer ! {IO, FS, Env, Clock} = if not has(request, \"page-key\") then no() else match (getString(request.query, \"id\"), decode(request.body)) {
+  (Some(id), Ok(m)) => {
+    println(encode(jo([kv(\"for\", js(id)), kv(\"ask\", m)])))
+    answer(200, \"application/json\", \"default-src 'none'\", wait(\"\${getEnvOr(\"MCP_APP\", \"\")}/answer-\${id}\", 15000))
+  },
+  _ => no()
+}
+"
+
+-- The frame on the other origin. It writes the app's page into a frame of its own, and passes messages on between the two.
+export pure func frame(origin: string) -> string = "<!doctype html><meta charset=\"utf-8\"><style>html,body{margin:0;height:100%;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style><body><script>
+const host = '${origin}', own = location.origin;
+const inner = document.createElement('iframe');
+inner.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+document.body.appendChild(inner);
+addEventListener('message', function (e) {
+  if (e.source === window.parent && e.origin === host) {
+    if (e.data && e.data.method === 'ui/notifications/sandbox-resource-ready') {
+      const d = inner.contentDocument; d.open(); d.write(e.data.params.html); d.close();
+    } else inner.contentWindow.postMessage(e.data, own);
+  } else if (e.source === inner.contentWindow && e.origin === own) {
+    if (!(e.data && typeof e.data.method === 'string' && e.data.method.startsWith('ui/notifications/sandbox-'))) window.parent.postMessage(e.data, host);
+  }
+});
+window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/sandbox-proxy-ready', params: {} }, host);
+</script>"
+
+-- The page around the app: a line that says where it comes from, and the other end of its messages.
+export pure func around() -> string = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>App</title><style>
+:root{color-scheme:light dark;--line:#d5d0c4;--back:#f6f3ec;--text:#2a2722;--dim:#6b655a}
+@media (prefers-color-scheme:dark){:root{--line:#3a352c;--back:#1b1813;--text:#efe9dc;--dim:#a49c8c}}
+html,body{margin:0;height:100%}body{display:flex;flex-direction:column;background:var(--back);color:var(--text);font:14px/1.4 system-ui,sans-serif}
+header,#ask{display:flex;gap:.6em;align-items:baseline;padding:.5em .9em;border-bottom:1px solid var(--line);flex-wrap:wrap}
+#ask[hidden]{display:none}#from,#told{color:var(--dim)}#where{overflow-wrap:anywhere}#told{margin-left:auto}
+button{font:inherit;padding:.15em .8em}iframe{flex:1;border:0;width:100%;background:transparent}
+</style><body><header><strong id=\"name\"></strong><span id=\"from\"></span><span id=\"told\" role=\"status\"></span></header>
+<div id=\"ask\" hidden><span>Open this address?</span><code id=\"where\"></code><button id=\"yes\">Open</button><button id=\"no\">Don't</button></div>
+<script>
+const $ = function (id) { return document.getElementById(id); };
+const key = new URLSearchParams(location.search).get('k');
+const tell = function (text) { $('told').textContent = text; };
+let count = 0;
+fetch('/facts?k=' + key).then(function (r) { return r.json(); }).then(function (f) {
+  const title = f.tool.title || f.tool.name;
+  document.title = title; $('name').textContent = title;
+  $('from').textContent = 'a page from the MCP server ' + f.server;
+  if (f.refused.length) tell('Not let through: ' + f.refused.join(', '));
+  const frame = document.createElement('iframe'), origin = new URL(f.frame).origin;
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+  frame.title = title; frame.src = f.frame;
+  const send = function (m) { frame.contentWindow.postMessage(Object.assign({ jsonrpc: '2.0' }, m), origin); };
+  const dark = matchMedia('(prefers-color-scheme: dark)');
+  const theme = function () { return dark.matches ? 'dark' : 'light'; };
+  const size = function () { return { width: frame.clientWidth, height: frame.clientHeight }; };
+  const later = function (m) { return new Promise(function (done, fail) {
+    const url = String(m.params && m.params.url);
+    if (!/^https?:[/][/]/i.test(url)) return fail('only web addresses can be opened');
+    if (!$('ask').hidden) return fail('another address is waiting');
+    $('where').textContent = url; $('ask').hidden = false;
+    const end = function () { $('ask').hidden = true; };
+    $('yes').onclick = function () { end(); window.open(url, '_blank', 'noopener,noreferrer'); done({}); };
+    $('no').onclick = function () { end(); fail('the person said no'); };
+  }); };
+  const relay = function (m) {
+    count += 1;
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), function (b) { return b.toString(16).padStart(2, '0'); }).join('') + count;
+    return fetch('/ask?k=' + key + '&id=' + id, { method: 'POST', body: JSON.stringify({ method: m.method, params: m.params || {} }) })
+      .then(function (r) { return r.json(); }, function () { tell('Closed. Ask for it again to go on.'); throw 'the app was closed'; })
+      .then(function (a) { if (a.error) throw a.error.message; return a.result; });
+  };
+  const answers = {
+    'ui/initialize': function () { return { protocolVersion: '2026-01-26', hostInfo: { name: f.client, version: '1' },
+      hostCapabilities: { openLinks: {}, serverTools: {}, serverResources: {}, logging: {}, message: { text: {} }, updateModelContext: { text: {}, structuredContent: {} }, sandbox: { permissions: {}, csp: f.csp } },
+      hostContext: { toolInfo: { tool: f.tool }, theme: theme(), displayMode: 'fullscreen', availableDisplayModes: ['fullscreen'], containerDimensions: size(), locale: navigator.language, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, userAgent: f.client, platform: 'web' } }; },
+    'ping': function () { return {}; },
+    'ui/open-link': later,
+    'ui/request-display-mode': function () { return { mode: 'fullscreen' }; },
+    'ui/message': function (m) { return relay(m).then(function (r) { tell('Sent to ' + f.client + '. Press Enter there to use it.'); return r; }); },
+    'ui/update-model-context': relay, 'tools/call': relay, 'resources/read': relay
+  };
+  addEventListener('message', function (e) {
+    const m = e.data;
+    if (e.source !== frame.contentWindow || e.origin !== origin || !m || m.jsonrpc !== '2.0' || typeof m.method !== 'string') return;
+    if (m.method === 'ui/notifications/sandbox-proxy-ready') return send({ method: 'ui/notifications/sandbox-resource-ready', params: { html: f.html } });
+    if (m.method === 'ui/notifications/initialized') {
+      send({ method: 'ui/notifications/tool-input', params: { arguments: f.arguments } });
+      return send({ method: 'ui/notifications/tool-result', params: f.result });
+    }
+    if (m.id === undefined) return;
+    const known = Object.prototype.hasOwnProperty.call(answers, m.method);
+    if (!known) return send({ id: m.id, error: { code: -32601, message: 'this host does not know ' + m.method } });
+    Promise.resolve().then(function () { return answers[m.method](m); }).then(
+      function (r) { send({ id: m.id, result: r }); },
+      function (why) { send({ id: m.id, error: { code: -32000, message: String(why) } }); });
+  });
+  document.body.appendChild(frame);
+  const changed = function () { send({ method: 'ui/notifications/host-context-changed', params: { theme: theme(), containerDimensions: size() } }); };
+  dark.addEventListener('change', changed); addEventListener('resize', changed);
+}).catch(function () { tell('This app is closed.'); });
+</script></html>"
