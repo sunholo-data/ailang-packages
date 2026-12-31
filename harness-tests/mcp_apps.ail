@@ -1,0 +1,135 @@
+module sunholo/harness_tests/mcp_apps
+
+-- An app shown for real, and asked for as a browser would. What it can and can't do in Chrome is in packages/mcp-apps/run_test.py.
+import std/clock (now)
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (Json, decode, encode, getOr, getString, getStringArrayOrEmpty, ja, jo, js, kv)
+import std/list (filterMap, map, mapE)
+import std/option (None, Some, getOrElse)
+import std/result (Err, Ok)
+import std/string (contains, find, length, lines, split, substring, toLower, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (sh, until)
+
+pure func uri() -> string = "ui://demo/page.html"
+
+pure func texts(ts: [string]) -> Json = ja(map(js, ts))
+
+pure func facts(connect: [string]) -> Json {
+  let meta = jo([kv("ui", jo([kv("csp", jo([kv("connectDomains", texts(connect))]))]))])
+  let page = jo([kv("uri", js(uri())), kv("mimeType", js("text/html;profile=mcp-app")), kv("text", js("<!doctype html><h1>Clock</h1>")), kv("_meta", meta)])
+  jo([kv("uri", js(uri())), kv("tool", jo([kv("name", js("clock")), kv("inputSchema", jo([kv("type", js("object"))]))])), kv("arguments", jo([])), kv("result", jo([kv("content", ja([]))])),
+    kv("mayCall", texts(["clock", "fails"])), kv("read", jo([kv("contents", ja([page]))]))])
+}
+
+-- `run` is the harness's process and `owner` the one it belongs to. `base` is the address, and `key` its secret.
+type Shown = { d: string, run: string, owner: string, base: string, key: string }
+
+func events(d: string) -> [Json] ! {FS} = if fileExists("${d}/out") then filterMap(\l. match decode(l) { Ok(j) => Some(j), Err(_) => None }, lines(readFile("${d}/out"))) else []
+
+func said(d: string, key: string) -> [string] ! {FS} = filterMap(\j. getString(j, key), events(d))
+
+-- `ailang` is the one that the package starts.
+func show1(d: string, ailang: string, what: Json) -> Shown ! {Clock, Env, FS, Process} {
+  mkdirAll("${d}/apps")
+  writeFile("${d}/facts.json", encode(what))
+  let script = "sleep 50 >/dev/null 2>&1 & o=$!
+HOME=$PWD APPS=$PWD/apps AILANG=$2 ailang run --package-dir \"$1\" --caps IO,FS,Env,Process,Stream,Clock,Net,Rand --net-allow-http --net-allow-localhost --process-allowlist sh --stream-idle-timeout 1h --no-print --entry main \"$1/programs/mcp_apps.ail\" -- facts.json $o >out 2>&1 &
+echo \"$! $o\""
+  let ids = split(trim(sh(d, script, [getEnvOr("CHECK_HERE", "."), ailang]).out), " ")
+  let _ = until(20000, \_. said(d, "ready") ++ said(d, "error") != [])
+  let url = match said(d, "ready") { u :: _ => u, [] => "" }
+  let i = find(url, "/?k=")
+  { d: d, run: match ids { [r, _] => r, _ => "0" }, owner: match ids { [_, o] => o, _ => "0" }, base: if i < 0 then "http://127.0.0.1:1" else substring(url, 0, i), key: if i < 0 then "" else substring(url, i + 4, length(url)) }
+}
+
+-- The status, the headers in small letters, and the body. With `body` it is sent.
+func ask(s: Shown, url: string, body: string) -> (string, string, string) ! {Env, FS, Process} {
+  let r = sh(s.d, "if [ -n \"$2\" ]; then set -- \"$1\" --data-binary \"$2\"; else set -- \"$1\"; fi; curl -s -m 10 -D heads -o body -w '%{http_code}' \"$@\"; touch heads body", [url, body])
+  (r.out, toLower(readFile("${s.d}/heads")), readFile("${s.d}/body"))
+}
+
+func status(s: Shown, path: string, body: string) -> string ! {Env, FS, Process} { let (code, _, _) = ask(s, "${s.base}${path}", body); code }
+
+func stop(s: Shown, which: string) -> () ! {Env, Process} { let _ = sh(s.d, "kill -9 \"$1\"", [which]); () }
+
+func nothingLeft(s: Shown) -> string ! {Clock, Env, FS, Process} {
+  let gone = until(8000, \_. listDir("${s.d}/apps") == [])
+  all([isTrue("its folder is gone", gone), same("nobody answers", status(s, "/up?k=${s.key}", ""), "000")])
+}
+
+func keyAndPolicies(d: string) -> string ! {Clock, Env, FS, Process} {
+  let s = show1(d, "ailang", facts(["https://api.weather.com", "http://127.0.0.1:1"]))
+  let without = mapE(\p. status(s, p, ""), ["/", "/?k=", "/?k=x", "/facts", "/frame", "/frame?k=${s.key}", "/up"])
+  let posted = status(s, "/ask?id=a", "{}")
+  let (code, heads, _) = ask(s, "${s.base}/?k=${s.key}", "")
+  let (_, _, told) = ask(s, "${s.base}/facts?k=${s.key}", "")
+  let j = match decode(told) { Ok(x) => x, Err(_) => jo([]) }
+  let (_, policy, _) = ask(s, getOrElse(getString(j, "frame"), ""), "")
+  stop(s, s.owner)
+  all([same("without the key", without ++ [posted], ["404", "404", "404", "404", "404", "404", "404", "404"]), same("with it", code, "200"), has(heads, "frame-ancestors 'none'"), has(heads, "referrer-policy: no-referrer"),
+    same("refused", getStringArrayOrEmpty(j, "refused"), ["http://127.0.0.1:1"]), isTrue("the key is not told", s.key != "" && not contains(told, s.key)),
+    has(policy, "connect-src https://api.weather.com;"), lacks(policy, "127.0.0.1:1;"), has(policy, "default-src 'none'"), nothingLeft(s)])
+}
+
+func call(s: Shown, id: string, method: string, params: Json) -> Json ! {Env, FS, Process} {
+  let (_, _, body) = ask(s, "${s.base}/ask?k=${s.key}&id=${id}", encode(jo([kv("method", js(method)), kv("params", params)])))
+  match decode(body) { Ok(j) => j, Err(e) => js("${e}: ${body}") }
+}
+
+pure func wrong(j: Json) -> string = getOrElse(getString(getOr(j, "error", jo([])), "message"), "no error: ${encode(j)}")
+
+func answers(d: string) -> string ! {Clock, Env, FS, Process} {
+  let s = show1(d, "ailang", facts([]))
+  let one = call(s, "a1", "tools/call", jo([kv("name", js("clock")), kv("arguments", jo([kv("a", js("1"))]))]))
+  let two = call(s, "a2", "tools/call", jo([kv("name", js("secret"))]))
+  let three = call(s, "a3", "tools/call", jo([kv("name", js("fails"))]))
+  let four = call(s, "a4", "sampling/createMessage", jo([]))
+  stop(s, s.owner)
+  let left = nothingLeft(s)
+  let over = until(5000, \_. said(d, "over") != [])
+  all([has(encode(one), "2026-12-29T12:00:00Z"), same("not allowed", wrong(two), "this app may not call secret"), same("one that fails", wrong(three), "it broke"), same("unknown", wrong(four), "this host doesn't know sampling/createMessage"),
+    same("what the server was asked", said(d, "asked"), ["tools/call {\"name\":\"clock\",\"arguments\":{\"a\":\"1\"}}", "tools/call {\"name\":\"fails\",\"arguments\":{}}"]), left, isTrue("the harness heard of it", over)])
+}
+
+func theHarnessGoes(d: string) -> string ! {Clock, Env, FS, Process} {
+  let s = show1(d, "ailang", facts([]))
+  let up = status(s, "/up?k=${s.key}", "")
+  stop(s, s.run)
+  let left = nothingLeft(s)
+  stop(s, s.owner)
+  all([same("it was there", up, "200"), left])
+}
+
+-- An `ailang` that ends at once the first times, as it does when another program has the port.
+func failing(d: string, times: int) -> string ! {Env, FS, Process} {
+  writeFile("${d}/ailang", "#!/bin/sh\necho x >> '${d}/starts'\n[ $(wc -l < '${d}/starts') -gt ${show(times)} ] || exit 1\nexec ailang \"$@\"\n")
+  let _ = sh(d, "chmod +x ailang", [])
+  "${d}/ailang"
+}
+
+func portTaken(d: string) -> string ! {Clock, Env, FS, Process} {
+  let began = now()
+  let s = show1(d, failing(d, 2), facts([]))
+  let took = now() - began
+  let up = status(s, "/up?k=${s.key}", "")
+  stop(s, s.owner)
+  all([same("served", up, "200"), same("said", said(d, "error"), []), isTrue("soon: ${show(took)} ms", took < 8000), nothingLeft(s)])
+}
+
+func neverServed(d: string) -> string ! {Clock, Env, FS, Process} {
+  let s = show1(d, failing(d, 1000), facts([]))
+  stop(s, s.owner)
+  all([same("said", said(d, "error"), ["the page could not be served"]), same("tries", length(readFile("${d}/starts")) / 2, 5), same("left", listDir("${d}/apps"), [])])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("it needs the key, and sends the policies", keyAndPolicies),
+  ("it answers, and ends with its owner", answers),
+  ("it ends with the harness itself", theHarnessGoes),
+  ("another port if one is taken", portTaken),
+  ("it gives up in the end", neverServed)
+], 5, 45))

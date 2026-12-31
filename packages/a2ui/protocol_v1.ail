@@ -1,0 +1,95 @@
+module sunholo/a2ui/protocol_v1
+
+-- Writes A2UI 1.0 messages and reads the actions that come back. Pure.
+import std/json (Json, encode, decode, get, getString, getObject, asObject, jo, kv, js, ja, jn)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err, isOk)
+import std/list (map, length as listLength)
+import std/string (startsWith)
+import std/datetime (parseRFC3339)
+
+export type Action = { name: string, surfaceId: string, sourceComponentId: string, timestamp: string, context: Json, userMessage: string }
+
+export type Reply = Value(Json) | Failed(string, string)
+
+type Entry = { key: string, value: Json }
+
+export pure func basicCatalog() -> string = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+
+export pure func mediaType() -> string = "application/a2ui+json"
+
+export pure func envelope(name: string, payload: Json) -> Json = jo([kv("version", js("1.0")), kv(name, payload)])
+
+pure func unless(empty: bool, entry: Entry) -> [Entry] = if empty then [] else [entry]
+
+-- A whole surface in one message. Leave `components` or `model` empty to send them later.
+export pure func createSurface(surfaceId: string, components: [Json], model: [{ key: string, value: Json }]) -> Json = envelope("createSurface", jo(
+  [kv("surfaceId", js(surfaceId)), kv("catalogId", js(basicCatalog()))] ++ unless(components == [], kv("components", ja(components))) ++ unless(listLength(model) == 0, kv("dataModel", jo(model)))))
+
+export pure func updateComponents(surfaceId: string, components: [Json]) -> Json = envelope("updateComponents", jo([kv("surfaceId", js(surfaceId)), kv("components", ja(components))]))
+
+export pure func updateDataModel(surfaceId: string, path: string, value: Json) -> Json = envelope("updateDataModel", jo([kv("surfaceId", js(surfaceId)), kv("path", js(path)), kv("value", value)]))
+
+export pure func deleteValue(surfaceId: string, path: string) -> Json = updateDataModel(surfaceId, path, jn())
+
+export pure func deleteSurface(surfaceId: string) -> Json = envelope("deleteSurface", jo([kv("surfaceId", js(surfaceId))]))
+
+-- A property that follows the data model, and one that a renderer's function works out.
+export pure func binding(path: string) -> Json = jo([kv("@path", js(path))])
+
+export pure func call(name: string, args: [{ key: string, value: Json }]) -> Json = jo([kv("@call", js(name)), kv("args", jo(args))])
+
+-- Data whose own keys start with `@` would be read as bindings, so those keys are doubled.
+export pure func literal(j: Json) -> Json = match asObject(j) {
+  Some(entries) => jo(map(\e. kv(if startsWith(e.key, "@") then "@${e.key}" else e.key, literal(e.value)), entries)),
+  None => match j { JArray(xs) => ja(map(literal, xs)), _ => j }
+}
+
+export pure func component(id: string, kind: string, props: [{ key: string, value: Json }]) -> Json = jo([kv("id", js(id)), kv("component", js(kind))] ++ props)
+
+export pure func text(id: string, value: Json) -> Json = component(id, "Text", [kv("text", value)])
+
+export pure func column(id: string, children: [string]) -> Json = component(id, "Column", [kv("children", ja(map(js, children)))])
+
+export pure func row(id: string, children: [string]) -> Json = component(id, "Row", [kv("children", ja(map(js, children)))])
+
+export pure func card(id: string, child: string) -> Json = component(id, "Card", [kv("child", js(child))])
+
+export pure func textField(id: string, label: string, path: string) -> Json = component(id, "TextField", [kv("label", js(label)), kv("value", binding(path))])
+
+-- A button and its label. Pressing it sends `event` with `context`.
+export pure func button(id: string, label: string, event: string, context: [{ key: string, value: Json }]) -> [Json] = [
+  text("${id}_label", js(label)),
+  component(id, "Button", [kv("child", js("${id}_label")), kv("action", jo([kv("event", jo([kv("name", js(event)), kv("context", jo(context))]))]))])
+]
+
+export pure func callRendererFunction(callId: string, name: string, args: [{ key: string, value: Json }]) -> Json = envelope("callRendererFunction", jo([
+  kv("functionCallId", js(callId)), kv("callFunction", jo([kv("@call", js(name)), kv("catalogId", js(basicCatalog())), kv("args", jo(args))]))]))
+
+export pure func agentFunctionResponse(callId: string, reply: Reply) -> Json = envelope("agentFunctionResponse", jo([kv("functionCallId", js(callId)), match reply {
+  Value(v) => kv("value", v),
+  Failed(code, message) => kv("error", jo([kv("code", js(code)), kv("message", js(message))]))
+}]))
+
+export pure func actionJson(a: Action) -> Json = envelope("action", jo([
+  kv("name", js(a.name)), kv("surfaceId", js(a.surfaceId)), kv("sourceComponentId", js(a.sourceComponentId)), kv("timestamp", js(a.timestamp)), kv("context", a.context)
+] ++ unless(a.userMessage == "", kv("userMessage", js(a.userMessage)))))
+
+-- What a person did, as the renderer reports it. Whether they may do it is for the program to decide.
+export pure func decodeAction(raw: string) -> Result[Action, string] ! {}
+ensures { match result { Ok(a) => a.name != "" && a.surfaceId != "", Err(e) => e != "" } }
+{
+  match decode(raw) {
+    Err(_) => Err("Malformed A2UI JSON"),
+    Ok(j) => if getOrElse(getString(j, "version"), "") != "1.0" then Err("Expected A2UI 1.0") else match getObject(j, "action") {
+      None => Err("Missing A2UI action"),
+      Some(a) => {
+        let field = \k. getOrElse(getString(a, k), "")
+        let made = { name: field("name"), surfaceId: field("surfaceId"), sourceComponentId: field("sourceComponentId"), timestamp: field("timestamp"), context: jn(), userMessage: field("userMessage") }
+        if made.name == "" || made.surfaceId == "" || made.sourceComponentId == "" then Err("Missing action name, surface or component")
+        else if parseRFC3339(made.timestamp) == None then Err("Invalid RFC3339 action timestamp")
+        else match getObject(a, "context") { None => Err("Missing action context"), Some(c) => Ok({ made | context: c }) }
+      }
+    }
+  }
+}

@@ -1,0 +1,76 @@
+module sunholo/harness_tests/permissions
+
+-- Real links, folders and a second program that answers.
+import std/clock (now)
+import std/env (getEnvOr)
+import std/fs (fileExists, writeFile)
+import std/io (exit)
+import std/list (length)
+import std/result (isOk)
+import std/string (trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, isTrue, same)
+import pkg/sunholo/harness_test/program (sh)
+import pkg/sunholo/permissions/place (real)
+import pkg/sunholo/permissions/relay (reply, wait)
+import pkg/sunholo/permissions/rule (Always, No, Once, Project)
+import pkg/sunholo/permissions/allowed (onCommand, Yes, Nothing, Must)
+import pkg/sunholo/permissions/others (others)
+
+func home(d: string) -> string ! {Env, Process} = trim(sh(d, "mkdir -p w/sub out && cd w && pwd -P", []).out)
+
+func plain(d: string) -> string ! {Env, FS, Process, Clock} {
+  let w = home(d)
+  all([same("a file", real(w, "a.txt"), "${w}/a.txt"), same("new folders", real(w, "x/y/a.txt"), "${w}/x/y/a.txt"), same("the folder", real(w, "."), w), same("a full path", real(w, "/a.txt"), "/a.txt"),
+    same("back inside", real(w, "sub/../a.txt"), "${w}/a.txt"), same("odd names", real(w, "a b'\"$(x)\n.txt"), "${w}/a b'\"$(x)\n.txt")])
+}
+
+func outside(d: string) -> string ! {Env, FS, Process, Clock} {
+  let w = home(d)
+  let o = trim(sh(d, "cd out && pwd -P", []).out)
+  let _ = sh(d, "ln -s ../out w/dir; ln -s ../out/f w/file; ln -s file w/again; ln -s ../../out/new w/sub/new; ln -s loop w/loop; touch out/f", [])
+  all([same("up", real(w, "../out/f"), "${o}/f"), same("a linked folder", real(w, "dir/f"), "${o}/f"), same("a linked file", real(w, "file"), "${o}/f"), same("a link to a link", real(w, "again"), "${o}/f"),
+    same("a link to a file that isn't there", real(w, "sub/new"), "${o}/new"), same("up from a linked folder", real(w, "dir/../a"), "${trim(sh(d, "pwd -P", []).out)}/a"),
+    same("a loop", real(w, "loop"), ""), same("up from a folder that isn't there", real(w, "none/../../out/f"), ""), same("a folder that isn't there", real("${w}/none", "../../out/f"), "")])
+}
+
+func answered(d: string) -> string ! {Env, FS, Process, Clock} {
+  let _ = home(d)
+  let _ = sh(d, "(sleep 0.4; printf '{\"answer\":\"always\",\"offers\":[1,3],\"for\":\"project\"}' > q2.new; mv q2.new q2.answer) >/dev/null 2>&1 &", [])
+  let said = reply(d, "q1", No("not \"now\""))
+  all([isTrue("it was written", isOk(said)), same("the reason", show(wait(d, "q1", 1000)), show(No("not \"now\""))), isTrue("read once", not fileExists("${d}/q1.answer")), same("another program", show(wait(d, "q2", 5000)), show(Always([1, 3], Project)))])
+}
+
+func fromOthers(d: string) -> string ! {Env, FS, Process, Clock} {
+  let w = home(d)
+  let _ = sh(d, "mkdir -p h/.claude h/.codex/rules w/.claude w/.codex/rules", [])
+  writeFile("${d}/h/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash(ls:*)\"],\"deny\":[\"Read(x)\"]}}")
+  writeFile("${d}/h/.codex/rules/a.rules", "prefix_rule(pattern=[\"ls\", \"-R\"], decision=\"forbidden\")")
+  writeFile("${d}/h/.codex/rules/b.rules", "nonsense")
+  writeFile("${w}/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash(cp:*)\"]}}")
+  writeFile("${w}/.codex/rules/c.rules", "prefix_rule(pattern=[\"mv\"])")
+  let first = others("${d}/h", w, true)
+  let says = \f c. match onCommand(f.rules, c) { Yes => "yes", Nothing => "nothing", Must(r) => r.from }
+  writeFile("${d}/h/.claude.json", "{\"projects\":{\"${w}\":{\"hasTrustDialogAccepted\":true}}}")
+  let trusted = others("${d}/h", w, true)
+  let model = others("${d}/h", w, false)
+  let nobody = others("${d}/none", "${d}/none", true)
+  all([same("the person's", says(first, "ls -l"), "yes"), same("forbidden", says(first, "ls -R"), "~/.codex/rules/a.rules"), same("a project's before trust", says(first, "cp a b"), "nothing"), same("a project's for Codex", says(trusted, "mv a b"), "nothing"),
+    same("a project's", says(trusted, "cp a b"), "yes"), same("one the model can write", says(model, "cp a b"), "nothing"), same("not read", show(length(first.unread)), "1"), same("not used", show(length(first.unused)), "1"), same("no files", show(length(nobody.rules)), "0")])
+}
+
+func silent(d: string) -> string ! {Env, FS, Process, Clock} {
+  let began = now()
+  let a = wait(d, "q", 200)
+  writeFile("${d}/bad.answer", "yes")
+  all([same("nobody", show(a), show(No("Nobody answered."))), isTrue("it waited", now() - began >= 200), same("not an answer", show(wait(d, "bad", 200)), show(No(""))),
+    isTrue("a name can't leave the folder", not isOk(reply(d, "../q", Once))), same("nor can a wait", show(wait(d, "../q", 200)), show(No("")))])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("a path inside stays inside", plain),
+  ("a link or .. can't hide where a path leads", outside),
+  ("an answer from another program", answered),
+  ("rules for Claude Code and Codex", fromOthers),
+  ("silence is a no", silent)
+], 4, 60))

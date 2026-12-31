@@ -13,4 +13,4 @@ and [Oh My AILANG](https://github.com/sunholo-data/ohmyailang) a larger one.
 ailang install sunholo/subagents
 ```
 
-`uvx pytest run_test.py` tests the pool with real processes. No model is called.
+`harness-tests/run subagents` in the repository tests the pool with real processes. No model is called.

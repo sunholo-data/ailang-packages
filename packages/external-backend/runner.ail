@@ -19,9 +19,10 @@ module sunholo/external_backend/runner
 
 import std/process (exec, ProcessError, NotAllowed, NotFound, PermissionDenied, Timeout, OutputLimitExceeded, SpawnFailed, AbnormalExit)
 import std/bytes (toString)
-import std/json (decode)
+import std/json (Json, decode)
 import std/result (Result, Ok, Err)
-import std/string (length as strLength)
+import std/string (length as strLength, startsWith, trim)
+import pkg/sunholo/worker_rpc/env (WorkerEnv, InheritAll, baseAnd, cleanCommand, problem)
 
 -- Discriminated error states. Each carries enough context for a caller to
 -- decide whether to fail loud, fall back, or retry.
@@ -63,20 +64,39 @@ export pure func describeProcessError(cmd: string, err: ProcessError) -> string
     NotFound(m) => "command '${cmd}' not found in PATH (${m})",
     NotAllowed(m) => "command '${cmd}' is not in the Process allowlist (${m})",
     PermissionDenied(m) => "permission denied executing '${cmd}' (${m})",
-    Timeout(ms) => "command '${cmd}' timed out after ${show(ms)}ms (raise --process-timeout)",
-    OutputLimitExceeded(n) => "command '${cmd}' exceeded the ${show(n)}-byte output limit (raise --process-max-output)",
+    Timeout(ms, _, _) => "command '${cmd}' timed out after ${show(ms)}ms (raise --process-timeout)",
+    OutputLimitExceeded(n, _, _) => "command '${cmd}' exceeded the ${show(n)}-byte output limit (raise --process-max-output)",
     SpawnFailed(m) => "could not spawn '${cmd}': ${m}",
-    AbnormalExit(sig, name) => "command '${cmd}' was killed by signal ${show(sig)} (${name})"
+    AbnormalExit(sig, name, _, _) => "command '${cmd}' was killed by signal ${show(sig)} (${name})"
   }
 
 -- Run an external subprocess expected to print a single JSON value on stdout.
 -- Stderr is captured separately and surfaced inside the error variant on
 -- failure paths, so callers can include it in diagnostics or telemetry.
-export func runJson(cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process} =
-  match exec(cmd, args) {
-    Err(pe) => Err(ExecFailed(describeProcessError(cmd, pe))),
+--
+-- The backend gets the variables most programs need (PATH, HOME, the language and
+-- so on: baseNames() in worker_rpc/env) and none of your keys.
+export func runJson(cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process}
+ensures { match result { Err(e) => strLength(formatError(e)) > 0, Ok(_) => true } } =
+  runJsonWith(baseAnd([]), cmd, args)
+
+-- The same, for a backend that needs more variables: baseAnd(["OCR_API_KEY"]),
+-- or InheritAll for everything this program has.
+export func runJsonWith(env: WorkerEnv, cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process}
+ensures { match result { Err(e) => strLength(formatError(e)) > 0, Ok(_) => true } } =
+  match problem(env, cmd) {
+    "" => runCommand(env, cmd, args),
+    why => Err(ExecFailed(why))
+  }
+
+func runCommand(env: WorkerEnv, cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process} {
+  let c = if cmd == "" then { cmd: cmd, args: args } else cleanCommand(env, cmd, args)
+  match exec(c.cmd, c.args) {
+    Err(pe) => Err(ExecFailed(describeProcessError(c.cmd, pe))),
     Ok(out) =>
-      if out.exitCode != 0
+      if env != InheritAll && neverStarted(out.exitCode, toString(out.stderr))
+        then Err(ExecFailed(describeProcessError(cmd, NotFound(trim(toString(out.stderr))))))
+      else if out.exitCode != 0
         then Err(NonZeroExit({code: out.exitCode, stderr: toString(out.stderr)}))
         else
           match decode(toString(out.stdout)) {
@@ -84,3 +104,10 @@ export func runJson(cmd: string, args: [string]) -> Result[Json, BackendError] !
             Ok(j) => Ok(j)
           }
   }
+}
+
+-- What cleanCommand's shell says when there is no such program.
+pure func neverStarted(code: int, stderr: string) -> bool
+tests [((127, "worker_rpc: command not found: x"), true), ((127, "sh: x: not found"), false), ((1, "worker_rpc: command not found: x"), false)] {
+  code == 127 && startsWith(stderr, "worker_rpc: command not found: ")
+}

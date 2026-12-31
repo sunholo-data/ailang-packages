@@ -1,0 +1,50 @@
+module sunholo/replay/run_test
+import std/list (flatMap, map, range, length as listLength)
+import std/string (contains, length, repeat)
+import pkg/sunholo/compaction/log (Entry, Said, Counted, Asked, LeftOut, Cut, Notes, Handoff, message, toolResult)
+import pkg/sunholo/compaction/room (builtInPick, builtInSummary)
+import ./run (Way, Recorded, Limit, Report, replay, steps, scaleOf, habitOf)
+import ./table (table)
+
+pure func page(n: int) -> string = "Page ${show(n)} of the memo ${repeat("with many words ", 200)}"
+
+-- A step that reads page p. The provider counted a token for every 4 characters, and 500 for the tools.
+pure func look(i: int, p: int) -> [Entry] = [Counted(500 + i * 810), Said({ message("assistant", "") | tool_calls: [{ id: "c${show(i)}", name: "read", arguments: "{\"p\":${show(p)}}" }] }), Said(toolResult("c${show(i)}", page(p)))]
+
+pure func reading(n: int, page: int -> int) -> [Entry] = [Said(message("system", "S")), Said(message("user", "do it"))] ++ flatMap(\i. look(i, page(i)), range(0, n))
+
+func run(log: [Entry], w: Way) -> Report = replay(log, w, builtInPick, builtInSummary)
+
+test "a repeat counts as in view until it is left out, then as forgotten" {
+  let two = reading(2, \_. 1)
+  let seen = run(two, Recorded)
+  let gone = run(reading(1, \_. 1) ++ [LeftOut([{ n: 1, note: "gone" }])] ++ look(1, 1), Recorded)
+  let cut = run(reading(1, \_. 1) ++ [Cut({ upTo: 4, note: "n", summary: "s" })] ++ look(1, 1), Recorded)
+  let size = length(page(1))
+  (seen.text, seen.inView, seen.forgotten, gone.inView, gone.forgotten, cut.forgotten, gone.trims, cut.cuts) == (2 * size, size, 0, 0, size, size, 1, 1)
+}
+
+test "a smaller limit forgets more and sends less" {
+  let log = reading(60, \i. i % 12)
+  let big = run(log, Limit(100000))
+  let small = run(log, Limit(8000))
+  big.forgotten == 0 && big.trims + big.cuts == 0 && small.forgotten > 0 && small.trims + small.cuts > 0 && small.sent < big.sent && small.largest < 12000 && big.steps == 60 && small.steps == 60
+}
+
+test "what was done to the recorded conversation does not count for another limit" {
+  let log = reading(3, \i. i) ++ [Asked(Notes, "notes?"), LeftOut([{ n: 1, note: "gone" }])] ++ look(3, 0)
+  (run(log, Recorded).trims, run(log, Recorded).asks, run(log, Limit(100000)).trims, run(log, Limit(100000)).asks) == (1, 1, 0, 0)
+}
+
+test "the scale and the habits come from the recording" {
+  let k = scaleOf(reading(20, \i. i))
+  let h = habitOf([Asked(Notes, "?"), Said(message("assistant", "ok")), Asked(Handoff, "?"), Said(message("assistant", repeat("x", 900)))])
+  k.perToken > 390 && k.perToken < 410 && (h.notes, h.summary) == (0, 900) && habitOf([]).summary == 8000
+}
+
+test "steps pairs each call with its result" {
+  let s = steps(reading(3, \i. i) ++ [Said(message("assistant", "done"))])
+  map(\calls. map(\c. (c.call.id, contains(c.result, "Page")), calls), s) == [[("c0", true)], [("c1", true)], [("c2", true)], []]
+}
+
+test "an empty log is fine" { run([], Limit(1000)).steps == 0 && listLength(table([(Recorded, run([], Recorded))])) == 9 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Draws the bands of `sunholo/plot_spec` 0.2.0.
+- Other charts look the same as before.
+- Ships the licence text, and lists its sources in `ailang.toml`.
+
 ## 0.1.2
 
 - Two or more bar or box layers with the same categories stand side by side. Before, they were drawn at the same place and the last one hid the others.
