@@ -9,7 +9,7 @@ Pure declarative Grammar-of-Graphics / Vega-Lite v5 JSON plot specification buil
 
 ## Modules
 
-- `sunholo/plot_spec/spec` — ADTs (`MarkType`, `Datum`, `Series`, `AxisSpec`, `LegendSpec`, `PlotTheme`, `PlotSpec`), defaults (`defaultTheme`, `defaultAxis`, `defaultLegend`, `emptySpec`), builders (`scatter`, `scatterSeries`, `linePlot`, `barChart`, `histogram`, `boxPlot`, `heatmap`), `expandNiceDomain`, and immutable modifiers (`withTitle`, `withSize`, `withXLabel`, `withYLabel`, `withPalette`, `withTheme`, `withLegend`, `addLayer`).
+- `sunholo/plot_spec/spec` — ADTs (`MarkType`, `Datum`, `Series`, `AxisSpec`, `LegendSpec`, `PlotTheme`, `PlotSpec`), defaults (`defaultTheme`, `defaultAxis`, `defaultLegend`, `emptySpec`), builders (`scatter`, `scatterSeries`, `linePlot`, `barChart`, `histogram`, `boxPlot`, `heatmap`), layers (`intervalBand`, `stepPoints`, `stepBand`), `expandNiceDomain`, and immutable modifiers (`withTitle`, `withSize`, `withXLabel`, `withYLabel`, `withPalette`, `withTheme`, `withLegend`, `addLayer`).
 - `sunholo/plot_spec/vegalite` — `markName`, `toVegaLite` (`std/json.Json`), and `toVegaLiteJson` (`string`).
 
 ## Import Example
@@ -21,6 +21,16 @@ import pkg/sunholo/plot_spec/vegalite (toVegaLiteJson)
 let spec = withYLabel(withXLabel(withTitle(scatter([(1.0, 2.0), (3.0, 4.0)]), "Demo"), "X"), "Y")
 let json = toVegaLiteJson(spec)
 ```
+
+## Bands and step curves
+
+`intervalBand(name, [(x, lo, hi)], color)` makes a layer that fills the space between two curves. `stepPoints` and `stepBand` turn points into steps, for survival curves and the like.
+
+```ailang
+let spec = addLayer(addLayer(emptySpec(640, 400), intervalBand("95%", stepBand(limits), None)), { name: "Survival", mark: Line, data: map(\(x, y). XY(x, y, "Survival"), stepPoints(curve)), color: None })
+```
+
+Bands are drawn in Vega-Lite JSON and by `sunholo/svg_plot` 0.2.0 or later. Add the band before the line.
 
 ## Validation
 
@@ -53,7 +63,7 @@ Publications and standards:
 - Satyanarayan, A., Moritz, D., Wongsuphasawat, K. and Heer, J. (2017). Vega-Lite: a grammar of interactive graphics. IEEE Transactions on Visualization and Computer Graphics, 23(1), 341-350. <https://doi.org/10.1109/TVCG.2016.2599030> — Output format.
 - Wilkinson, L. (2005). The Grammar of Graphics, 2nd edition. Springer. — Shape of the API.
 
-Expected values in the tests: written by hand; no other program was run; the output was not validated against the Vega-Lite schema.
+Expected values in the tests: written by hand; no other program was run. Charts with two layers were also rendered with Vega-Lite (through vl-convert) and looked at; the other chart types were not.
 
 AI agents wrote this code. The saved logs show no source code of the credited projects being opened, but AI models are trained on public code, so we cannot say more than that. Corrections are welcome in the [issue tracker](https://github.com/sunholo-data/ailang-packages/issues).
 

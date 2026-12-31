@@ -1,0 +1,118 @@
+module sunholo/documents/read
+
+-- Reads a document as Markdown. sunholo/ailang_parse does the work, on this machine and without a model.
+import std/bytes (toString)
+import std/crypto (sha256Bytes)
+import std/fs (fileExists, mkdirAllResult, readFileRaw, readFileResult, writeFileResult)
+import std/list (any, length as count, map, range, take)
+import std/option (None, Some)
+import std/process (exec)
+import std/result (Err, Ok, Result)
+import std/string (join, replace, trim)
+import docparse/services/markdown_writer (renderMarkdown)
+import docparse/services/orchestrator (defaultParseOptions, parseDocumentPure)
+import docparse/services/pdf_backend_external (ExternalDocResult, parsePdfChecked, pdfPageRanges, pdfTextLayerPartialPages)
+import ./kind (isPicture, kindOf)
+import ./ocr (Docling, Ocr, Off, Small, doclingPages, nameOf, picture)
+
+-- `keep` is a folder for what was read, so that a long document is not read again for each part of it, or "".
+export type Reader = { ocr: Ocr, keep: string }
+
+-- What was read, and whether that is all of it: if not, it is not kept, as the next try may do better.
+type Said = { text: string, whole: bool }
+
+-- Each picture takes about a second with `Small`, and the harness waits.
+export pure func mostPages() -> int ! {}
+ensures { result > 0 }
+{ 100 }
+
+pure func rendered(d: ExternalDocResult) -> string = trim(renderMarkdown({ format: "pdf", filename: "", metadata: d.metadata, blocks: d.blocks }))
+
+func ownFolder() -> Result[string, string] ! {Process} = match exec("mktemp", ["-d"]) {
+  Ok(r) => if r.exitCode == 0 then Ok(trim(toString(r.stdout))) else Err("mktemp failed"),
+  Err(e) => Err(show(e))
+}
+
+func pageText(path: string, dir: string, n: int) -> Result[string, string] ! {FS, Process} = match exec("pdftoppm", ["-r", "150", "-png", "-singlefile", "-f", show(n), "-l", show(n), path, "${dir}/page"]) {
+  Ok(r) => if r.exitCode == 0 then picture(Small, "${dir}/page.png") else Err("page ${show(n)} could not be drawn: ${trim(toString(r.stderr))}"),
+  Err(e) => Err("drawing the pages needs pdftoppm, from poppler: ${show(e)}")
+}
+
+-- Stops at the first page that fails: the others would fail the same way.
+-- An empty text is a page without text.
+func eachPage(path: string, dir: string, pages: [int], done: [(int, string)]) -> Result[[(int, string)], string] ! {FS, Process} = match pages {
+  [] => Ok(done),
+  n :: rest => match pageText(path, dir, n) {
+    Ok(t) => eachPage(path, dir, rest, done ++ [(n, t)]),
+    Err(e) => Err(e)
+  }
+}
+
+pure func underPages(ps: [(int, string)]) -> string = if not any(\(_, t). t != "", ps) then "" else
+  join("\n\n", map(\(n, t). "## Page ${show(n)}\n\n${if t == "" then "[There is no text on it.]" else t}", ps))
+
+func pagesText(ocr: Ocr, path: string, pages: [int]) -> Result[string, string] ! {FS, Process} {
+  let some = take(mostPages(), pages)
+  let rest = if count(pages) > count(some) then "\n\n[Only ${show(count(some))} of ${show(count(pages))} pages that are pictures were read. Cut out others with pdftocairo -pdf -f FIRST -l LAST FILE PART.pdf and read that.]" else ""
+  let read = match ocr {
+    Off => Err("reading pictures of text is turned off"),
+    Docling => doclingPages(path, some),
+    Small => match ownFolder() {
+      Err(e) => Err(e),
+      Ok(dir) => {
+        let r = eachPage(path, dir, some, [])
+        let _ = exec("rm", ["-rf", dir])
+        match r { Ok(ts) => Ok(underPages(ts)), Err(e) => Err(e) }
+      }
+    }
+  }
+  match read { Ok(t) => if t == "" then Err("no text was found on them") else Ok("${t}${rest}"), Err(e) => Err(e) }
+}
+
+func pdf(ocr: Ocr, path: string) -> Result[Said, string] ! {FS, Process} = match parsePdfChecked("poppler", path, "") {
+  Ok(d) => match pdfTextLayerPartialPages(d.textLayer) {
+    [] => Ok({ text: rendered(d), whole: true }),
+    ps => match pagesText(ocr, path, ps) {
+      Ok(t) => Ok({ text: "${rendered(d)}\n\n[These pages are pictures. Their text was read from them and may have mistakes.]\n\n${t}", whole: true }),
+      Err(e) => Ok({ text: "${rendered(d)}\n\n[Page ${pdfPageRanges(ps)} not read, as it is a picture: ${e}]", whole: false })
+    }
+  },
+  Err(f) => if f.code == "pdf_text_layer_sparse" then match pagesText(ocr, path, range(1, f.textLayer.pages + 1)) {
+    Ok(t) => Ok({ text: "[The pages are pictures. This was read from them and may have mistakes.]\n\n${t}", whole: true }),
+    Err(e) => Err("its pages are pictures: ${e}")
+  } else Err("${f.message} (PDFs need pdftotext and pdftohtml, from poppler)")
+}
+
+func fresh(ocr: Ocr, kind: string, path: string) -> Result[Said, string] ! {FS, Process} {
+  let said = if kind == "pdf" then pdf(ocr, path)
+    else if isPicture(kind) then (match picture(ocr, path) {
+      Ok(t) => if t == "" then Err("no text was found in it") else Ok({ text: "[This was read from a picture and may have mistakes.]\n\n${t}", whole: true }),
+      Err(e) => Err(e)
+    })
+    else match parseDocumentPure(path, { defaultParseOptions() | extractImages: false }) { Ok(r) => Ok({ text: trim(renderMarkdown(r.document)), whole: true }), Err(e) => Err(e) }
+  match said { Ok(t) => if t.text == "" then Err("there is no text in it") else Ok(t), Err(e) => Err(replace(e, path, "the file")) }
+}
+
+-- The document as Markdown. `path` must be of a kind that kindOf knows.
+export func read(r: Reader, path: string) -> Result[string, string] ! {FS, Process}
+ensures { match result { Ok(t) => t != "", Err(e) => e != "" } }
+= match kindOf(path) {
+  None => Err("it is not a kind of document that can be read"),
+  Some(kind) => match readFileRaw(path) {
+    Err(e) => Err(e),
+    Ok(content) => {
+      let kept = "${r.keep}/${sha256Bytes(content)}.${nameOf(r.ocr)}.${kind}.md"
+      let before = if r.keep == "" || not fileExists(kept) then Err("") else readFileResult(kept)
+      match before {
+        Ok(t) if t != "" => Ok(t),
+        _ => match fresh(r.ocr, kind, path) {
+          Err(e) => Err(e),
+          Ok(t) => {
+            let _ = if r.keep == "" || not t.whole then Ok(()) else match mkdirAllResult(r.keep) { Ok(_) => writeFileResult(kept, t.text), Err(e) => Err(e) }
+            Ok(t.text)
+          }
+        }
+      }
+    }
+  }
+}

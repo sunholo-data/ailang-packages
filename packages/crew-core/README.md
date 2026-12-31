@@ -8,10 +8,10 @@ In `ailang.toml`:
 
 ```toml
 [dependencies]
-"sunholo/crew_core" = "0.8.0"
+"sunholo/crew_core" = "0.8.1"
 ```
 
-`sunholo/crew_core` 0.8.0 pins the published `sunholo/social_dynamics` 0.5.0 (registry).
+`sunholo/crew_core` 0.8.1 pins the published `sunholo/social_dynamics` 0.5.0 (registry).
 
 ## Cohort influence networks (`cohorts`, 0.8.0)
 

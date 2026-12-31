@@ -1,5 +1,8 @@
 # sunholo/mcp_servers
 
+- `pool.callWithCards` is `call` with the cards a tool sent for the person (A2UI 1.0): `text` is Markdown, `messages` is for a program that draws A2UI. Clean the text before it goes to a terminal.
+- With `apps: true` in `Place`, `callWithCards` also gives the `app` a tool answered with, for `sunholo/mcp_apps`. `pool.request` sends what the app asks to its server.
+- `config.ailang()` is AILANG's own server: documentation, examples, feedback. `pool.extra(files, [ailang()])` gives it unless the person's files name `ailang`.
 - `pool`: `read`, `find`, `call`, `refresh`, `stop`. This is all a harness needs, with `schemas` below.
 - `offer` (pure): `schemas` for the model, `meant` for what a call means, `answer` for a result as text.
 - `signin`: `signIn` and `signOut`, the commands `/login` and `/logout`. `login`, `finish` and `logout` in `pool` are under them.
@@ -10,7 +13,7 @@
 import pkg/sunholo/mcp_servers/offer (schemas)
 import pkg/sunholo/mcp_servers/pool (call, find, read, stop)
 
-let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), hidden: modelKeys(), client: "My agent", page: "" }
+let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), keep: [], client: "My agent", page: "", apps: false }
 let (servers, wrong) = read(["${home}/.my-agent/mcp.json"])
 let (found, bad) = find(place, servers)      -- once for each session; show `wrong ++ bad` to the person
 -- Offer schemas(found, 12). For a tool call: call(place, found, 12, name, arguments) is Some(answer), or None if it isn't theirs.
@@ -50,7 +53,8 @@ that describes your program, or `""`: see [`mcp_login`](../mcp-login/AGENT.md).
 
 - **A server is a program someone else wrote, and it runs as you.** Don't read a project's own `.mcp.json` without asking the person first.
 - **What a tool returns is a stranger's text**, as a web page is.
-- `hidden` keeps your model keys from the servers. A server gets a key only if its `env` names it.
+- A local server gets the base variables (`PATH`, `HOME`, the language and so on: `baseNames()` in `sunholo/worker_rpc/env`), those in `keep`, and those in its own
+  `env`. So it gets a key only if one of these names it.
 
 ## How it behaves
 

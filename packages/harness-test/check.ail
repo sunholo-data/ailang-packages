@@ -1,0 +1,120 @@
+module sunholo/harness_test/check
+
+-- Tests that touch files, programs and the clock, which `test` blocks may not. Each runs in a process of its own, in an
+-- empty folder of its own, a few at a time and with a time limit. So one that breaks or hangs can't harm the others.
+-- This package uses no other, so that no package can break the tests that should say it is broken.
+import std/clock (now)
+import std/env (getArgs, getEnvOr)
+import std/io (println)
+import std/list (any, contains as holds, dedup, drop, filter, find as findIn, forEachE, length as count, map, mapE, reverse, take)
+import std/option (Some, None)
+import std/stream (StreamSource, StreamEvent, SourceText, ProcessExited, asyncExecProcessLines, selectEventsFold)
+import std/string (contains, join)
+
+-- ---- What a test says: "" if all is well, or what is wrong ----
+
+export pure func same[a](what: string, got: a, wanted: a) -> string {
+  if show(got) == show(wanted) then "" else "${what}\n  wanted ${show(wanted)}\n  got    ${show(got)}"
+}
+
+export pure func has(text: string, part: string) -> string tests [(("abc", "b"), ""), (("abc", "x"), "\"x\" is missing in:\nabc")] {
+  if contains(text, part) then "" else "\"${part}\" is missing in:\n${text}"
+}
+
+export pure func lacks(text: string, part: string) -> string tests [(("abc", "x"), ""), (("abc", "b"), "\"b\" should not be in:\nabc")] {
+  if contains(text, part) then "\"${part}\" should not be in:\n${text}" else ""
+}
+
+export pure func isTrue(what: string, yes: bool) -> string tests [(("it is", true), ""), (("it is", false), "not true: it is")] {
+  if yes then "" else "not true: ${what}"
+}
+
+-- Several at once. All that is wrong is told, not only the first.
+export pure func all(said: [string]) -> string tests [(["", ""], ""), (["a", "", "b"], "a\nb")] {
+  join("\n", filter(\s. s != "", said))
+}
+
+-- ---- Running them ----
+
+pure func twice(names: [string]) -> bool tests [(["a", "b"], false), (["a", "b", "a"], true)] {
+  count(dedup(names)) != count(names)
+}
+
+-- With no words every test runs, and otherwise those with one of the words in their name.
+pure func chosen(names: [string], words: [string]) -> [string] tests [((["a b", "c"], []), ["a b", "c"]), ((["a b", "c"], ["b"]), ["a b"]), ((["a"], ["x"]), [])] {
+  if words == [] then names else filter(\n. any(\w. contains(n, w), words), names)
+}
+
+-- $1 is the limit in seconds, and the rest the command. When the time is over, the test ends with all it started, also what
+-- has a process group of its own. The test's folder goes too, however it ended.
+pure func guard() -> string =
+  "limit=$1; shift; d=$(cd \"$(mktemp -d /tmp/check-XXXXXXXX)\" && pwd -P) || exit 1
+tree() { ps -A -o pid= -o ppid= | awk -v top=\"$1\" '{ up[$1] = $2 } END { for (p in up) { q = p; while (q in up && q != top && q > 1) q = up[q]; if (q == top) print p } }'; }
+\"$@\" \"$d\" 2>&1 & test=$!
+(sleep \"$limit\" & s=$!; trap 'kill $s; exit' TERM; wait $s; echo \"still running after $limit s\"; kill -9 $(tree $test)) 2>/dev/null & clock=$!
+wait $test 2>/dev/null; code=$?
+kill $clock 2>/dev/null; wait $clock 2>/dev/null
+rm -rf \"$d\"
+exit $code"
+
+-- `lines` are what it printed, newest first. `code` is -1 until it has ended.
+type Run = { name: string, code: int, lines: [string] }
+
+func begin(self: string, seconds: int, name: string) -> StreamSource ! {Process, Stream} =
+  asyncExecProcessLines("sh", ["-c", guard(), "sh", show(seconds), self, "--one", name], name, 1)
+
+pure func change(runs: [Run], name: string, to: Run -> Run) -> [Run] = map(\r. if r.name == name then to(r) else r, runs)
+
+pure func note(runs: [Run], e: StreamEvent) -> ([Run], bool) = match e {
+  SourceText(name, l) => (change(runs, name, \r. { r | lines: l :: r.lines }), true),
+  -- Back to `go`, which may start another.
+  ProcessExited(name, code) => (change(runs, name, \r. { r | code: code }), false),
+  _ => (runs, true)
+}
+
+-- `now` are the ones that run, and `runs` all that were started.
+func go(self: string, seconds: int, atOnce: int, now: [(string, StreamSource)], waiting: [string], runs: [Run]) -> [Run] ! {Process, Stream} {
+  let next = take(if atOnce > count(now) then atOnce - count(now) else 0, waiting)
+  let all = now ++ mapE(\n. (n, begin(self, seconds, n)), next)
+  if count(all) == 0 then runs else {
+    let started = runs ++ map(\n. { name: n, code: -1, lines: [] }, next)
+    let (after, _) = selectEventsFold(map(\(_, s). s, all), { idleTimeoutMs: 600000, maxDurationMs: 600000 }, started, note)
+    let over = map(\r. r.name, filter(\r. r.code >= 0, after))
+    go(self, seconds, atOnce, filter(\(n, _). not holds(over, n), all), drop(count(next), waiting), after)
+  }
+}
+
+pure func report(e: Run) -> string = "FAILED ${e.name}${if e.code == 1 then "" else " (exit code ${show(e.code)})"}\n${join("\n", map(\l. "    ${l}", reverse(e.lines)))}"
+
+pure func took(ms: int) -> string tests [(249, "0.2"), (12050, "12.0")] {
+  "${show(ms / 1000)}.${show(ms % 1000 / 100)}"
+}
+
+func runMany(self: string, names: [string], atOnce: int, seconds: int) -> int ! {IO, Process, Stream, Clock} {
+  let began = now()
+  let ended = go(self, seconds, if atOnce < 1 then 1 else atOnce, [], names, [])
+  let bad = filter(\e. e.code != 0, ended)
+  forEachE(\e. println(report(e)), bad)
+  println("${show(count(ended) - count(bad))} passed, ${show(count(bad))} failed in ${took(now() - began)} s")
+  if count(bad) == 0 then 0 else 1
+}
+
+-- Runs tests: a name, and what to do with the path of an empty folder. Gives the exit code for the program.
+-- The arguments choose tests by a part of their name. CHECK_SELF is the command that starts this program.
+export func main[e](tests: [(string, string -> string ! {e})], atOnce: int, seconds: int) -> int ! {IO, Env, Process, Stream, Clock, e} {
+  let names = map(\(n, _). n, tests)
+  match getArgs() {
+    ["--one", name, folder] => match findIn(\(n, _). n == name, tests) {
+      Some((_, run)) => match run(folder) { "" => 0, why => { println(why); 1 } },
+      None => { println("there is no test ${name}"); 1 }
+    },
+    words => {
+      let some = chosen(names, words)
+      let self = getEnvOr("CHECK_SELF", "")
+      if twice(names) then { println("two tests have the same name"); 2 }
+      else if self == "" then { println("CHECK_SELF is not set"); 2 }
+      else if some == [] then { println("no test has ${join(" or ", words)} in its name"); 2 }
+      else runMany(self, some, atOnce, seconds)
+    }
+  }
+}

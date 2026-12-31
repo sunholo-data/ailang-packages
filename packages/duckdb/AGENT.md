@@ -28,15 +28,31 @@ match queryAll(db, sql) {
 }
 ```
 
+## What SQL can read
+
+SQL can read the environment of the `duckdb` program with `getenv`. So `openDB` gives that program only the base variables (`PATH`, `HOME`, the
+language and so on: `baseNames()` in `sunholo/worker_rpc/env`). For SQL that needs more, name it:
+
+```ailang
+import pkg/sunholo/worker_rpc/env (baseAnd)
+let db = openDBWith("md:mine", baseAnd(["motherduck_token"]))
+```
+
+`InheritAll` gives it everything. SQL can also read and write files, so this is no protection against SQL from strangers. The SQL is an argument
+of the program, which every user of the machine can see while it runs: don't put secrets in it.
+
+The program is started with `sh`, `awk` and `env`. With `--process-allowlist`, name `sh`.
+
 ## Exported modules
 
 ### `sunholo/duckdb/types` (pure)
 
-- `DB = { path: string }`
+- `DB = { path: string, env: WorkerEnv }`
 - `QueryResult = { columns: [string], rows: [Json], rowCount: int }`
 - `SqlLiteral = SqlNull | SqlBool(bool) | SqlInt(int) | SqlFloat(float) | SqlText(string)`
 - `DecodeError = MissingColumn(string) | NullValue(string) | TypeMismatch(string, string, string)`
 - `openDB(path: string) -> DB`
+- `openDBWith(path: string, env: WorkerEnv) -> DB`: see "What SQL can read"
 
 ### `sunholo/duckdb/sql` (pure)
 
@@ -81,7 +97,7 @@ match queryAll(db, sql) {
 
 ## Validation
 
-Pure unit tests (`sql_test.ail`, `decode_test.ail`, `query_test.ail`, `schema_test.ail`) and offline `_smoke.ail` run without requiring a live `duckdb` CLI. `integration_test.ail` tests live CLI execution when `duckdb` is available.
+Pure unit tests (`sql_test.ail`, `decode_test.ail`, `query_test.ail`, `schema_test.ail`) and offline `_smoke.ail` run without requiring a live `duckdb` CLI. `live_check.ail` checks what SQL can read of the environment. `integration_test.ail` tests live CLI execution when `duckdb` is available.
 
 ## Credits
 

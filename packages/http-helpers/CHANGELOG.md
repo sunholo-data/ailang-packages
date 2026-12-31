@@ -1,5 +1,9 @@
 # sunholo/http_helpers
 
+## 0.3.1
+
+- Fixed: `isRefused` is true for a redirect whose `Location` is malformed, so `isRetryableError` no longer asks to repeat that request.
+
 ## 0.3.0
 
 - **Behaviour change:** `isRetryableError` is false when `std/net` refused the request: a blocked address, host, scheme or header, a bad URL, or an answer that was too large. It was true, so callers repeated requests that could never succeed.

@@ -17,7 +17,7 @@ import std/option (None)
 import pkg/sunholo/background_jobs/job (news, tool)
 import pkg/sunholo/background_jobs/run (Place, call, clear, ended)
 
-let place = { dir: "${session}.jobs", owner: getPid(), hidden: ["OPENAI_API_KEY"] }
+let place = { dir: "${session}.jobs", owner: getPid(), keep: [] }
 
 -- Offer tool(false) to the model. When it calls `background`:
 call(place, None, arguments)
@@ -38,7 +38,8 @@ Run with `--caps FS,Process,Clock,Env`; `sh` is the only program it starts itsel
 - **`ended` gives each job once.** Put what it returns into the conversation, or it is lost to the model.
 - **Helpers:** pass `Some(\name task. [program, argument, ...])` in place of `None`, and `tool(true)`. The command's output is the helper's
   answer. Don't offer the tool to helpers.
-- **`hidden`** variables are removed from a command's environment. A helper started through `call` gets them, since it needs a model.
+- **`keep`** names the environment variables a command gets besides the base ones (`PATH`, `HOME`, the language and so on: `baseNames()` in
+  `sunholo/worker_rpc/env`). It gets no others. A helper started through `call` gets everything, since it needs a model.
 - **A job can do whatever a shell command can.** It has no time limit.
 - `clear` stops all jobs and removes the folder. If your program was killed, call it before the first job of the next run too.
 - A job that starts a process group of its own (a daemon) gets away from `stop`.

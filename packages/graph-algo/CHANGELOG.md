@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Require AILANG 1.6.4 to match the minimum required by deque and pqueue.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

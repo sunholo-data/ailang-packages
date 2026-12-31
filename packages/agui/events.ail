@@ -1,15 +1,31 @@
 module sunholo/agui/events
 
-import std/json (Json, encode, decode, getString, get, jo, kv, js)
-import std/option (Some, None, getOrElse)
+import std/json (Json, encode, decode, getArray, getInt, getObject, getString, get, ja, jint, jo, kv, js)
+import std/option (Option, Some, None, getOrElse, isSome)
 import std/result (Result, Ok, Err, isOk, isErr)
-import std/list (map, length as listLength)
+import std/list (contains, filter, filterMap, map, length as listLength)
 import std/string (join, startsWith, endsWith)
 
+-- One question or approval a run stopped for. `reason` is "tool_call" (then `toolCallId` is set), "input_required",
+-- "confirmation" or a name of your own such as "myapp:review". `schema` is a JSON Schema for the answer.
+export type Interrupt = {id: string, reason: string, message: string, toolCallId: string, schema: Option[Json]}
+
+-- How a run ended. After Interrupted the client starts a new run whose `resume` holds the answers.
+export type Outcome = Success | Interrupted([Interrupt]) | Cancelled
+
+-- Tokens used on one model. `cached` is part of `input`, and `reasoning` is part of `output`.
+export type Usage = {provider: string, model: string, input: int, output: int, cached: int, reasoning: int}
+
 export type Event = RunStarted(string, string) | RunFinished(string, string) | RunError(string)
+  | RunEnded(string, string, Outcome, [Usage])
+  | StepStarted(string) | StepFinished(string)
   | TextStart(string) | TextContent(string, string) | TextEnd(string)
+  | ReasoningStart(string) | ReasoningTextStart(string) | ReasoningContent(string, string) | ReasoningTextEnd(string) | ReasoningEnd(string)
   | ToolStart(string, string) | ToolArgs(string, string) | ToolEnd(string)
-  | ToolResult(string, string, string) | StateSnapshot(Json) | Custom(string, Json)
+  | ToolResult(string, string, string)
+  | SubagentStarted(string, string) | SubagentFinished(string) | SubagentError(string, string)
+  | StateSnapshot(Json) | StateDelta(Json) | MessagesSnapshot(Json) | ActivitySnapshot(string, string, Json)
+  | Custom(string, Json)
 
 -- Canonical AG-UI type discriminator for each supported variant.
 export pure func eventName(e: Event) -> string
@@ -19,9 +35,29 @@ ensures { result != "" }
     RunStarted(_, _) => "RUN_STARTED", RunFinished(_, _) => "RUN_FINISHED", RunError(_) => "RUN_ERROR",
     TextStart(_) => "TEXT_MESSAGE_START", TextContent(_, _) => "TEXT_MESSAGE_CONTENT", TextEnd(_) => "TEXT_MESSAGE_END",
     ToolStart(_, _) => "TOOL_CALL_START", ToolArgs(_, _) => "TOOL_CALL_ARGS", ToolEnd(_) => "TOOL_CALL_END",
-    ToolResult(_, _, _) => "TOOL_CALL_RESULT", StateSnapshot(_) => "STATE_SNAPSHOT", Custom(_, _) => "CUSTOM"
+    ToolResult(_, _, _) => "TOOL_CALL_RESULT", StateSnapshot(_) => "STATE_SNAPSHOT", Custom(_, _) => "CUSTOM",
+    RunEnded(_, _, _, _) => "RUN_FINISHED", StepStarted(_) => "STEP_STARTED", StepFinished(_) => "STEP_FINISHED",
+    ReasoningStart(_) => "REASONING_START", ReasoningTextStart(_) => "REASONING_MESSAGE_START",
+    ReasoningContent(_, _) => "REASONING_MESSAGE_CONTENT", ReasoningTextEnd(_) => "REASONING_MESSAGE_END", ReasoningEnd(_) => "REASONING_END",
+    SubagentStarted(_, _) => "SUBAGENT_STARTED", SubagentFinished(_) => "SUBAGENT_FINISHED", SubagentError(_, _) => "SUBAGENT_ERROR",
+    StateDelta(_) => "STATE_DELTA", MessagesSnapshot(_) => "MESSAGES_SNAPSHOT", ActivitySnapshot(_, _, _) => "ACTIVITY_SNAPSHOT"
   }
 }
+
+-- Only the fields that have something in them: the schema takes no null and no unknown field.
+pure func texts(pairs: [(string, string)]) -> [{key: string, value: Json}] = filterMap(\p. match p { (k, v) => if v == "" then None else Some(kv(k, js(v))) }, pairs)
+
+pure func interruptJson(i: Interrupt) -> Json =
+  jo([kv("id", js(i.id)), kv("reason", js(i.reason))] ++ texts([("message", i.message), ("toolCallId", i.toolCallId)]) ++ (match i.schema { Some(s) => [kv("responseSchema", s)], None => [] }))
+
+pure func outcomeJson(o: Outcome) -> Json = match o {
+  Success => jo([kv("type", js("success"))]),
+  Interrupted(is) => jo([kv("type", js("interrupt")), kv("interrupts", ja(map(interruptJson, is)))]),
+  Cancelled => jo([kv("type", js("cancelled"))])
+}
+
+pure func usageJson(u: Usage) -> Json =
+  jo(texts([("provider", u.provider), ("model", u.model)]) ++ [kv("inputTokens", jint(u.input)), kv("outputTokens", jint(u.output)), kv("cachedInputTokens", jint(u.cached)), kv("reasoningTokens", jint(u.reasoning))])
 
 export pure func eventJson(e: Event) -> Json
 ensures { getOrElse(getString(result, "type"), "") == eventName(e) }
@@ -38,7 +74,22 @@ ensures { getOrElse(getString(result, "type"), "") == eventName(e) }
   ToolEnd(id) => jo([kv("type", js("TOOL_CALL_END")), kv("toolCallId", js(id))]),
   ToolResult(messageId, id, content) => jo([kv("type", js("TOOL_CALL_RESULT")), kv("messageId", js(messageId)), kv("toolCallId", js(id)), kv("content", js(content)), kv("role", js("tool"))]),
   StateSnapshot(snapshot) => jo([kv("type", js("STATE_SNAPSHOT")), kv("snapshot", snapshot)]),
-  Custom(name, value) => jo([kv("type", js("CUSTOM")), kv("name", js(name)), kv("value", value)])
+  Custom(name, value) => jo([kv("type", js("CUSTOM")), kv("name", js(name)), kv("value", value)]),
+  RunEnded(threadId, runId, outcome, usage) => jo([kv("type", js("RUN_FINISHED")), kv("threadId", js(threadId)), kv("runId", js(runId)), kv("outcome", outcomeJson(outcome))]
+    ++ (match usage { [] => [], _ => [kv("usage", ja(map(usageJson, usage)))] })),
+  StepStarted(name) => jo([kv("type", js("STEP_STARTED")), kv("stepName", js(name))]),
+  StepFinished(name) => jo([kv("type", js("STEP_FINISHED")), kv("stepName", js(name))]),
+  ReasoningStart(id) => jo([kv("type", js("REASONING_START")), kv("messageId", js(id))]),
+  ReasoningTextStart(id) => jo([kv("type", js("REASONING_MESSAGE_START")), kv("messageId", js(id)), kv("role", js("reasoning"))]),
+  ReasoningContent(id, delta) => jo([kv("type", js("REASONING_MESSAGE_CONTENT")), kv("messageId", js(id)), kv("delta", js(delta))]),
+  ReasoningTextEnd(id) => jo([kv("type", js("REASONING_MESSAGE_END")), kv("messageId", js(id))]),
+  ReasoningEnd(id) => jo([kv("type", js("REASONING_END")), kv("messageId", js(id))]),
+  SubagentStarted(id, name) => jo([kv("type", js("SUBAGENT_STARTED")), kv("subagentRunId", js(id)), kv("name", js(name))]),
+  SubagentFinished(id) => jo([kv("type", js("SUBAGENT_FINISHED")), kv("subagentRunId", js(id))]),
+  SubagentError(id, message) => jo([kv("type", js("SUBAGENT_ERROR")), kv("subagentRunId", js(id)), kv("message", js(message))]),
+  StateDelta(patch) => jo([kv("type", js("STATE_DELTA")), kv("delta", patch)]),
+  MessagesSnapshot(messages) => jo([kv("type", js("MESSAGES_SNAPSHOT")), kv("messages", messages)]),
+  ActivitySnapshot(id, kind, content) => jo([kv("type", js("ACTIVITY_SNAPSHOT")), kv("messageId", js(id)), kv("activityType", js(kind)), kv("content", content)])
   }
 }
 
@@ -60,6 +111,50 @@ ensures { startsWith(result, "data: ") && endsWith(result, "\n\n") }
   "data: ${encodeEvent(e)}\n\n"
 }
 
+-- Every element decoded, or the first thing wrong.
+@allow_empty_ok("no elements is a valid list, and where the recursion ends")
+pure func each[b](f: (Json) -> Result[b, string], xs: [Json]) -> Result[[b], string]
+ensures { listLength(xs) != 0 || isOk(result) }
+= match xs {
+  [] => Ok([]),
+  x :: rest => match (f(x), each(f, rest)) { (Err(e), _) => Err(e), (_, Err(e)) => Err(e), (Ok(b), Ok(bs)) => Ok(b :: bs) }
+}
+
+pure func interruptOf(j: Json) -> Result[Interrupt, string] {
+  let text = \key. getOrElse(getString(j, key), "")
+  if text("id") == "" || text("reason") == "" then Err("An interrupt needs an id and a reason")
+  else if text("reason") == "tool_call" && text("toolCallId") == "" then Err("A tool_call interrupt needs a toolCallId")
+  else Ok({id: text("id"), reason: text("reason"), message: text("message"), toolCallId: text("toolCallId"), schema: getObject(j, "responseSchema")})
+}
+
+pure func outcomeOf(j: Json) -> Result[Outcome, string] = match getString(j, "type") {
+  Some("success") => Ok(Success),
+  Some("cancelled") => Ok(Cancelled),
+  Some("interrupt") => match each(interruptOf, getOrElse(getArray(j, "interrupts"), [])) {
+    Ok([]) => Err("An interrupted run names no interrupt"),
+    Ok(is) => Ok(Interrupted(is)),
+    Err(e) => Err(e)
+  },
+  _ => Err("Unknown run outcome")
+}
+
+pure func usageOf(j: Json) -> Result[Usage, string] {
+  let count = \key. getOrElse(getInt(j, key), 0)
+  Ok({provider: getOrElse(getString(j, "provider"), ""), model: getOrElse(getString(j, "model"), ""), input: count("inputTokens"), output: count("outputTokens"), cached: count("cachedInputTokens"), reasoning: count("reasoningTokens")})
+}
+
+pure func finishedOf(j: Json, threadId: string, runId: string) -> Result[Event, string] = match (get(j, "outcome"), getArray(j, "usage")) {
+  (None, None) => Ok(RunFinished(threadId, runId)),
+  (o, u) => match (match o { None => Ok(Success), Some(v) => outcomeOf(v) }, each(usageOf, getOrElse(u, []))) {
+    (Ok(outcome), Ok(usage)) => Ok(RunEnded(threadId, runId, outcome, usage)),
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e)
+  }
+}
+
+-- An event whose one field holds JSON.
+pure func holding(j: Json, key: string, make: (Json) -> Event) -> Result[Event, string] = match get(j, key) { Some(v) => Ok(make(v)), None => Err("Missing ${key}") }
+
 -- Decoder deliberately rejects unsupported event variants; it does not silently
 -- convert unknown events to a supported type. Metadata is not round-tripped in v0.1.
 export pure func decodeEvent(raw: string) -> Result[Event, string]
@@ -72,8 +167,10 @@ ensures { isOk(decode(raw)) || isErr(result) }
     let toolId = getOrElse(getString(j, "toolCallId"), "");
     let threadId = getOrElse(getString(j, "threadId"), "");
     let runId = getOrElse(getString(j, "runId"), "");
+    let text = \key. getOrElse(getString(j, key), "");
+    let helper = getOrElse(getString(j, "subagentRunId"), "");
     if kind == "RUN_STARTED" && threadId != "" && runId != "" then Ok(RunStarted(threadId, runId))
-    else if kind == "RUN_FINISHED" && threadId != "" && runId != "" then Ok(RunFinished(threadId, runId))
+    else if kind == "RUN_FINISHED" && threadId != "" && runId != "" then finishedOf(j, threadId, runId)
     else if kind == "RUN_ERROR" then match getString(j, "message") {Some(s) => Ok(RunError(s)), None => Err("Missing error message")}
     else if kind == "TEXT_MESSAGE_START" && id != "" && getOrElse(getString(j, "role"), "") == "assistant" then Ok(TextStart(id))
     else if kind == "TEXT_MESSAGE_CONTENT" && id != "" then match getString(j, "delta") {Some(s) => Ok(TextContent(id, s)), None => Err("Missing text delta")}
@@ -84,42 +181,83 @@ ensures { isOk(decode(raw)) || isErr(result) }
     else if kind == "TOOL_CALL_RESULT" && toolId != "" && id != "" then match getString(j, "content") {Some(s) => Ok(ToolResult(id, toolId, s)), None => Err("Missing tool result")}
     else if kind == "STATE_SNAPSHOT" then match get(j, "snapshot") {Some(s) => Ok(StateSnapshot(s)), None => Err("Missing snapshot")}
     else if kind == "CUSTOM" && getOrElse(getString(j, "name"), "") != "" then match get(j, "value") {Some(s) => Ok(Custom(getOrElse(getString(j, "name"), ""), s)), None => Err("Missing custom value")}
+    else if kind == "STATE_DELTA" then holding(j, "delta", \v. StateDelta(v))
+    else if kind == "MESSAGES_SNAPSHOT" then holding(j, "messages", \v. MessagesSnapshot(v))
+    else if kind == "ACTIVITY_SNAPSHOT" && id != "" && text("activityType") != "" then holding(j, "content", \v. ActivitySnapshot(id, text("activityType"), v))
+    else if kind == "STEP_STARTED" && text("stepName") != "" then Ok(StepStarted(text("stepName")))
+    else if kind == "STEP_FINISHED" && text("stepName") != "" then Ok(StepFinished(text("stepName")))
+    else if kind == "REASONING_START" && id != "" then Ok(ReasoningStart(id))
+    else if kind == "REASONING_MESSAGE_START" && id != "" then Ok(ReasoningTextStart(id))
+    else if kind == "REASONING_MESSAGE_CONTENT" && id != "" && isSome(getString(j, "delta")) then Ok(ReasoningContent(id, text("delta")))
+    else if kind == "REASONING_MESSAGE_END" && id != "" then Ok(ReasoningTextEnd(id))
+    else if kind == "REASONING_END" && id != "" then Ok(ReasoningEnd(id))
+    else if kind == "SUBAGENT_STARTED" && helper != "" && text("name") != "" then Ok(SubagentStarted(helper, text("name")))
+    else if kind == "SUBAGENT_FINISHED" && helper != "" then Ok(SubagentFinished(helper))
+    else if kind == "SUBAGENT_ERROR" && helper != "" && isSome(getString(j, "message")) then Ok(SubagentError(helper, text("message")))
     else Err("Unsupported or malformed AG-UI event: ${kind}")
   }
   }
 }
 
--- A single sequential run: no overlapping messages/tools. This is a deliberately
+-- What is open at one point of a run. An empty name is nothing open.
+type Open = {thread: string, run: string, text: string, tool: string, argsEnded: bool, args: string, thought: string, thinking: bool, steps: [string], helpers: [string]}
+
+-- A single sequential run: no overlapping messages or tools. This is a deliberately
 -- narrower profile than AG-UI itself. ToolEnd closes arguments, NOT tool execution.
 export pure func validateRun(events: [Event]) -> Result[(), string]
 ensures { listLength(events) != 0 || isErr(result) }
 {
   match events {
   RunStarted(threadId, runId) :: rest =>
-    if threadId == "" || runId == "" then Err("Empty run identity") else walk(rest, threadId, runId, "", "", false, ""),
+    if threadId == "" || runId == "" then Err("Empty run identity")
+    else walk(rest, {thread: threadId, run: runId, text: "", tool: "", argsEnded: false, args: "", thought: "", thinking: false, steps: [], helpers: []}),
   _ => Err("Run must begin with RUN_STARTED")
   }
 }
 
-pure func walk(events: [Event], threadId: string, runId: string, textId: string, toolId: string, argsEnded: bool, args: string) -> Result[(), string]
+pure func closing(o: Open, threadId: string, runId: string, tool: string, rest: [Event]) -> Result[(), string] =
+  if threadId != o.thread || runId != o.run then Err("Run identity mismatch")
+  else if o.text != "" || tool != "" || o.thought != "" || o.steps != [] then Err("Unfinished stream at the end of the run")
+  else match rest {[] => Ok(()), _ => Err("Events after terminal")}
+
+pure func walk(events: [Event], o: Open) -> Result[(), string]
 ensures { listLength(events) != 0 || isErr(result) }
 {
   match events {
   [] => Err("Run missing terminal event"),
   event :: rest => match event {
     RunStarted(_, _) => Err("Nested run in sequential profile"),
-    RunFinished(t, r) => if t != threadId || r != runId || textId != "" || toolId != "" then Err("Run identity mismatch or unfinished stream") else match rest {[] => Ok(()), _ => Err("Events after terminal")},
+    RunFinished(t, r) => closing(o, t, r, o.tool, rest),
+    -- A tool call may wait for the person's word, so an interrupted run may leave one without a result.
+    RunEnded(t, r, outcome, _) => match outcome {
+      Interrupted([]) => Err("An interrupted run names no interrupt"),
+      Interrupted(_) => closing(o, t, r, if o.argsEnded then "" else o.tool, rest),
+      _ => closing(o, t, r, o.tool, rest)
+    },
     RunError(_) => match rest {[] => Ok(()), _ => Err("Events after error")},
-    TextStart(id) => if id == "" || textId != "" then Err("Invalid text start") else walk(rest, threadId, runId, id, toolId, argsEnded, args),
-    TextContent(id, _) => if textId == "" || id != textId then Err("Text delta without matching start") else walk(rest, threadId, runId, textId, toolId, argsEnded, args),
-    TextEnd(id) => if textId == "" || id != textId then Err("Text end without matching start") else walk(rest, threadId, runId, "", toolId, argsEnded, args),
-    ToolStart(id, name) => if id == "" || name == "" || toolId != "" then Err("Invalid tool start") else walk(rest, threadId, runId, textId, id, false, ""),
-    ToolArgs(id, delta) => if toolId == "" || id != toolId || argsEnded then Err("Tool arguments outside stream") else walk(rest, threadId, runId, textId, toolId, false, "${args}${delta}"),
-    ToolEnd(id) => if toolId == "" || id != toolId || argsEnded then Err("Invalid tool end") else match decode(args) {
-      Err(_) => Err("Tool arguments are not complete JSON"), Ok(_) => walk(rest, threadId, runId, textId, toolId, true, args)},
-    ToolResult(messageId, id, _) => if messageId == "" || toolId == "" || id != toolId || not argsEnded then Err("Tool result without completed arguments") else walk(rest, threadId, runId, textId, "", false, ""),
-    StateSnapshot(_) => walk(rest, threadId, runId, textId, toolId, argsEnded, args),
-    Custom(_, _) => walk(rest, threadId, runId, textId, toolId, argsEnded, args)
+    TextStart(id) => if id == "" || o.text != "" then Err("Invalid text start") else walk(rest, {o | text: id}),
+    TextContent(id, _) => if o.text == "" || id != o.text then Err("Text delta without matching start") else walk(rest, o),
+    TextEnd(id) => if o.text == "" || id != o.text then Err("Text end without matching start") else walk(rest, {o | text: ""}),
+    ReasoningStart(id) => if id == "" || o.thought != "" then Err("Invalid reasoning start") else walk(rest, {o | thought: id}),
+    ReasoningTextStart(_) => if o.thought == "" || o.thinking then Err("Invalid reasoning message start") else walk(rest, {o | thinking: true}),
+    ReasoningContent(_, _) => if not o.thinking then Err("Reasoning delta without a start") else walk(rest, o),
+    ReasoningTextEnd(_) => if not o.thinking then Err("Reasoning message end without a start") else walk(rest, {o | thinking: false}),
+    ReasoningEnd(id) => if o.thought == "" || id != o.thought || o.thinking then Err("Invalid reasoning end") else walk(rest, {o | thought: ""}),
+    ToolStart(id, name) => if id == "" || name == "" || o.tool != "" then Err("Invalid tool start") else walk(rest, {o | tool: id, argsEnded: false, args: ""}),
+    ToolArgs(id, delta) => if o.tool == "" || id != o.tool || o.argsEnded then Err("Tool arguments outside stream") else walk(rest, {o | args: "${o.args}${delta}"}),
+    ToolEnd(id) => if o.tool == "" || id != o.tool || o.argsEnded then Err("Invalid tool end") else match decode(o.args) {
+      Err(_) => Err("Tool arguments are not complete JSON"), Ok(_) => walk(rest, {o | argsEnded: true})},
+    ToolResult(messageId, id, _) => if messageId == "" || o.tool == "" || id != o.tool || not o.argsEnded then Err("Tool result without completed arguments") else walk(rest, {o | tool: "", argsEnded: false, args: ""}),
+    StepStarted(name) => if name == "" || contains(o.steps, name) then Err("Invalid step start") else walk(rest, {o | steps: name :: o.steps}),
+    StepFinished(name) => if not contains(o.steps, name) then Err("Step end without a start") else walk(rest, {o | steps: filter(\n. n != name, o.steps)}),
+    SubagentStarted(id, name) => if id == "" || name == "" || contains(o.helpers, id) then Err("Invalid subagent start") else walk(rest, {o | helpers: id :: o.helpers}),
+    SubagentFinished(id) => if not contains(o.helpers, id) then Err("Subagent end without a start") else walk(rest, {o | helpers: filter(\n. n != id, o.helpers)}),
+    SubagentError(id, _) => if not contains(o.helpers, id) then Err("Subagent error without a start") else walk(rest, {o | helpers: filter(\n. n != id, o.helpers)}),
+    StateSnapshot(_) => walk(rest, o),
+    StateDelta(_) => walk(rest, o),
+    MessagesSnapshot(_) => walk(rest, o),
+    ActivitySnapshot(_, _, _) => walk(rest, o),
+    Custom(_, _) => walk(rest, o)
   }
   }
 }
