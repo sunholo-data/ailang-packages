@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1
+
+`isEventProcessed` and `getSubscription` read their stored booleans correctly. Before, both always read `false`.
+
 ## 0.10.0
 
 Atomic usage counters. Depends on sunholo/firestore 0.8.0.

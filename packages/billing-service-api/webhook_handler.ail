@@ -13,12 +13,14 @@
 
 module sunholo/billing_service_api/webhook_handler
 
-import std/json (encode, jo, js, kv, getString)
+import std/json (encode, getString, jo, js, keys, kv)
 import std/result (Ok, Err)
 import std/option (getOrElse)
-import std/string (split, find, substring, length as strLength)
+import std/clock (now)
+import std/list (find as findIn)
+import std/string (split, find, substring, toLower, length as strLength)
 import pkg/sunholo/config/loader (optionalEnv)
-import pkg/sunholo/billing_stripe/stripe_webhook (verifyWebhook)
+import pkg/sunholo/billing_stripe/stripe_webhook (verifyWebhookAt)
 import pkg/sunholo/billing_stripe/stripe_event_mapper (mapEventToStateChange)
 import pkg/sunholo/billing_store/events_repo (isEventProcessed, recordEvent)
 import pkg/sunholo/billing_store/subscriptions_repo (putSubscription)
@@ -47,6 +49,13 @@ func webhookFindInMap(entries: [string], priceId: string) -> string =
         else webhookFindInMap(rest, priceId)
   }
 
+-- Header names can arrive in any case.
+pure func webhookSignatureHeader(headers: Json) -> string =
+  match findIn(\k. toLower(k) == "stripe-signature", keys(headers)) {
+    Some(name) => getOrElse(getString(headers, name), ""),
+    None => ""
+  }
+
 -- Handle incoming Stripe webhook
 -- @raw gives us the full HTTP request as an inline record.
 -- headers is Json (JObject) — use getString() for header access.
@@ -54,15 +63,15 @@ func webhookFindInMap(entries: [string], priceId: string) -> string =
 @route("POST", "/billing/webhooks/stripe")
 export func handleStripeWebhook(
   request: {body: string, headers: Json, method: string, path: string}
-) -> Result[string, string] ! {Net, FS, Env} =
+) -> Result[string, string] ! {Net, FS, Env, Clock} =
   let rawBody = request.body
   in if strLength(rawBody) == 0 then Err("Empty webhook body")
   else
-  let signatureHeader = getOrElse(getString(request.headers, "Stripe-Signature"), "")
+  let signatureHeader = webhookSignatureHeader(request.headers)
   in if signatureHeader == "" then Err("Missing Stripe-Signature header")
   else
   -- 1. Verify signature
-  match verifyWebhook(signatureHeader, rawBody) {
+  match verifyWebhookAt(signatureHeader, rawBody, now() / 1000) {
     Err(e) => Err("Webhook verification failed: ${e}"),
     Ok(event) =>
       -- 2. Idempotency check
@@ -77,7 +86,9 @@ export func handleStripeWebhook(
             Err(_) =>
               -- Unhandled event type — acknowledge but don't process
               Ok(encode(jo([kv("status", js("ignored"))]))),
-            Ok(change) =>
+            -- checkout.session.completed names no price, so it cannot set a plan.
+            -- The subscription events for the same purchase do.
+            Ok(change) => if change.priceId == "" then Ok(encode(jo([kv("status", js("ignored"))]))) else
               -- 4. Update subscription record
               let subResult = putSubscription({
                 provider: "stripe",
@@ -109,14 +120,17 @@ export func handleStripeWebhook(
                     Err(e) => Err("Failed to update entitlements: ${e}"),
                     Ok(_) =>
                       -- 6. Record event as processed
-                      let _ = recordEvent({
+                      -- Fail if it is not saved, so that Stripe sends it again
+                      match recordEvent({
                         provider: "stripe",
                         providerEventId: event.eventId,
                         eventType: event.eventType,
                         processed: true,
                         processedAt: ""
-                      })
-                      in Ok(encode(jo([kv("status", js("processed"))])))
+                      }) {
+                        Err(e) => Err("Failed to record event: ${e}"),
+                        Ok(_) => Ok(encode(jo([kv("status", js("processed"))])))
+                      }
                   }
               }
           }

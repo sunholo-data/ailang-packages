@@ -15,7 +15,10 @@ NEEDED = ["billing-service-api", "billing-entitlements", "billing-proposals", "b
           "config", "firebase-auth", "firestore", "gcp-auth", "http-helpers"]
 AILANG = os.environ.get("AILANG", "ailang")
 PROJECT = "test-project"
+CATALOG = [{"key": k, "name": k, "monthlyRequestLimit": n, "monthlyUnitLimit": n, "maxFileSizeMb": 10, "maxConcurrentJobs": 1, "apiAccess": True}
+           for k, n in [("free", 1), ("pro_monthly", 2), ("business_monthly", 3)]]
 docs, stripe_calls, certs = {}, [], {}
+broken = set()  # collections whose writes fail
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -38,6 +41,9 @@ class Upstream(BaseHTTPRequestHandler):
         self.reply(404, {"error": "missing"})
 
     def do_PATCH(self):
+        if self.path.split("/documents/")[-1].split("/")[0] in broken:
+            self.body()
+            return self.reply(500, {"error": "broken"})
         docs[self.path.split("/documents/")[-1].split("?")[0]] = json.loads(self.body())["fields"]
         self.reply(200, {})
 
@@ -105,8 +111,9 @@ def main():
             (folder / path).write_text(text.replace(old, new))
         app = folder / "billing-service-api"
         env = {**os.environ, "GOOGLE_CLOUD_PROJECT": PROJECT, "FIRESTORE_DATABASE": "test", "FIRESTORE_EMULATOR_HOST": up,
-               "STRIPE_SECRET_KEY": "sk_test_local", "STRIPE_WEBHOOK_SECRET": "whsec_local", "BILLING_PLAN_CATALOG": "[]",
-               "STRIPE_PRICE_MAP": "price_1=pro_monthly", "AILANG_NO_TRACE": "1"}
+               "STRIPE_SECRET_KEY": "sk_test_local", "STRIPE_WEBHOOK_SECRET": "whsec_local", "BILLING_PLAN_CATALOG": json.dumps(CATALOG),
+               "STRIPE_PRICE_MAP": "price_1=pro_monthly,price_new=business_monthly,price_old=business_monthly",
+               "BILLING_CORS_ORIGINS": "https://site.test https://two.test", "AILANG_NO_TRACE": "1"}
         subprocess.run([AILANG, "lock"], cwd=app, env=env, check=True, capture_output=True)
         lock = json.loads((app / "ailang.lock").read_text())
         for name in ["sunholo/firebase_auth", "sunholo/billing_stripe"]:
@@ -186,9 +193,12 @@ def main():
         s, r = call("POST", f"/billing/proposals/{bobs}/approval-link", bob, urls)
         check("bob approves it", s == 200 and "cus_bob" in r, (s, r))
 
+        def fresh(request_id, plan="pro_monthly"):
+            return json.loads(call("POST", "/billing/proposals", bob, {"targetPlan": plan, "requestId": request_id})[1])["proposalId"]
+
         print("values reach Stripe as values")
         extra = "&customer=cus_bob&subscription_data[trial_period_days]=365"
-        for path, body, name in [("checkout-session", {"priceId": "price_1" + extra, "successUrl": "https://site.test/?a=1" + extra, "cancelUrl": "https://site.test/" + extra}, "success_url"),
+        for path, body, name in [("checkout-session", {"priceId": "price_1", "successUrl": "https://site.test/?a=1" + extra, "cancelUrl": "https://site.test/" + extra}, "success_url"),
                                  ("portal-session", {"returnUrl": "https://site.test/?a=1" + extra}, "return_url")]:
             stripe_calls.clear()
             call("POST", "/billing/" + path, alice, body)
@@ -196,21 +206,80 @@ def main():
             check(path, form.get("customer") == ["cus_alice"] and form.get(name) == ["https://site.test/?a=1" + extra]
                   and "subscription_data[trial_period_days]" not in form, form)
 
+        print("return addresses stay on our sites")
+        bad_urls = ["https://evil.test/", "https://site.test.evil.test/", "https://site.test@evil.test/", "http://site.test/", "//evil.test/",
+                    "https://site.test:444/", "https://site.testevil/", "javascript:alert(1)", " https://site.test/", "https://evil.test/https://site.test/",
+                    "https://site.test\\@evil.test/", "*"]
+        stripe_calls.clear()
+        for name, path, body in [("successUrl", "checkout-session", {"priceId": "price_1", **urls}), ("cancelUrl", "checkout-session", {"priceId": "price_1", **urls}),
+                                 ("returnUrl", "portal-session", {}), ("successUrl", f"proposals/{fresh('u1')}/approval-link", urls), ("cancelUrl", f"proposals/{fresh('u2')}/approval-link", urls)]:
+            got = [call("POST", "/billing/" + path, bob, {**body, name: u})[0] for u in bad_urls]
+            check(f"{path.split('/')[0]} {name}", got == [400] * len(bad_urls), got)
+        check("nothing reached Stripe", not stripe_calls, stripe_calls)
+        got = [call("POST", "/billing/portal-session", bob, {"returnUrl": u})[0] for u in ["https://site.test", "https://site.test/a", "https://two.test/?b=1"]]
+        check("both our sites are accepted", got == [200] * 3, got)
+        check("checkout without a cancel address", call("POST", "/billing/checkout-session", bob, {"priceId": "price_1", "successUrl": urls["successUrl"]})[0] == 200)
+
+        print("only advertised prices are sold")
+        config = json.loads(call("GET", "/billing/config")[1])
+        advertised = (json.loads(config["result"]) if "result" in config else config)["prices"]
+        check("config advertises the first price of each plan", advertised == {"pro_monthly": "price_1", "business_monthly": "price_new"}, advertised)
+        got = [call("POST", "/billing/checkout-session", bob, {"priceId": p, **urls})[0] for p in advertised.values()]
+        check("those can be bought", got == [200, 200], got)
+        stripe_calls.clear()
+        got = [call("POST", "/billing/checkout-session", bob, {"priceId": p, **urls})[0] for p in ["price_old", "price_private", "pro_monthly", "price_1,", "price_1=pro_monthly", "=", " price_1"]]
+        check("an old, private or malformed price is refused", got == [400] * 7, got)
+        got = [call("POST", f"/billing/proposals/{fresh('x' + p, p)}/approval-link", bob, urls)[0] for p in ["price_old", "price_private", "price_1", "nope"]]
+        check("a proposal cannot name a price as its plan", got == [400] * 4, got)
+        check("nothing reached Stripe", not stripe_calls, stripe_calls)
+
         print("bad input and the webhook")
         check("invalid JSON", call("POST", "/billing/portal-session", alice, "{")[0] == 400)
         check("missing price", call("POST", "/billing/checkout-session", alice, urls)[0] == 400)
         s, r = call("POST", "/billing/webhooks/stripe", None, '{"id":"evt_1"}')
         check("unsigned webhook is refused", s >= 400 or "Missing Stripe-Signature" in r, (s, r))
-        event = json.dumps({"id": "evt_1", "type": "unknown.event", "data": {"object": {}}})
-        stamp = str(int(time.time()))
-        def hook(secret):
+        def hook(event, secret=b"whsec_local", age=0, stamp=None, header="Stripe-Signature"):
+            event, stamp = json.dumps(event), str(int(time.time()) - age) if stamp is None else stamp
             sig = hmac.new(secret, f"{stamp}.{event}".encode(), hashlib.sha256).hexdigest()
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/billing/webhooks/stripe", event.encode(), {"Stripe-Signature": f"t={stamp},v1={sig}"})
-            try:
-                with urllib.request.urlopen(req, timeout=10) as r: return r.status, r.read().decode()
-            except urllib.error.HTTPError as e: return e.code, e.read().decode()
-        check("wrongly signed webhook is refused", "ignored" not in hook(b"wrong")[1], hook(b"wrong"))
-        check("signed webhook still works", "ignored" in hook(b"whsec_local")[1], hook(b"whsec_local"))
+            with socket.create_connection(("127.0.0.1", port), 10) as c:  # raw, so the header name keeps its case
+                c.sendall((f"POST /billing/webhooks/stripe HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {len(event)}\r\n"
+                           f"{header}: t={stamp},v1={sig}\r\n\r\n{event}").encode())
+                r = b"".join(iter(lambda: c.recv(65536), b"")).decode()
+            return int(r.split()[1]), r.split("\r\n\r\n", 1)[1]
+        def sub(n, kind="customer.subscription.updated", price="price_1", who="carol"):
+            return {"id": f"evt_{n}", "type": kind, "data": {"object": {"id": "sub_1", "status": "active", "metadata": {"principalId": who},
+                    "items": {"data": [{"price": {"id": price}}]}}}}
+        unknown = {"id": "evt_1", "type": "unknown.event", "data": {"object": {}}}
+        s, r = hook(unknown, b"wrong")
+        check("wrongly signed webhook is refused", s >= 400 and "ignored" not in r, (s, r))
+        s, r = hook(unknown)
+        check("signed webhook still works", s == 200 and "ignored" in r, (s, r))
+        before = dict(docs)
+        got = [hook(sub("old"), **k)[0] for k in [{"age": 301}, {"age": 86400}, {"age": -400}, {"stamp": "soon"}, {"stamp": ""}, {"stamp": "-1"}]]
+        check("an old, future or undated webhook is refused", all(x >= 400 for x in got) and docs == before, got)
+        s, r = hook(sub("late"), age=240)
+        check("a webhook four minutes late is accepted", s == 200 and "processed" in r, (s, r))
+        got = [hook(sub("case" + h), header=h)[0] for h in ["stripe-signature", "STRIPE-SIGNATURE"]]
+        check("the header name can be in any case", got == [200, 200], got)
+        broken.add("billing_events")
+        s, r = hook(sub("unsaved"))
+        check("an event that cannot be recorded is reported as failed", s >= 400, (s, r))
+        broken.clear()
+        s, r = hook(sub("unsaved"))
+        check("and succeeds when Stripe sends it again", s == 200 and "processed" in r and "already" not in r, (s, r))
+        s, r = hook(sub("unsaved"))
+        check("a repeat is not applied twice", s == 200 and "already_processed" in r, (s, r))
+        plan = lambda who: docs.get("entitlements/" + who, {}).get("plan", {}).get("stringValue")
+        hook(sub("legacy", price="price_old", who="dave"))
+        check("a subscriber on an old price keeps the plan", plan("dave") == "business_monthly", plan("dave"))
+        hook(sub("s1", "customer.subscription.created", who="erin"))
+        first = plan("erin")
+        hook({"id": "evt_s2", "type": "checkout.session.completed", "data": {"object": {"id": "cs_1", "subscription": "sub_1", "metadata": {"principalId": "erin"}}}})
+        check("finishing checkout does not reset the plan", first == plan("erin") == "pro_monthly", (first, plan("erin")))
+        gone = sub("s3", "customer.subscription.deleted", who="erin")
+        gone["data"]["object"]["status"] = "canceled"
+        hook(gone)
+        check("cancelling ends the plan", plan("erin") == "free", plan("erin"))
         check("the log holds no token", alice not in (folder / "server.log").read_text())
         if failed: print((folder / "server.log").read_text()[-2500:])
     finally:
