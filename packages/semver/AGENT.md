@@ -8,7 +8,7 @@ Pure SemVer 2.0.0 parser, formatter, comparator, bumper, and constraint range ma
 import pkg/sunholo/semver/semver (
   SemVer, SemVerError, InvalidVersion, InvalidRange,
   isValid, makeVersion, parse, format, compare,
-  bumpMajor, bumpMinor, bumpPatch, satisfies, maxSatisfying
+  bumpMajor, bumpMinor, bumpPatch, satisfies, satisfiesChecked, validRange, maxSatisfying
 )
 ```
 
@@ -23,6 +23,8 @@ import pkg/sunholo/semver/semver (
 - `compare(a: SemVer, b: SemVer) -> int ! {}` — `-1 | 0 | 1`; ignores build metadata; implements full §11.4.2 prerelease precedence.
 - `bumpMajor(v: SemVer) -> SemVer ! {}`, `bumpMinor`, `bumpPatch` — Z3-verified; clears prerelease and build metadata.
 - `satisfies(v: SemVer, range: string) -> bool ! {}` — supports `=`, `>`, `>=`, `<`, `<=`, `^`, `~`, `*`/`x`/`X`, bare exact version, comma/space AND, and `||` OR.
+- `satisfiesChecked(v: SemVer, range: string) -> Result[bool, SemVerError] ! {}` — same answer as `satisfies` on a well-formed range; `Err(InvalidRange(msg))` names the first bad part (e.g. `invalid comparator '>=banana'`) for a malformed range, an `empty range`, or an `empty OR clause`.
+- `validRange(range: string) -> Result[(), SemVerError] ! {}` — range check without matching a version; same `InvalidRange` reporting.
 - `maxSatisfying(versions: [SemVer], range: string) -> Option[SemVer] ! {}`
 
 ## Effects & Limitations
