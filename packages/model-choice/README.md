@@ -15,4 +15,4 @@ key ANTHROPIC_API_KEY op read -n "op://Vault/Item/credential"
 ailang install sunholo/model_choice
 ```
 
-`uvx pytest run_test.py` tests it with real files and commands.
+`harness-tests/run model-choice` in the repository tests it with real files and commands.

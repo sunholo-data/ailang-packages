@@ -1,0 +1,85 @@
+module sunholo/context/parts
+
+-- What a model's context is made of. Sizes are in characters, and `counted` turns them into tokens. Pure.
+import std/ai (Message, ToolSchema)
+import std/list (any, filter, find as findIn, flatMap, foldl, map, length as count)
+import std/option (Some, None)
+import std/string (find, join, length, split, startsWith, substring)
+import pkg/sunholo/compaction/log (Entry, Counted, isPerson, sent)
+import pkg/sunholo/compaction/room (tokens)
+
+export type Group = Harness | Skills | Tools | Instructions | Conversation deriving (Eq)
+
+-- `kind` is where it comes from: "in every folder", say, or "MCP server x".
+export type Part = { group: Group, kind: string, name: string, size: int } deriving (Eq)
+
+-- `real` is true if the provider has counted, and false for a guess from the length.
+export type Counts = { parts: [Part], total: int, real: bool } deriving (Eq)
+
+pure func after(s: string, i: int) -> string = substring(s, i, length(s))
+
+-- The text before a mark, and from the mark on.
+pure func cut(s: string, mark: string) -> (string, string) tests [(("a#b", "#"), ("a", "#b")), (("ab", "#"), ("ab", ""))] {
+  let i = find(s, mark)
+  if i < 0 then (s, "") else (substring(s, 0, i), after(s, i))
+}
+
+pure func part(group: Group, kind: string, name: string, text: string) -> [Part] = if text == "" then [] else [{ group: group, kind: kind, name: name, size: length(text) }]
+
+pure func fileMark() -> string = "\n\n# Instructions from "
+
+pure func files(text: string) -> [Part] = flatMap(\t. if t == "" then [] else match cut(t, "\n") { (path, _) => part(Instructions, "", path, "${fileMark()}${t}") }, split(text, fileMark()))
+
+-- A line that isn't a skill's belongs to the one before it, or to the heading.
+pure func skills(text: string, kindOf: string -> string) -> [Part] = foldl(\out l. {
+  let (name, _) = cut(substring(l, 2, if length(l) < 2 then 2 else length(l)), ":")
+  if startsWith(l, "- ") && name != "" then out ++ [{ group: Skills, kind: kindOf(name), name: name, size: length(l) + 1 }] else out ++ (if l == "" then [] else [{ group: Skills, kind: "", name: "", size: length(l) + 1 }])
+}, [], split(text, "\n"))
+
+-- A system prompt with the headings that sunholo packages give it: "# Extensions", "# Skills" and, last, "# Instructions from FILE".
+-- What comes before them is the harness's own. `kindOf` says where the skill with a name comes from.
+export pure func ofPrompt(text: string, kindOf: string -> string) -> [Part] ! {} {
+  let (mine, theirs) = cut(text, fileMark())
+  let (before, listed) = cut(mine, "\n\n# Skills\n")
+  let (own, guide) = cut(before, "\n\n# Extensions\n")
+  part(Harness, "", "its own instructions", own) ++ part(Harness, "", "how to write extensions", guide) ++ skills(listed, kindOf) ++ files(theirs)
+}
+
+-- `kindOf` gives "" for a tool that is built in.
+export pure func ofTools(tools: [ToolSchema], kindOf: string -> string) -> [Part] ! {}
+ensures { count(result) == count(tools) }
+= map(\t. { group: Tools, kind: match (kindOf(t.name), split(t.name, "__")) { ("", "mcp" :: server :: _) => "MCP server ${server}", ("", _) => "built in", (k, _) => k }, name: t.name, size: length(t.name) + length(t.description) + length(t.parameters) }, tools)
+
+pure func toolOf(ms: [Message], id: string) -> string = match findIn(\c. c.id == id, flatMap(\m. m.tool_calls, ms)) { Some(c) => c.name, None => "a tool" }
+
+pure func ofMessage(ms: [Message], m: Message) -> [Part] = match m.role {
+  "system" => [],
+  "tool" => part(Conversation, "results", "results of ${toolOf(ms, m.tool_call_id)}", m.content),
+  "assistant" => part(Conversation, "", "its replies", m.content) ++ part(Conversation, "", "its tool calls", join("", map(\c. "${c.name}${c.arguments}", m.tool_calls))),
+  _ => part(Conversation, "", if isPerson(m) then "your messages" else "notes from the harness", m.content)
+}
+
+-- Parts with the same name together, in the order they came.
+export pure func together(ps: [Part]) -> [Part] ! {}
+tests [([{ group: Tools, kind: "", name: "a", size: 1 }, { group: Tools, kind: "", name: "b", size: 2 }, { group: Tools, kind: "", name: "a", size: 3 }], [{ group: Tools, kind: "", name: "a", size: 4 }, { group: Tools, kind: "", name: "b", size: 2 }]), ([], [])] {
+  foldl(\out p. if any(\o. o.group == p.group && o.name == p.name, out) then map(\o. if o.group == p.group && o.name == p.name then { o | size: o.size + p.size } else o, out) else out ++ [p], [], ps)
+}
+
+-- The conversation as it is sent now, so without what was left out. The system prompt is not in it: give that to `ofPrompt`.
+export pure func ofLog(log: [Entry]) -> [Part] ! {} {
+  let ms = sent(log)
+  together(flatMap(\m. ofMessage(ms, m), ms))
+}
+
+export pure func sum(ps: [Part]) -> int ! {} = foldl(\n p. n + p.size, 0, ps)
+
+-- In tokens. The total is the provider's own count, and each part gets a share by its length. Before the first reply there is no
+-- count, and it is a guess of three characters for each token.
+export pure func counted(ps: [Part], log: [Entry]) -> Counts ! {}
+ensures { count(result.parts) == count(ps) }
+{
+  let real = any(\e. match e { Counted(n) => n > 0, _ => false }, log)
+  let all = sum(ps)
+  let total = if real then tokens(log) else (all + 2) / 3
+  { parts: map(\p. { p | size: if all == 0 then 0 else p.size * total / all }, ps), total: total, real: real }
+}

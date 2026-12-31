@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Reading a folder that may not be read gives the model an error. Before, it ended the whole harness.
+
 ## 0.2.0
 
 Security fix. Commands the model writes got every environment variable except six model keys. Other keys, such as those for AWS, GitHub or a

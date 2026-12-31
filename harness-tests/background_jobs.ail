@@ -1,0 +1,136 @@
+module sunholo/harness_tests/background_jobs
+
+-- Real jobs, through the tool. Each use is a program of its own, as in a harness that starts one for each message.
+import std/clock (now, sleep)
+import std/env (getEnvOr)
+import std/fs (fileExists, readFile)
+import std/io (exit)
+import std/json (Json, encode, ja, jb, jint, jo, js, kv)
+import std/list (drop, length as count, map)
+import std/option (getOrElse)
+import std/string (contains, endsWith, join, length, split, stringToInt, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, sh, start as run, until)
+
+-- The folder of the test, and the process that the jobs belong to.
+type Here = { d: string, owner: int }
+
+func do(h: Here, calls: [Json], clear: bool, keep: [string]) -> string ! {Env, Process} {
+  let place = jo([kv("dir", js("${h.d}/jobs")), kv("owner", jint(h.owner)), kv("keep", ja(map(js, keep)))])
+  let args = ailang(getEnvOr("CHECK_HERE", "."), "programs/background_jobs.ail", "IO,FS,Process,Clock", jo([kv("place", place), kv("calls", ja(map(\c. js(encode(c)), calls))), kv("clear", jb(clear))]))
+  let r = run(h.d, [("MY_KEY", "secret"), ("MY_OWN", "seen")], "ailang", args, 60000)
+  if r.code == 0 then r.out else "code ${show(r.code)}: ${r.err}"
+}
+
+func calls(h: Here, cs: [Json]) -> string ! {Env, Process} = do(h, cs, false, [])
+
+pure func job(name: string, command: string) -> Json = jo([kv("do", js("start")), kv("name", js(name)), kv("command", js(command))])
+
+pure func about(what: string, name: string) -> Json = jo([kv("do", js(what)), kv("name", js(name))])
+
+pure func wait(seconds: int) -> Json = jo([kv("do", js("wait")), kv("seconds", jint(seconds))])
+
+pure func waiting() -> Json = jo([kv("do", js("wait"))])
+
+-- Afterwards no job is left, and the owner is gone too.
+func owned(test: Here -> string ! {Clock, Env, FS, Process}) -> string -> string ! {Clock, Env, FS, Process} = \d. {
+  let pid = trim(sh(d, "sleep 120 >/dev/null 2>&1 & echo $!", []).out)
+  let h = { d: d, owner: getOrElse(stringToInt(pid), 0) }
+  let said = test(h)
+  let _ = do(h, [], true, [])
+  let _ = sh(d, "kill -9 \"$1\" 2>/dev/null", [pid])
+  said
+}
+
+pure func beat() -> string = "echo ready; while true; do echo x >> beat; sleep 0.1; done"
+
+func size(h: Here) -> int ! {FS} = if fileExists("${h.d}/beat") then length(readFile("${h.d}/beat")) else 0
+
+func alive(h: Here) -> bool ! {Clock, FS} {
+  let before = size(h)
+  sleep(500)
+  size(h) > before
+}
+
+func beating(h: Here) -> bool ! {Clock, FS} = until(15000, \_. size(h) > 0)
+
+func hasEnded(h: Here, name: string) -> bool ! {Clock, FS} = until(15000, \_. fileExists("${h.d}/jobs/${name}/ended"))
+
+func toldOnce(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let out = calls(h, [job("slow", "echo hello; sleep 1.5; echo bye >&2; exit 3")])
+  let running = calls(h, [about("check", "slow")])
+  let over = hasEnded(h, "slow")
+  let news = calls(h, [])
+  all([has(out, "Started slow."), isTrue("no news yet: ${out}", endsWith(out, "NEWS \n")), has(running, "slow: running for"), isTrue("it ended", over),
+    has(news, "NEWS Background job slow: ended with code 3 after"), isTrue("its output: ${news}", endsWith(news, "hello\nbye\n")), same("told once", calls(h, []), "NEWS \n")])
+}
+
+func firstEnds(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let began = now()
+  let out = calls(h, [job("quick", "sleep 0.5; echo done"), job("long", "sleep 60"), wait(30)])
+  let took = now() - began
+  all([has(out, "Background job quick: done after"), isTrue("quick enough: ${show(took)} ms", took < 15000), has(calls(h, [wait(1)]), "Nothing has ended yet:\nlong: running")])
+}
+
+func everything(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let _ = calls(h, [job("beat", "(${beat()}) & wait")])
+  let began = beating(h) && alive(h)
+  let out = calls(h, [about("stop", "beat")])
+  all([isTrue("it ran", began), has(out, "Stopped beat. The end of its output:\nready"), isTrue("it is gone", not alive(h)), has(calls(h, [about("stop", "beat")]), "error: no job called beat is running")])
+}
+
+func ignoring(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let _ = calls(h, [job("beat", "trap '' TERM; ${beat()}")])
+  let began = beating(h)
+  let _ = calls(h, [about("stop", "beat")])
+  all([isTrue("it ran", began), isTrue("it is gone", not alive(h))])
+}
+
+func ownerGone(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let _ = calls(h, [job("beat", beat())])
+  let began = beating(h)
+  let _ = sh(h.d, "kill -9 \"$1\"", [show(h.owner)])
+  let over = hasEnded(h, "beat")
+  all([isTrue("it ran", began), isTrue("it was ended", over), isTrue("it is gone", not alive(h))])
+}
+
+func clearing(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let _ = calls(h, [job("beat", beat()), job("other", "sleep 60")])
+  let began = beating(h)
+  let out = do(h, [], true, [])
+  all([isTrue("it ran", began), has(out, "cleared 2"), isTrue("it is gone", not alive(h)), isTrue("nothing is left", not fileExists("${h.d}/jobs"))])
+}
+
+func names(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let out = calls(h, [job("a", "sleep 60"), job("a", "echo no"), about("check", "b")])
+  all([has(out, "error: there is a job called a already"), has(out, "error: there is no job called b; there is a")])
+}
+
+func usedAgain(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let out = calls(h, [job("a", "echo first"), waiting(), job("a", "sleep 0.5; echo second"), about("check", "a"), waiting()])
+  all([has(out, "a: running"), same("done twice: ${out}", count(split(out, "Background job a: done")), 3), lacks(join("", drop(1, split(out, "a: running"))), "first")])
+}
+
+func notGiven(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let out = do(h, [jo([kv("do", js("start")), kv("name", js("h")), kv("task", js("look; $(echo x)"))]), job("k", "echo key:$MY_KEY.$MY_OWN"), waiting(), waiting()], false, ["MY_OWN"])
+  all([has(out, "did look; $(echo x) with a key"), has(out, "key:.seen"), lacks(out, "secret")])
+}
+
+func longOutput(h: Here) -> string ! {Clock, Env, FS, Process} {
+  let out = calls(h, [job("n", "seq 1 20000"), waiting()])
+  all([isTrue("short enough: ${show(length(out))}", length(out) < 9000), has(out, "\n...\n"), isTrue("the end is there", endsWith(trim(out), "20000\nNEWS"))])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("a job goes on, and is told once", owned(toldOnce)),
+  ("wait ends with the first job", owned(firstEnds)),
+  ("stop takes everything with it", owned(everything)),
+  ("a job that ignores the request is killed", owned(ignoring)),
+  ("jobs stop when the owner is gone", owned(ownerGone)),
+  ("clear stops all and leaves nothing", owned(clearing)),
+  ("names", owned(names)),
+  ("a name can be used again", owned(usedAgain)),
+  ("a helper, and what a job does not get", owned(notGiven)),
+  ("long output is cut at a line", owned(longOutput))
+], 6, 60))
