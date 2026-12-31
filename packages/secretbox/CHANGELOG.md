@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- `openString` returns `Err(InvalidFormat(_))` when the decrypted bytes are not valid UTF-8. Before, it returned `Ok` with a string that is not valid text. Use `open` for binary data. Boxes made by `sealString` are not affected.
+- Requires AILANG 1.9.0, for `std/bytes.toStringChecked`.
+
 ## 0.1.2
 
 - `AGENT.md`: the AILANG version needed is 1.7.0, as `ailang.toml` says, not 1.8.0. No behaviour change.
