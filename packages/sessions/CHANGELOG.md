@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Every line says when it was written, as `timestamp`. **Breaking:** the functions of `store` that write need `Clock` for it, so add it to the effects of yours that call them.
+
+## 0.2.2
+
+- Uses `sunholo/compaction` 0.2.2, which no longer leaves results out when the model wrote no notes on them.
+
 ## 0.2.1
 
 - With `sunholo/compaction` 0.2.1.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- `coxPh` is about two to three times faster when AILANG compiles it (`AILANG_COMPILE=on` or `always`). Results are the same, to the last digit.
+
 ## 0.2.0
 
 - New: `coxPh`, a Cox model with any number of covariates, Efron or Breslow ties, 95% limits of the hazard ratios and a likelihood-ratio test. It reports `converged: false` if no estimate exists.

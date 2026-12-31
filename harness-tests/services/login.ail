@@ -1,0 +1,169 @@
+module sunholo/harness_tests/services/login
+
+-- An MCP server and the service that signs people in for it, at one address. It is as strict as the spec lets it be.
+-- `Odd` makes it misbehave.
+import std/bytes as B
+import std/clock (now)
+import std/crypto (sha256Raw)
+import std/json (Json, JNull, encode, get, getArray, getOr, getString, ja, jb, jint, jo, js, kv)
+import std/list (contains as holds, filter, find as findIn, foldl, length as count, map)
+import std/net (parseQuery, urlEncodeForm)
+import std/option (None, Some, getOrElse)
+import std/string (find, length, replace, startsWith, substring)
+import pkg/sunholo/harness_test/web (Answer, Request, answer, header, json)
+
+type Field = { key: string, value: Json }
+
+-- "" and [] stand for what an honest service does. In `service`, `gives` and `token`, null takes a field away, and in
+-- `back` None does. `lasts` and `says` are in seconds: how long a token works, and how long the service says it does.
+export type Odd = {
+  silent: bool, open: bool, denies: bool, closed: bool, down: bool, resourceAt: string, serviceAt: string, resource: string, sendsTo: string, meta: string, issuer: string, page: string,
+  service: [Field], gives: [Field], token: [Field], back: [(string, Option[string])], lasts: int, says: int, slow: int, uses: int
+}
+
+export pure func honest() -> Odd =
+  { silent: false, open: false, denies: false, closed: false, down: false, resourceAt: "", serviceAt: "", resource: "", sendsTo: "", meta: "", issuer: "", page: "", service: [], gives: [], token: [], back: [], lasts: 3600, says: -1, slow: 0, uses: 1000000 }
+
+type Query = [{ name: string, value: string }]
+
+-- `way` is how its secret must come: "client_secret_basic" is in the header, and "client_secret_post" in the form.
+type Client = { id: string, secret: string, way: string, redirects: [string] }
+
+-- `access` has when each token ends, and `refresh` who may use it: nobody a second time. `log` is what was asked, oldest first.
+export type Service = { me: string, odd: Odd, n: int, codes: [(string, Query)], clients: [Client], access: [(string, int)], refresh: [(string, string)], uses: [(string, int)], log: [string], asked: Query }
+
+export pure func service(me: string, odd: Odd) -> Service = { me: me, odd: odd, n: 0, codes: [], clients: [], access: [], refresh: [], uses: [], log: [], asked: [] }
+
+pure func otherwise(s: string, usual: string) -> string = if s == "" then usual else s
+
+export pure func field(q: Query, name: string) -> string = match filter(\p. p.name == name, q) { [p] => p.value, _ => "" }
+
+pure func found[a](ps: [(string, a)], key: string) -> Option[a] = match findIn(\(k, _). k == key, ps) { Some((_, v)) => Some(v), None => None }
+
+pure func without[a](ps: [(string, a)], key: string) -> [(string, a)] = filter(\(k, _). k != key, ps)
+
+pure func changed(fields: [Field], more: [Field]) -> Json =
+  jo(filter(\f. f.value != JNull, foldl(\fs m. filter(\f. f.key != m.key, fs) ++ [m], fields, more)))
+
+pure func texts(ts: [string]) -> Json = ja(map(js, ts))
+
+pure func wrong(why: string) -> Answer = json("400 Bad Request", jo([kv("error", js(why)), kv("error_description", js("not here"))]))
+
+pure func resourceOf(s: Service) -> string = otherwise(s.odd.resource, "${s.me}/mcp")
+
+export func serve(s0: Service, r: Request) -> (Service, Answer) ! {Clock} {
+  let i = find(r.path, "?")
+  let path = if i < 0 then r.path else substring(r.path, 0, i)
+  let q = if i < 0 then [] else parseQuery(substring(r.path, i + 1, length(r.path)))
+  let s = { s0 | log: s0.log ++ ["${r.method} ${path}"] }
+  let nothing = json("404 Not Found", jo([]))
+  if r.method == "GET" && path == otherwise(s.odd.resourceAt, "/.well-known/oauth-protected-resource/mcp") then
+    (s, json("200 OK", jo([kv("resource", js(resourceOf(s))), kv("authorization_servers", texts([otherwise(s.odd.sendsTo, "${s.me}/as")])), kv("scopes_supported", texts(["read", "write"]))])))
+  else if r.method == "GET" && path == otherwise(s.odd.serviceAt, "/.well-known/oauth-authorization-server/as") then
+    (s, json("200 OK", changed([
+      kv("issuer", js(otherwise(s.odd.issuer, "${s.me}/as"))), kv("authorization_endpoint", js("${s.me}/authorize?x=1")), kv("token_endpoint", js("${s.me}/token")), kv("registration_endpoint", js("${s.me}/register")),
+      kv("code_challenge_methods_supported", texts(["S256"])), kv("scopes_supported", texts(["read", "write", "offline_access"])), kv("authorization_response_iss_parameter_supported", jb(true))
+    ], s.odd.service)))
+  else match (r.method, path) {
+    ("GET", "/authorize") => authorize({ s | asked: q }, q),
+    ("POST", "/register") => register(s, r.json),
+    ("POST", "/token") => token(s, r),
+    ("POST", "/mcp") => mcp(s, r),
+    _ => (s, nothing)
+  }
+}
+
+pure func authorize(s: Service, q: Query) -> (Service, Answer) {
+  let id = field(q, "client_id")
+  let to = field(q, "redirect_uri")
+  let known = (s.odd.page != "" && id == s.odd.page) || (match findIn(\c. c.id == id, s.clients) { Some(c) => holds(c.redirects, to), None => false })
+  let good = known && field(q, "x") == "1" && field(q, "response_type") == "code" && field(q, "code_challenge_method") == "S256" && length(field(q, "code_challenge")) == 43
+    && length(field(q, "state")) >= 32 && field(q, "resource") == resourceOf(s)
+  if not good then (s, answer("400 Bad Request", "text/plain", "bad request")) else {
+    let code = "code+/ -${show(s.n)}"
+    let said = if s.odd.denies then [("error", Some("access_denied")), ("error_description", Some("No, thanks"))] else [("code", Some(code))]
+    let usual = [("state", Some(field(q, "state"))), ("iss", Some("${s.me}/as"))] ++ said
+    let all = foldl(\ps (k, v). without(ps, k) ++ [(k, v)], usual, s.odd.back)
+    let back = foldl(\ps (k, v). match v { Some(x) => ps ++ [{ name: k, value: x }], None => ps }, [], all)
+    ({ s | n: s.n + 1, codes: (code, q) :: s.codes }, { answer("302 Found", "text/plain", "") | headers: ["Location: ${to}?${urlEncodeForm(back)}", "Content-Length: 0"] })
+  }
+}
+
+pure func register(s: Service, c: Json) -> (Service, Answer) =
+  if s.odd.closed || getString(c, "application_type") != Some("native") || getOrElse(getString(c, "client_name"), "") == "" then (s, wrong("invalid_redirect_uri")) else {
+    let id = "client-${show(s.n)}"
+    let uris = getOr(c, "redirect_uris", ja([]))
+    let given = \k. getOrElse(getString(jo(s.odd.gives), k), "")
+    let client = { id: id, secret: given("client_secret"), way: given("token_endpoint_auth_method"), redirects: foldl(\us j. match getString(jo([kv("u", j)]), "u") { Some(u) => u :: us, None => us }, [], getOrElse(getArray(c, "redirect_uris"), [])) }
+    ({ s | n: s.n + 1, clients: client :: s.clients }, json("201 Created", changed([kv("client_id", js(id)), kv("redirect_uris", uris)], s.odd.gives)))
+  }
+
+-- The name and the secret, from the header or the form.
+pure func who(r: Request, f: Query) -> (string, string) {
+  let auth = header(r, "authorization")
+  if auth == "" then (field(f, "client_id"), field(f, "client_secret")) else {
+    let both = match B.fromBase64(replace(auth, "Basic ", "")) { Some(b) => B.toString(b), None => "" }
+    let i = find(both, ":")
+    -- Both are encoded as in a form.
+    let plain = \x. field(parseQuery("v=${x}"), "v")
+    if i < 0 then ("", "") else (plain(substring(both, 0, i)), plain(substring(both, i + 1, length(both))))
+  }
+}
+
+func token(s: Service, r: Request) -> (Service, Answer) ! {Clock} = if s.odd.down then (s, answer("503 Service Unavailable", "text/plain", "busy")) else {
+  let f = parseQuery(r.body)
+  let (id, secret) = who(r, f)
+  let good = match findIn(\c. c.id == id, s.clients) {
+    Some(c) => secret == c.secret && (c.secret == "" || c.way == (if header(r, "authorization") == "" then "client_secret_post" else "client_secret_basic")),
+    None => secret == ""
+  }
+  if not good || field(f, "resource") != resourceOf(s) then (s, json("401 Unauthorized", jo([kv("error", js("invalid_client"))])))
+  else if field(f, "grant_type") == "authorization_code" then {
+    let code = field(f, "code")
+    let after = { s | codes: without(s.codes, code) }
+    let proof = replace(B.toBase64URL(sha256Raw(B.fromString(field(f, "code_verifier")))), "=", "")
+    match found(s.codes, code) {
+      Some(q) if field(q, "client_id") == id && field(q, "redirect_uri") == field(f, "redirect_uri") && field(q, "code_challenge") == proof => gives(after, id),
+      _ => (after, wrong("invalid_grant"))
+    }
+  } else {
+    let old = field(f, "refresh_token")
+    -- Used twice, or never given: the whole login ends.
+    if found(s.refresh, old) != Some(id) then ({ s | access: [], refresh: [] }, wrong("invalid_grant")) else {
+      let (after, a) = gives({ s | refresh: (old, "used") :: without(s.refresh, old) }, id)
+      (after, { a | delay: s.odd.slow })
+    }
+  }
+}
+
+func gives(s: Service, id: string) -> (Service, Answer) ! {Clock} {
+  let access = "access-${show(s.n)}"
+  let refresh = "refresh-${show(s.n)}"
+  let says = if s.odd.says < 0 then s.odd.lasts else s.odd.says
+  ({ s | n: s.n + 1, access: (access, now() + s.odd.lasts * 1000) :: s.access, refresh: (refresh, id) :: s.refresh },
+    json("200 OK", changed([kv("access_token", js(access)), kv("token_type", js("Bearer")), kv("expires_in", jint(says)), kv("refresh_token", js(refresh))], s.odd.token)))
+}
+
+func mcp(s0: Service, r: Request) -> (Service, Answer) ! {Clock} {
+  let t = replace(header(r, "authorization"), "Bearer ", "")
+  let used = getOrElse(found(s0.uses, t), 0) + 1
+  -- A token may end in the middle of a session.
+  let s = { s0 | uses: (t, used) :: without(s0.uses, t), access: if used > s0.odd.uses then without(s0.access, t) else s0.access }
+  let good = match found(s.access, t) { Some(until) => until > now(), None => false }
+  if not s.odd.open && not good then {
+    let how = "WWW-Authenticate: Bearer error=\"invalid_token\", resource_metadata=\"${otherwise(s.odd.meta, "${s.me}/.well-known/oauth-protected-resource/mcp")}\", scope=\"read\""
+    let a = json("401 Unauthorized", jo([]))
+    (s, if s.odd.silent then a else { a | headers: how :: a.headers })
+  } else (s, match get(r.json, "id") {
+    None => answer("202 Accepted", "application/json", ""),
+    Some(id) => {
+      let empty = jo([kv("type", js("object")), kv("properties", jo([]))])
+      let result = match getOrElse(getString(r.json, "method"), "") {
+        "initialize" => jo([kv("protocolVersion", js("2025-06-18")), kv("capabilities", jo([kv("tools", jo([]))])), kv("serverInfo", jo([kv("name", js("t")), kv("version", js("1"))]))]),
+        "tools/list" => jo([kv("tools", ja([jo([kv("name", js("who")), kv("description", js("Who am I?")), kv("inputSchema", empty)])]))]),
+        _ => jo([kv("content", ja([jo([kv("type", js("text")), kv("text", js("you, with ${t}"))])]))])
+      }
+      json("200 OK", jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("result", result)]))
+    }
+  })
+}

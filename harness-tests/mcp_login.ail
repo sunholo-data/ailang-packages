@@ -1,0 +1,263 @@
+module sunholo/harness_tests/mcp_login
+
+-- Signs in to a strict fake service on this machine. No real service is called, and no browser is opened.
+import std/clock (now, sleep)
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/io (exit)
+import std/json (JNull, decode, encode, getInt, ja, jb, jint, jo, js, kv)
+import std/list (any, contains as holds, dedup, drop, filter, length as count, map)
+import std/option (None, Some, getOrElse)
+import std/result (Err, Ok)
+import std/string (contains, find, join, length, lines, replace, split, startsWith, substring, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, sh)
+import pkg/sunholo/harness_test/web (Web, during, open)
+import pkg/sunholo/mcp_login/login (Site)
+import ./services/login (Odd, Service, field, honest, serve, service)
+
+-- Follows the login as a browser does, and first knocks on the page as a stranger would.
+pure func browser(d: string) -> string = "#!/bin/sh
+back=$(echo \"$1\" | sed 's/.*redirect_uri=http%3A%2F%2F127.0.0.1%3A\\([0-9]*\\)%2Fcallback.*/http:\\/\\/127.0.0.1:\\1\\/callback/')
+for junk in '?code=evil&state=wrong' '?error=evil' '?code=evil'; do curl -s \"$back$junk\" >> '${d}/junk'; done
+curl -sL -o '${d}/page.new' -w '%{content_type}' \"$1\" > '${d}/type'
+mv '${d}/page.new' '${d}/page'
+"
+
+type Place = { d: string, w: Web }
+
+-- The mktemp of macOS doesn't look at TMPDIR, so one that does what the test can see stands before it.
+func place(d: string) -> Place ! {Env, FS, Process, Stream} {
+  mkdirAll("${d}/bin")
+  mkdirAll("${d}/tmp")
+  writeFile("${d}/bin/mktemp", "#!/bin/sh\necho x >> '${d}/used'\nexec /usr/bin/mktemp -d '${d}/tmp/x.XXXXXX'\n")
+  writeFile("${d}/browser", browser(d))
+  let _ = sh(d, "chmod +x bin/mktemp browser", [])
+  { d: d, w: open(d) }
+}
+
+pure func site(p: Place) -> Site = { dir: "${p.d}/logins", url: "${p.w.url}/mcp", name: "Demo", page: "", client: "", secret: "", port: 0 }
+
+-- The program's command, after the words of `before`: "$@" in a script.
+func run(p: Place, s: Service, before: [string], what: string, text: string, seconds: int, t: Site) -> ([string], Service) ! {Clock, Env, FS, Process, Stream} {
+  let where = jo([kv("dir", js(t.dir)), kv("url", js(t.url)), kv("name", js(t.name)), kv("page", js(t.page)), kv("client", js(t.client)), kv("secret", js(t.secret)), kv("port", jint(t.port))])
+  let given = jo([kv("what", js(what)), kv("site", where), kv("text", js(text)), kv("seconds", jint(seconds))])
+  let args = ["ailang", "run", "--net-allow-http", "--net-allow-localhost", "--process-timeout", "60s"] ++ drop(1, ailang(getEnvOr("CHECK_HERE", "."), "programs/mcp_login.ail", "IO,FS,Process,Clock,Net,Rand", given))
+  let all = before ++ args
+  let (r, after) = during(p.w, s, serve, { cwd: p.d, env: [("PATH", "${p.d}/bin:${getEnvOr("PATH", "")}"), ("BROWSER", "${p.d}/browser")], cmd: "sh", args: ["-c", "exec \"$@\"", "sh"] ++ all, ms: 60000 })
+  (if r.code == 0 then lines(trim(r.out)) else ["code ${show(r.code)}: ${r.err}${r.out}"], after)
+}
+
+func do(p: Place, s: Service, what: string, text: string) -> ([string], Service) ! {Clock, Env, FS, Process, Stream} = run(p, s, [], what, text, 0, site(p))
+
+-- Where a browser on another machine ends up: a page that doesn't load, whose address can be copied.
+func follow(p: Place, s: Service, address: string) -> (string, Service) ! {Clock, Env, FS, Process, Stream} {
+  let (r, after) = during(p.w, s, serve, { cwd: p.d, env: [], cmd: "curl", args: ["-s", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}", address], ms: 20000 })
+  (if startsWith(r.out, "302 ") then substring(r.out, 4, length(r.out)) else "not sent on: ${r.out}", after)
+}
+
+func login(p: Place, s: Service, t: Site) -> (string, Service) ! {Clock, Env, FS, Process, Stream} = match run(p, s, [], "in", "", 0, t) {
+  ([address, "done false"], s1) => {
+    let (back, s2) = follow(p, s1, address)
+    let (said, s3) = run(p, s2, [], "finish", back, 0, t)
+    (join("\n", said), s3)
+  },
+  (said, s1) => ("it did not start: ${show(said)}", s1)
+}
+
+pure func inside(said: [string]) -> string = match said {
+  [l] => if startsWith(l, "Some(") then replace(replace(replace(l, "Some(", ""), ")", ""), "\"", "") else l,
+  _ => show(said)
+}
+
+func token(p: Place, s: Service, refused: string) -> (string, Service) ! {Clock, Env, FS, Process, Stream} {
+  let (said, after) = do(p, s, "bearer", refused)
+  (inside(said), after)
+}
+
+pure func works(s: Service, t: string) -> string = isTrue("\"${t}\" is a token of ${show(s.access)}", any(\(k, _). k == t, s.access))
+
+func mode(p: Place) -> string ! {Env, Process} = trim(sh(p.d, "ls -l logins | awk 'NR > 1 { print substr($1, 1, 10) }'", []).out)
+
+func theBrowser(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (none, s1) = token(p, service(p.w.url, honest()), "")
+  let (said, s2) = run(p, s1, [], "in", "", 20, site(p))
+  let (t, s3) = token(p, s2, "")
+  let at = field(s2.asked, "redirect_uri")
+  let modes = mode(p)
+  let shut = sh(d, "curl -s \"$1\"; echo $?", [at])
+  let (out, s4) = do(p, s3, "out", "")
+  let (after, _) = token(p, s4, "")
+  all([same("before", none, "None"), same("said", drop(1, said), ["done true"]), same("the page's type", readFile("${d}/type"), "text/plain; charset=utf-8"), isTrue("thanks", startsWith(readFile("${d}/page"), "Thank you.")),
+    isTrue("the stranger got an answer too", fileExists("${d}/junk") && length(readFile("${d}/junk")) > 0), same("scope", field(s2.asked, "scope"), "read offline_access"), works(s3, t),
+    same("one file, only for the user", modes, "-rw-------"), isTrue("a folder was made", fileExists("${d}/used")), same("left behind", listDir("${d}/tmp"), []), same("the page is gone", trim(shut.out), "7"), same("out", out, ["out"]), same("after", after, "None")])
+}
+
+func anotherMachine(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (said, s1) = do(p, service(p.w.url, honest()), "in", "")
+  let address = match said { a :: _ => a, [] => "" }
+  let modes = mode(p)
+  let (none, s2) = token(p, s1, "")
+  let (back, s3) = follow(p, s2, address)
+  let (wrong, s4) = do(p, s3, "finish", "http://127.0.0.1:1/callback?code=x&state=wrong")
+  let (done, s5) = do(p, s4, "finish", "  ${back}\n")
+  let (t, s6) = token(p, s5, "")
+  let (again, _) = do(p, s6, "finish", back)
+  all([same("said", drop(1, said), ["done false"]), same("only for the user", modes, "-rw-------"), same("not yet", none, "None"), same("a wrong one", wrong, ["error: that is not the answer to this login"]),
+    same("the right one", done, ["done"]), works(s6, t), same("twice", again, ["error: no login is under way"])])
+}
+
+func tooOld(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (said, s1) = do(p, service(p.w.url, honest()), "in", "")
+  match listDir("${d}/logins") {
+    [f] => {
+      let file = "${d}/logins/${f}"
+      let at = match decode(readFile(file)) { Ok(j) => getOrElse(getInt(j, "at"), 0), Err(_) => 0 }
+      writeFile(file, replace(readFile(file), show(at), show(at - 901000)))
+      let (back, s2) = follow(p, s1, match said { a :: _ => a, [] => "" })
+      let (done, s3) = do(p, s2, "finish", back)
+      all([isTrue("it had a time", at > 0), has(join("", done), "too old"), same("tokens", count(s3.access), 0)])
+    },
+    fs => "one file wanted, not ${show(fs)}"
+  }
+}
+
+func fine(odd: Odd) -> string -> string ! {Clock, Env, FS, Process, Stream} = \d. {
+  let p = place(d)
+  let (said, s1) = login(p, service(p.w.url, odd), site(p))
+  let (t, s2) = token(p, s1, "")
+  all([same("said", said, "done"), works(s2, t)])
+}
+
+-- It signs people in itself, so its name is its own address, which is known only now.
+func old(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let me = p.w.url
+  let odd = { honest() | silent: true, resourceAt: "/none", serviceAt: "/.well-known/oauth-authorization-server", issuer: me, back: [("iss", Some(me))] }
+  let (said, s1) = login(p, service(me, odd), site(p))
+  let (t, s2) = token(p, s1, "")
+  all([same("said", said, "done"), works(s2, t)])
+}
+
+func aPageOrAnId(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let page = "https://me.example/client.json"
+  let odd = { honest() | page: page, service: [kv("client_id_metadata_document_supported", jb(true))] }
+  let (one, s1) = login(p, service(p.w.url, odd), { site(p) | page: page })
+  let mine = { service(p.w.url, odd) | clients: [{ id: "me", secret: "s", way: "client_secret_basic", redirects: ["http://127.0.0.1:47001/callback"] }] }
+  let (two, s2) = login(p, mine, { site(p) | page: page, client: "me", secret: "s", port: 47001 })
+  all([same("with a page", one, "done"), same("the id", field(s1.asked, "client_id"), page), same("with an id", two, "done"), same("that id", field(s2.asked, "client_id"), "me"),
+    isTrue("nobody registered", not holds(s1.log ++ s2.log, "POST /register"))])
+}
+
+func notStarted(odd: Odd, why: string) -> string -> string ! {Clock, Env, FS, Process, Stream} = \d. {
+  let p = place(d)
+  let (said, _) = do(p, service(p.w.url, odd), "in", "")
+  let all1 = join("\n", said)
+  all([isTrue("an error: ${all1}", startsWith(all1, "error: ")), has(all1, why), isTrue("nothing is saved", not fileExists("${d}/logins"))])
+}
+
+func notBelieved(odd: Odd, why: string) -> string -> string ! {Clock, Env, FS, Process, Stream} = \d. {
+  let p = place(d)
+  let (said, s1) = login(p, service(p.w.url, odd), site(p))
+  let (t, _) = token(p, s1, "")
+  all([isTrue("an error: ${said}", startsWith(said, "error: ")), has(said, why), same("no token", t, "None"),
+    if odd.back == [] then "" else isTrue("the code never left", not holds(s1.log, "POST /token"))])
+}
+
+func renewed(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (_, s1) = login(p, service(p.w.url, { honest() | lasts: 1 }), site(p))
+  let first = match s1.access { (t, _) :: _ => t, [] => "" }
+  let (new, s2) = token(p, { s1 | odd: honest() }, "")
+  let (same1, s3) = token(p, s2, "")
+  -- The server turned it down, though it looked good.
+  let (newer, s4) = token(p, s3, new)
+  let (same2, s5) = token(p, s4, new)
+  let (down, s6) = token(p, { s5 | odd: { honest() | down: true } }, newer)
+  let (back, s7) = token(p, { s6 | odd: honest() }, newer)
+  let (over, s8) = token(p, { s7 | refresh: [] }, back)
+  let (still, _) = token(p, s8, "")
+  all([isTrue("there was one", first != ""), isTrue("a new one", new != first), works(s2, new), same("kept", same1, new), isTrue("a newer one: ${newer}", newer != new), works(s4, newer), same("kept again", same2, newer),
+    has(down, "503"), isTrue("a service that was down doesn't end the login: ${back}", back != newer), works(s7, back), same("over", (over, still), ("None", "None"))])
+}
+
+func once(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (_, s1) = login(p, service(p.w.url, { honest() | lasts: 1 }), site(p))
+  let six = ["sh", "-c", "for i in 1 2 3 4 5 6; do \"$@\" & done; wait", "sh"]
+  let (said, s2) = run(p, { s1 | odd: { honest() | slow: 700 }, log: [] }, six, "bearer", "", 0, site(p))
+  all([same("answers", count(said), 6), same("different ones", count(dedup(said)), 1), works(s2, inside(dedup(said))), same("renewed", s2.log, ["POST /token"])])
+}
+
+func aLockLeft(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (_, s1) = login(p, service(p.w.url, { honest() | lasts: 1 }), site(p))
+  let _ = sh(d, "f=$(ls logins/*.json) && mkdir \"$f.lock\" && touch -t 202001010000 \"$f.lock\"", [])
+  let there = count(listDir("${d}/logins"))
+  let (t, s2) = token(p, { s1 | odd: honest() }, "")
+  all([same("a file and a lock", there, 2), works(s2, t), same("the lock is gone", count(listDir("${d}/logins")), 1)])
+}
+
+func noRefresh(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  let (said, s1) = login(p, service(p.w.url, { honest() | lasts: 1, token: [kv("refresh_token", js(""))] }), site(p))
+  let (t, _) = token(p, s1, "")
+  all([same("said", said, "done"), same("token", t, "None")])
+}
+
+func theProgramGoes(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let p = place(d)
+  writeFile("${d}/browser", "#!/bin/sh\n")
+  let script = "\"$@\" >/dev/null 2>&1 & p=$!
+there() { curl -s -o /dev/null -m 2 'http://127.0.0.1:47113/callback?x=1'; }
+n=0; until there || [ $n -gt 100 ]; do sleep 0.1; n=$((n + 1)); done; there && echo there
+kill -9 $p
+n=0; while there && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; there || echo gone"
+  let (said, _) = run(p, service(p.w.url, honest()), ["sh", "-c", script, "sh"], "in", "", 40, { site(p) | port: 47113 })
+  same("the page", said, ["there", "gone"])
+}
+
+pure func evil() -> string = "http://evil.example"
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("through the browser", theBrowser),
+  ("with a browser on another machine", anotherMachine),
+  ("an old login is over", tooOld),
+  ("fine: no header", fine({ honest() | silent: true })),
+  ("fine: described at the root", fine({ honest() | silent: true, resourceAt: "/.well-known/oauth-protected-resource" })),
+  ("fine: openid", fine({ honest() | serviceAt: "/.well-known/openid-configuration/as" })),
+  ("fine: openid, old place", fine({ honest() | serviceAt: "/as/.well-known/openid-configuration" })),
+  ("fine: it doesn't say who it is", fine({ honest() | service: [kv("authorization_response_iss_parameter_supported", JNull)], back: [("iss", None)] })),
+  ("fine: a secret in the form", fine({ honest() | gives: [kv("client_secret", js("s+/ :%")), kv("token_endpoint_auth_method", js("client_secret_post"))] })),
+  ("fine: a secret in the header", fine({ honest() | gives: [kv("client_secret", js("s+/ %")), kv("token_endpoint_auth_method", js("client_secret_basic"))] })),
+  ("an old server that signs people in itself", old),
+  ("a page about the client, or an id of one's own", aPageOrAnId),
+  ("not started: open to all", notStarted({ honest() | open: true }, "doesn't ask for a login")),
+  ("not started: for another server", notStarted({ honest() | resource: "https://other.example/mcp" }, "login of another server")),
+  ("not started: sent to an unsafe place", notStarted({ honest() | sendsTo: evil() }, "not safe to sign in at")),
+  ("not started: described at an unsafe place", notStarted({ honest() | meta: evil() }, "not safe to sign in at")),
+  ("not started: another issuer", notStarted({ honest() | issuer: "https://honest.example" }, "someone else")),
+  ("not started: no PKCE", notStarted({ honest() | service: [kv("code_challenge_methods_supported", JNull)] }, "PKCE")),
+  ("not started: weak PKCE", notStarted({ honest() | service: [kv("code_challenge_methods_supported", ja([js("plain")]))] }, "PKCE")),
+  ("not started: tokens from an unsafe place", notStarted({ honest() | service: [kv("token_endpoint", js(evil()))] }, "missing or not safe")),
+  ("not started: a file as its page", notStarted({ honest() | service: [kv("authorization_endpoint", js("file:///etc/passwd"))] }, "missing or not safe")),
+  ("not started: nowhere to register", notStarted({ honest() | service: [kv("registration_endpoint", JNull)] }, "registered by hand")),
+  ("not started: it won't register us", notStarted({ honest() | closed: true }, "invalid_redirect_uri: not here")),
+  ("not believed: denied", notBelieved({ honest() | denies: true }, "access_denied: No, thanks")),
+  ("not believed: denied by another", notBelieved({ honest() | denies: true, back: [("iss", Some("https://evil.example"))] }, "from someone else")),
+  ("not believed: from another", notBelieved({ honest() | back: [("iss", Some("https://evil.example"))] }, "from someone else")),
+  ("not believed: it doesn't say from whom", notBelieved({ honest() | back: [("iss", None)] }, "doesn't say who")),
+  ("not believed: another login's", notBelieved({ honest() | back: [("state", Some("x"))] }, "not the answer")),
+  ("not believed: another kind of token", notBelieved({ honest() | token: [kv("token_type", js("mac"))] }, "kind of token")),
+  ("not believed: the service is down", notBelieved({ honest() | down: true }, "HTTP 503")),
+  ("a token is renewed", renewed),
+  ("many programs renew it once", once),
+  ("a lock left behind", aLockLeft),
+  ("without a refresh token it just ends", noRefresh),
+  ("the page goes when the program does", theProgramGoes)
+], 6, 60))
