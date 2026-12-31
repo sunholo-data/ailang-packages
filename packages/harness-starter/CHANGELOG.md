@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.23.0
+
+- It asks before a command runs, a tool of an MCP server is used, or a file outside the project changes, with [`permissions`](../permissions) 0.4.0. Helpers ask too.
+- **Changed for scripts:** where nobody can answer, the answer is no. `--no-ask` runs it as before.
+
 ## 0.22.2
 
 - With `sunholo/sessions` 0.3.0: a saved conversation says when each thing in it happened.

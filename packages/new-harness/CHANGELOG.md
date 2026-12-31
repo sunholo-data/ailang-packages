@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- A new part, `permissions`: the harness asks before a command runs or a file outside the project changes.
+- **Changed:** `--all`, and no flags where nobody can answer, now include it. `--without permissions` makes a harness as before.
+- From `harness_starter` 0.23.0.
+
 ## 0.8.2
 
 - Makes harnesses like `sunholo/harness_starter` 0.22.2.

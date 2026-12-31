@@ -16,7 +16,7 @@ import pkg/sunholo/harness_test/web (answer)
 import pkg/sunholo/scripted_model/play (env as keysOf, held, inTurn, model)
 import pkg/sunholo/scripted_model/wire (Api, Claude, Gemini, OpenAI, Reply, Seen, Vertex, call, refuse, say, use)
 import sunholo/harness_tests/services/files (word)
-import sunholo/harness_tests/services/harness (Go, Played, entries, go, home, play, playAs, playWith, server, sessions)
+import sunholo/harness_tests/services/harness (Go, Played, asking, entries, go, home, play, playAs, playWith, server, sessions)
 import sunholo/harness_tests/services/login (honest, serve, service)
 import sunholo/harness_tests/services/mcp (new, web as mcpOverHttp)
 
@@ -173,6 +173,41 @@ func helpers(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} 
   all([fileIs("${d}/a", "a"), fileIs("${d}/b", "b"), fileIs("${d}/c", "c"), same("at once", count(met), 3),
     same("the results", results(p, count(p.seen) - 1), ["## a\nmade a\n\nand checked it\n\n## b\nmade b\n\nand checked it\n\n## c\nIt ended without an answer."]),
     has(p.out, "all done"), has(p.out, "a is done"), same("left behind", filter(\f. startsWith(f, ".harness"), listDir(d)), [])])
+}
+
+-- ---- Permissions ----
+
+func asks(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let first = use([bash("echo one"), bash("echo two"), bash("echo three"), write("in.txt", "x"), write(".git/hooks/h", "bad\ntext"), write("home/.harness/allowed", "x")])
+  let p = play(api, d, [first, use([bash("echo three"), bash("echo one")]), say("done")], { asking(["go"]) | keys: "y\nuse npm\na1\nn\nn\nn\n" })
+  let no = "error: the person said no. Don't try the same another way; ask what they want."
+  all([same("results", results(p, 2), ["one\n\n[exit 0]", "error: the person said no: use npm", "three\n\n[exit 0]", "wrote 1 characters to in.txt", no, no, "three\n\n[exit 0]", no]), gone("${d}/.git"), gone("${d}/home/.harness/allowed"),
+    has(p.err, "Run this command?\necho two"), has(p.err, "a1  echo three"), has(p.err, "a protected file?\n+ bad\n+ text"), same("questions", count(split(p.err, "Allow?")) - 1, 6), has(p.out, "done")])
+}
+
+func lastingPermission(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let one = play(api, d, [use([bash("echo one")]), say("done")], { asking(["go"]) | keys: "a1e\n" })
+  let two = play(api, d, [use([bash("echo one"), bash("echo two")]), say("done")], asking(["go"]))
+  all([same("allowed", results(one, 1), ["one\n\n[exit 0]"]), same("later, with nobody there", map(\r. startsWith(r, "error: the person said no: nobody is there"), results(two, 1)), [false, true]), lacks(two.err, "Allow?")])
+}
+
+func helperAsks(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let task = ja([jo([kv("name", js("h")), kv("task", js("run it"))])])
+  let choose = \s _. {
+    let mine = held(s, "result")
+    if contains(nth(held(s, "user"), 0), "helper") then (if mine == [] then use([bash("echo one"), bash("echo two")]) else say(join("|", mine)))
+    else if mine == [] then use([call("task", [("tasks", task)])]) else if count(mine) == 1 then use([bash("echo one")]) else say("ok")
+  }
+  let p = playAs(api, d, choose, { asking(["go"]) | keys: "a1\nnot that\n" })
+  let last = results(p, count(p.seen) - 1)
+  all([has(nth(last, 0), "one\n\n[exit 0]|error: the person said no: not that"), same("allowed for the session", nth(last, 1), "one\n\n[exit 0]"), has(p.err, "h asks: Run this command?\necho one"), lacks(p.out, "may I")])
+}
+
+func forbidden(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  mkdirAll("${home(d)}/.claude")
+  writeFile("${d}/home/.claude/settings.json", "{\"permissions\":{\"deny\":[\"Bash(rm:*)\"]}}")
+  let p = play(api, d, [use([bash("rm -f x"), bash("echo one")]), say("done")], go(["go"]))
+  all([has(result(p, 1, 0), "error: not allowed, because the rule"), same("the other", result(p, 1, 1), "one\n\n[exit 0]")])
 }
 
 func wrongTask(api: Api, d: string) -> string ! {Clock, Env, FS, Process, Stream} =
@@ -391,6 +426,10 @@ export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} {
     ("broken arguments are answered, not run", brokenArguments),
     ("a finished reply does not wait for the server to hang up", doesNotWait),
     ("helpers do parts of a job at once", helpers),
+    ("it asks before a command runs or a protected file changes", asks),
+    ("what is always allowed is not asked again, and nobody there is a no", lastingPermission),
+    ("a helper asks through the run that started it", helperAsks),
+    ("the person's rules for Claude Code hold without questions too", forbidden),
     ("a wrong task call is answered", wrongTask),
     ("resume goes on with everything once", resumes),
     ("a run stopped in a tool can go on", stopped),

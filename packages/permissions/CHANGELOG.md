@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- `terminal` does all of it for a harness that runs in a terminal: it asks, keeps what was allowed, and lets helpers ask through the run that started them.
+- `ofServer` says what using an MCP server's tool does, also when a server offers its tools as one.
+
 ## 0.3.0
 
 - In a chain of commands the person can allow each program by itself: all of git, say, and not `head`.
