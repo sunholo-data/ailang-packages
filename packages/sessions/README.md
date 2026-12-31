@@ -11,4 +11,4 @@ which model was in use, the steps a provider wants back in its own form, and lin
 ailang install sunholo/sessions
 ```
 
-`uvx pytest run_test.py` tests it with real files.
+`harness-tests/run sessions` in the repository tests it with real files.

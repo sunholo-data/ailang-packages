@@ -1,0 +1,129 @@
+module sunholo/permissions/terminal
+
+-- Asking the person in the terminal the harness runs in, and keeping what they allowed for longer. The harness only says what each call
+-- does. A helper, which has no terminal, asks through the run that started it.
+import std/clock (now)
+import std/env (getPid)
+import std/fs (appendFileResult, fileExists, mkdirAllResult, readFileResult)
+import std/io (eprint, eprintln, println, readLineOpt)
+import std/json (Json, decode, encode, getArray, getString, ja, jo, js, kv)
+import std/list (any, drop, foldl, forEachE, map, mapE, nth, reverse, length as count)
+import std/option (Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (join, length, replaceMany, split, startsWith, substring)
+import std/terminal (info)
+import ./allowed (Offer, Rule, read, written)
+import ./others (others)
+import ./place (real)
+import ./relay (reply, wait)
+import ./rule (Always, Answer, Changes, Deed, Free, Go, No, Once, Project, Put, Question, Refuse, Session, Span, answer, question, refusal)
+
+-- Who answers: the person at this terminal, the run that started this one, or nobody, which is a no.
+export type Who = Person | Parent | Nobody deriving (Eq)
+
+-- `dir` is the session's own folder for this: what was allowed in it, and the answers for helpers. `lasting` is the file with what was
+-- allowed for longer. Unless `asking`, only what the person's rules for Claude Code and Codex forbid is stopped.
+export type Asker = { asking: bool, who: Who, cwd: string, inside: string, root: string, dir: string, lasting: string, guarded: [string], others: [Rule] }
+
+-- The top of the repository, or else the folder itself.
+func rootOf(cwd: string) -> string ! {FS} = match above(cwd) { "" => cwd, d => d }
+
+func above(dir: string) -> string ! {FS} = if dir == "" || fileExists("${dir}/.git") then dir else above(join("/", reverse(drop(1, reverse(split(dir, "/"))))))
+
+-- `own` is the harness's folder in the person's home, as a full path. Also what to tell the person about rules that could not be read.
+-- Set `dir` before the first call.
+export func asker(home: string, own: string, cwd: string, asking: bool) -> (Asker, [string]) ! {IO, FS, Process} {
+  let root = rootOf(cwd)
+  let found = others(home, root, true)
+  let guarded = mapE(\f. real(cwd, f), [own, "${home}/.claude", "${home}/.claude.json", "${home}/.codex", ".git", ".mcp.json", ".claude", ".codex", "${root}/.git", "${root}/.mcp.json", "${root}/.claude", "${root}/.codex"])
+  let keyboard = match info() { Ok(i) => i.input_tty, Err(_) => false }
+  ({ asking: asking, who: if keyboard then Person else Nobody, cwd: cwd, inside: real("/", cwd), root: root, dir: "", lasting: "${own}/allowed", guarded: guarded, others: found.rules }, found.unread)
+}
+
+func rulesIn(file: string, root: string, name: string) -> [Rule] ! {FS} = match readFileResult(file) { Ok(t) => read(t, root, name), Err(_) => [] }
+
+pure func session(a: Asker) -> string = "${a.dir}/allowed"
+
+func keep(a: Asker, offers: [Offer], ns: [int], span: Span) -> () ! {IO, FS} {
+  let _ = mkdirAllResult(a.dir)
+  forEachE(\n. match nth(offers, n) {
+    None => (),
+    Some(o) => forEachE(\p. match appendFileResult(if span == Session then session(a) else a.lasting, "${written(if span == Project then a.root else "", p)}\n") { Ok(_) => (), Err(e) => eprintln(clean("this could not be kept: ${e}")) }, o.patterns)
+  }, ns)
+}
+
+pure func against(why: string) -> string = "error: not allowed, because ${why}. Don't try the same another way; do without it, or say what is needed."
+
+-- The error for the model, or "" if the call may go on. `more` is shown under the question: the new text of a file, say.
+export func refused(a: Asker, d: Deed, more: string) -> string ! {IO, FS, Env, Process, Clock} = if d == Free then "" else {
+  let known = if a.asking then rulesIn(session(a), a.root, "this session") ++ rulesIn(a.lasting, a.root, a.lasting) ++ a.others else a.others
+  match question({ inside: a.inside, guarded: a.guarded, known: known }, d) {
+    Go => "",
+    Refuse(why) => against(why),
+    Put(q) => if not a.asking then "" else match ask(a, if more == "" then q else { q | what: "${q.what}\n${more}" }) {
+      Once => "",
+      Always(ns, span) => {
+        keep(a, q.offers, ns, span)
+        ""
+      },
+      No(why) => refusal(why)
+    }
+  }
+}
+
+pure func nobody() -> Answer = No("nobody is there to ask. Do what you can without it, and say what is left.")
+
+func ask(a: Asker, q: Question) -> Answer ! {IO, FS, Env, Clock} = match a.who {
+  Nobody => nobody(),
+  Person => typed(q),
+  Parent => {
+    let _ = mkdirAllResult(a.dir)
+    let id = "${show(getPid())}-${show(now())}"
+    println(line(id, q))
+    wait(a.dir, id, 3600000)
+  }
+}
+
+-- ---- A helper's question, as a line that it prints ----
+
+pure func mark() -> string = "--- may I --- "
+
+pure func line(id: string, q: Question) -> string = "${mark()}${encode(jo([kv("id", js(id)), kv("what", js(q.what)), kv("offers", ja(map(\o. jo([kv("group", js(o.group)), kv("shown", js(o.shown)), kv("note", js(o.note))]), q.offers)))]))}"
+
+pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+-- For each line a helper prints. True if it was a question; the person has then answered it. The helper keeps what they allowed, so a
+-- line that only looks like a question allows nothing.
+export func heard(a: Asker, name: string, l: string) -> bool ! {IO, FS} = if not startsWith(l, mark()) then false else match decode(substring(l, length(mark()), length(l))) {
+  Err(_) => false,
+  Ok(j) => {
+    let offers = map(\o. { group: text(o, "group"), shown: text(o, "shown"), note: text(o, "note"), patterns: [] }, getOrElse(getArray(j, "offers"), []))
+    let said = if a.who == Person then typed({ what: "${name} asks: ${text(j, "what")}", offers: offers }) else nobody()
+    match reply(a.dir, text(j, "id"), said) { Ok(_) => (), Err(e) => eprintln(clean("the answer did not arrive: ${e}")) }
+    true
+  }
+}
+
+-- ---- The question ----
+
+-- Text from a model must not be able to drive the terminal, or to look like something else than it is.
+export pure func clean(s: string) -> string ! {}
+tests [("a\u{1B}[31mb", "a[31mb"), ("x\ry\u{7}", "xy"), ("tab\tline\n", "tab\tline\n"), ("a\u{202E}b", "ab")] {
+  replaceMany(s, map(\c. (c, ""), ["\u{1B}", "\r", "\u{7}", "\u{8}", "\u{7F}", "\u{84}", "\u{85}", "\u{8D}", "\u{90}", "\u{9B}", "\u{9C}", "\u{9D}", "\u{9E}", "\u{9F}", "\u{B}", "\u{C}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"]))
+}
+
+pure func row(o: Offer, n: int) -> string = "  a${show(n)}  ${if o.group == "" then "" else "only "}${o.shown}${if o.note == "" then "" else "   (${o.note})"}"
+
+-- What can be typed.
+export pure func choices(offers: [Offer]) -> string ! {}
+tests [([], "Allow? y: yes · n: no, or say what to do instead"), ([{ group: "", shown: "ls", note: "exactly this", patterns: [] }], "To allow for longer:\n  a1  ls   (exactly this)\nAllow? y: yes · a1: always in this session (a1p: in this project, a1e: everywhere) · n: no, or say what to do instead")] {
+  let rows = foldl(\acc o. acc ++ [row(o, count(acc) + 1)], [], offers)
+  let always = if rows == [] then "" else " · a1${if count(rows) > 1 then " to a${show(count(rows))}" else ""}: always in this session (a1p: in this project, a1e: everywhere${if any(\o. o.group != "", offers) then "; a2,4 is both" else ""})"
+  join("\n", (if rows == [] then [] else "To allow for longer:" :: rows) ++ ["Allow? y: yes${always} · n: no, or say what to do instead"])
+}
+
+func typed(q: Question) -> Answer ! {IO} {
+  eprintln("\n${clean(q.what)}")
+  eprint("${clean(choices(q.offers))} ")
+  match readLineOpt() { Some(l) => answer(l), None => No("") }
+}

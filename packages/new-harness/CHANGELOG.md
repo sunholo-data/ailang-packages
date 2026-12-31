@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.9.0
+
+- A new part, `permissions`: the harness asks before a command runs or a file outside the project changes.
+- **Changed:** `--all`, and no flags where nobody can answer, now include it. `--without permissions` makes a harness as before.
+- From `harness_starter` 0.23.0.
+
+## 0.8.2
+
+- Makes harnesses like `sunholo/harness_starter` 0.22.2.
+
+## 0.8.1
+
+- With `terminal_ui` 0.6.0, `compaction` 0.2.2, `sessions` 0.2.2 and `model_choice` 0.3.0. From `harness_starter` 0.22.1.
+
+## 0.8.0
+
+- The part `documents` also makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and changes words in a Word file.
+- From `harness_starter` 0.22.0.
+
+## 0.7.0
+
+- A new part, `documents`: `read` gives PDF, Office and e-book files as Markdown, and the text in scans and pictures.
+- From `harness_starter` 0.21.0.
+
+## 0.6.3
+
+- New harnesses get `coding_tools` 0.2.1, `extensions` 0.3.0 and `skills` 0.1.1: a folder that can't be read no longer ends them.
+- With `mcp_servers` 0.7.1.
+
+## 0.6.2
+
+- From `harness_starter` 0.20.2: a new harness no longer needs an override for `a2ui`.
+
+## 0.6.1
+
+- From `harness_starter` 0.20.1: `mcp_servers` 0.7.0.
+
+## 0.6.0
+
+- New harnesses show the cards that MCP servers' tools send.
+
 ## 0.5.0
 
 - From `harness_starter` 0.19.0: a harness with the part `mcp` can look things up in AILANG's documentation.

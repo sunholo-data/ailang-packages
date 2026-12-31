@@ -16,4 +16,4 @@ The six tools of a coding agent: `read`, `write`, `edit`, `bash`, `grep` and `gl
 ailang install sunholo/coding_tools
 ```
 
-`uvx pytest run_test.py` tests it on real files.
+`harness-tests/run coding-tools` in the repository tests it on real files.

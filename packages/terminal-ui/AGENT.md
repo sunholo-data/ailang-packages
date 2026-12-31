@@ -35,6 +35,8 @@ independent `[bin]` command; it does not alter the Go CLI or message store.
   `ProgressOptions`/`defaultProgressOptions`, `alignCell`, `truncateCells`,
   `formatTable`/`formatTableWith`, `formatBox`/`formatBoxWith`, `formatProgress`/`formatProgressWith`.
   Use `{ defaultTableOptions() | ... }` record updates. All text is sanitized and Unicode-width aligned.
+- `status` (pure): `report(app, Resting | Busy(text) | Waiting(Permission | Answer | Login, text) | Finished(text) | Failed(text) | Gone)`
+  tells the terminal what the program is doing (OSC 7501: Tern, Rex). Print it when the state changes, and `Gone` when a person quits.
 - `adapter` (IO only): choose/resolve explicit Native/Line/Plain/Auto; run scopes
   a host session; readInput and writeFrame adapt normalized inputs/frames.
 
