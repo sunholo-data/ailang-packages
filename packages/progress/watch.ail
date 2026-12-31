@@ -1,0 +1,120 @@
+module sunholo/progress/watch
+
+-- Watches the steps of an agent from outside. A model that has lost its old tool results can read the same files again
+-- and again and never notice. The harness can: it sees every result. Pure; keep the Watch between steps.
+import std/list (filter, foldl, map, any, take, reverse, sortBy, length as listLength)
+import std/map as Map (Map, empty, getOrElse, insert, toList)
+import std/set as Set (Set, empty, insert, member)
+import std/string (split, length, join, endsWith, find, startsWith, substring)
+
+-- One tool call with what it returned. `reads` and `changes` are files it certainly read or changed. `command` is a
+-- shell command, or "": files named in it count as looked at.
+export type Call = { reads: [string], changes: [string], command: string, result: string }
+
+type Seen = { text: int, again: int, changed: bool, scripts: int }
+
+-- `recent` is newest first. `quiet` counts the steps since the last nudge.
+export type Watch = { steps: int, lines: Set[string], recent: [Seen], quiet: int, hinted: bool, looked: Map[string, int], changed: [string], changedAt: int }
+
+export pure func start() -> Watch ! {}
+ensures { result.steps == 0 }
+= { steps: 0, lines: Set.empty(), recent: [], quiet: 0, hinted: false, looked: Map.empty(), changed: [], changedAt: 0 }
+
+-- How many steps are looked back on.
+pure func window() -> int = 30
+
+pure func letters(s: string, allowed: string) -> bool = not any(\c. find(allowed, c) < 0, split(s, ""))
+
+pure func strip(w: string) -> string = foldl(\s q. join("", split(s, q)), w, ["\"", "'", "(", ")", ";", ",", "`"])
+
+pure func last(xs: [string]) -> string = foldl(\_ x. x, "", xs)
+
+-- Whether a word of a command looks like a file: a name, a dot and a short ending that is not a number.
+pure func isFile(w: string) -> bool tests [("a/memo.txt", true), ("3.14", false), ("-v", false), ("a.b.csv", true), ("np.array", false), (".", false), ("https://x.org/a.txt", false), ("x.py", true), ("$f.txt", false)] {
+  let name = last(split(w, "/"))
+  let parts = split(name, ".")
+  let ending = last(parts)
+  listLength(parts) > 1 && not startsWith(w, "-") && find(w, "://") < 0 && find(w, "$") < 0 && find(w, "*") < 0 && find(w, "=") < 0
+    && length(name) > length(ending) + 1 && length(ending) <= 4 && length(ending) > 0 && letters(ending, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") && not letters(ending, "0123456789")
+}
+
+pure func distinct(xs: [string]) -> [string] = reverse(foldl(\out x. if any(\o. o == x, out) then out else x :: out, [], xs))
+
+-- The files a shell command names, each once.
+export pure func named(command: string) -> [string] ! {}
+tests [("cat a/memo.txt | head -5; python3 x.py 'a/memo.txt'", ["a/memo.txt", "x.py"]), ("ls -la", []), ("", [])] {
+  if command == "" then [] else distinct(filter(isFile, map(strip, split(join(" ", split(command, "\n")), " "))))
+}
+
+-- A script given on the command line and gone afterwards.
+pure func isScript(c: string) -> bool tests [("python3 - <<'EOF'\nx", true), ("node -e 'x'", true), ("cat a", false), ("python3 a.py", false), ("cat > a <<E", false)] {
+  any(\p. find(c, p) >= 0, ["python3 -c", "python -c", "python3 - <<", "python - <<", "python3 <<", "python <<", "node -e", "node - <<", "ruby -e", "perl -e"])
+}
+
+-- Short lines say little: braces, blank lines and numbers repeat in any text.
+pure func hear(w: { lines: Set[string], text: int, again: int }, line: string) -> { lines: Set[string], text: int, again: int } =
+  if length(line) < 40 then w
+  else if Set.member(w.lines, line) then { w | text: w.text + length(line), again: w.again + length(line) }
+  else { lines: Set.insert(w.lines, line), text: w.text + length(line), again: w.again }
+
+-- After each step: every call the model made in it, with its result.
+export pure func step(w: Watch, calls: [Call]) -> Watch ! {}
+ensures { result.steps == w.steps + 1 }
+{
+  let heard = foldl(\h c. foldl(hear, h, split(c.result, "\n")), { lines: w.lines, text: 0, again: 0 }, calls)
+  let changes = foldl(\all c. all ++ c.changes, [], calls)
+  let looks = foldl(\all c. all ++ distinct(c.reads ++ named(c.command)), [], calls)
+  { steps: w.steps + 1, lines: heard.lines, quiet: w.quiet + 1, hinted: w.hinted,
+    recent: take(window(), { text: heard.text, again: heard.again, changed: listLength(changes) > 0, scripts: listLength(filter(\c. isScript(c.command), calls)) } :: w.recent),
+    looked: foldl(\m f. Map.insert(m, f, Map.getOrElse(m, f, 0) + 1), w.looked, looks),
+    changed: distinct(w.changed ++ changes), changedAt: if listLength(changes) > 0 then w.steps + 1 else w.changedAt }
+}
+
+-- The files looked at more than twice, most first, five at most.
+pure func often(w: Watch) -> [(string, int)] = take(5, sortBy(\a b. match (a, b) { ((_, m), (_, n)) => if m > n then 0 - 1 else if m < n then 1 else 0 }, filter(\p. match p { (_, n) => n > 2 }, Map.toList(w.looked))))
+
+pure func oftenLine(w: Watch) -> string = match often(w) {
+  [] => "",
+  fs => " Looked at most: ${join(", ", map(\p. match p { (f, n) => "${f} (${show(n)} times)" }, fs))}."
+}
+
+pure func changedLine(w: Watch) -> string {
+  let n = listLength(w.changed)
+  if n == 0 then "No file was made or changed with the file tools (files made by shell commands are not counted)."
+  else "Made or changed with the file tools: ${join(", ", take(12, w.changed))}${if n > 12 then " and ${show(n - 12)} more" else ""}; last at step ${show(w.changedAt)}."
+}
+
+pure func budget(w: Watch, most: int) -> string = "${show(w.steps)}${if most > 0 then " of at most ${show(most)}" else ""} steps used"
+
+-- What was really done, counted here and not by the model. Send it after old results were left out. `most` is the step
+-- limit, or 0 if there is none.
+export pure func status(w: Watch, most: int) -> string ! {}
+ensures { result != "" }
+= "Counted by the harness: ${budget(w, most)}. ${changedLine(w)}${oftenLine(w)}"
+
+-- "" while all is well. Otherwise what to tell the model: over the last 30 steps no file was changed with the file tools
+-- and at least 60% of what the tools returned had been returned before. Said at most every 30 steps; call `told` when you send it.
+export pure func nudge(w: Watch, most: int) -> string ! {}
+ensures { w.quiet >= 30 || result == "" }
+{
+  let text = foldl(\n s. n + s.text, 0, w.recent)
+  let again = foldl(\n s. n + s.again, 0, w.recent)
+  if w.quiet < window() || text < 20000 || again * 10 < text * 6 || any(\s. s.changed, w.recent) then ""
+  else "You are going round in circles: ${show(again * 100 / text)}% of what your tools returned in the last ${show(window())} steps, you had been given before. ${status(w, most)} Don't read those again. Write down what you know, then make a first version of what was asked for now, however rough, and save it to a file. Look something up only when that work needs it. If something stops you, say what."
+}
+
+-- "" unless the model wrote 8 throwaway scripts in the last 30 steps. Send it, once, to a model that can make tools of its own.
+export pure func hint(w: Watch) -> string ! {}
+ensures { not w.hinted || result == "" }
+{
+  let n = foldl(\k s. k + s.scripts, 0, w.recent)
+  if w.hinted || n < 8 then "" else "You wrote ${show(n)} throwaway scripts in the last ${show(listLength(w.recent))} steps. If several do the same kind of thing, make one tool for it: then it is there in every step, and you don't write it again."
+}
+
+export pure func hinted(w: Watch) -> Watch ! {}
+ensures { result.hinted }
+= { w | hinted: true }
+
+export pure func told(w: Watch) -> Watch ! {}
+ensures { result.quiet == 0 }
+= { w | quiet: 0 }

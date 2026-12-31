@@ -1,0 +1,81 @@
+module sunholo/mcp_servers/cards
+
+-- Cards that tools send for the person to see: A2UI 1.0 over MCP. Pure.
+import std/json (Json, asArray, asObject, decode, encode, get, getArray, getObject, getString, has, ja, jo, js, kv)
+import std/list (any, contains, dedup, filter, filterMap, flatMap, foldl, length as listLength, map)
+import std/option (Option, Some, None, getOrElse, isSome)
+import std/result (Result, Ok, Err)
+import std/string (join, split, startsWith, toLower, trim)
+import pkg/sunholo/a2ui/protocol_v1 (updateDataModel)
+import pkg/sunholo/a2ui/view (apply, markdown, tree)
+import ./offer (isCard)
+
+pure func meta(j: Json, key: string) -> Json = match getObject(j, "_meta") { Some(m) => getOrElse(getObject(m, key), jo([])), None => jo([]) }
+
+pure func rightKind(m: Json) -> bool = match getString(m, "mimeType") { Some(t) => trim(match split(toLower(t), ";") { x :: _ => x, [] => "" }) == "application/a2ui+json", None => true }
+
+pure func addresses(m: Json) -> Option[[string]] = match get(m, "resourceUri") {
+  Some(JString(u)) => Some(ours([u])),
+  Some(JArray(us)) => Some(ours(filterMap(\u. match u { JString(t) => Some(t), _ => None }, us))),
+  _ => None
+}
+
+pure func ours(us: [string]) -> [string] = dedup(filter(\u. startsWith(u, "a2ui://"), us))
+
+-- The layouts that a tool, or one answer of it, names. None if it says nothing about them, and Some([]) if it wants none.
+export pure func layouts(j: Json) -> Option[[string]] {
+  let own = meta(j, "org.a2ui/ui")
+  if not rightKind(own) then Some([]) else match addresses(own) {
+    Some(us) => Some(us),
+    None => match addresses(meta(j, "ui")) { Some(u :: us) => Some(u :: us), _ => None }
+  }
+}
+
+-- Tools that only a card's own buttons may call are not for the model.
+export pure func forModel(tool: Json) -> bool {
+  let said = match getArray(meta(tool, "org.a2ui/ui"), "visibility") { Some(v) => Some(v), None => getArray(meta(tool, "ui"), "visibility") }
+  let reserved = contains(["a2ui_action", "a2ui_error", "a2ui_call_function", "a2ui_function_response"], getOrElse(getString(tool, "name"), ""))
+  if reserved then false else match said { Some(vs) => contains(vs, js("model")), None => true }
+}
+
+pure func list(text: string) -> [Json] = match decode(text) { Ok(JArray(xs)) => xs, Ok(JObject(o)) => [JObject(o)], _ => [] }
+
+-- A layout may only say what a surface looks like; it may not call functions.
+pure func looks(m: Json) -> bool = any(\k. has(m, k), ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"])
+
+-- The messages in the answer to resources/read.
+export pure func layout(result: Json) -> [Json] = filter(looks, flatMap(\c. if rightKind(c) then list(getOrElse(getString(c, "text"), "")) else [], getOrElse(getArray(result, "contents"), [])))
+
+pure func forPerson(item: Json) -> bool = match getObject(item, "annotations") { Some(a) => match getArray(a, "audience") { Some(who) => contains(who, js("user")), None => true }, None => true }
+
+pure func surfaceOf(m: Json) -> [string] = filterMap(\k. match getObject(m, k) { Some(p) => getString(p, "surfaceId"), None => None }, ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"])
+
+pure func hasData(m: Json) -> bool = has(m, "updateDataModel") || match getObject(m, "createSurface") { Some(p) => has(p, "dataModel"), None => false }
+
+-- All messages of one answer, in the order to apply them. `result` is what tools/call gave, and `from` the layouts' messages.
+export pure func messages(result: Json, from: [Json]) -> [Json] = if get(result, "isError") == Some(JBool(true)) then [] else {
+  let own = meta(result, "org.a2ui/ui")
+  let sent = flatMap(\i. match get(i, "resource") { Some(r) if isCard(i) && forPerson(i) => list(getOrElse(getString(r, "text"), "")), _ => [] }, getOrElse(getArray(result, "content"), []))
+  let given = filter(looks, getOrElse(getArray(own, "messages"), []) ++ sent)
+  -- A layout can take its data from the structured part of the answer.
+  let target = match getString(own, "structuredContentSurfaceId") { Some(id) => [id], None => dedup(flatMap(surfaceOf, from)) }
+  let data = match (getObject(result, "structuredContent"), target) {
+    (Some(JObject(o)), [id]) if not any(\m. hasData(m) && contains(surfaceOf(m), id), given) => [updateDataModel(id, "/", JObject(o))],
+    _ => []
+  }
+  from ++ given ++ data
+}
+
+-- One card: the messages that make it, for a program that draws A2UI, and the same as Markdown. The text comes from the server, so clean it
+-- before it goes to a terminal.
+export type Card = { id: string, messages: [Json], text: string }
+
+-- A message that is wrong is passed over, as the protocol asks. Every answer starts with no cards, so one that only changes a card from an
+-- earlier answer shows nothing.
+export pure func cards(ms: [Json]) -> [Card] {
+  let (surfaces, good) = foldl(\acc m. match acc { (s, kept) => match apply(s, m) { Ok(next) => (next, kept ++ [m]), Err(_) => acc } }, ([], []), ms)
+  filterMap(\s. match tree(s) {
+    Some(v) => { let t = trim(markdown(v)); if t == "" then None else Some({ id: s.id, messages: filter(\m. contains(surfaceOf(m), s.id), good), text: t }) },
+    None => None
+  }, surfaces)
+}

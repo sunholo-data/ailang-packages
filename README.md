@@ -68,23 +68,31 @@ Parts for building a coding agent or any other chat program. Start with `new_har
 | [sunholo/harness_starter](packages/harness-starter/) | A small coding agent in one file, to copy and change | IO, FS, Env, Process, Stream, SharedMem, Clock | [Guide](packages/harness-starter/AGENT.md) |
 | [sunholo/new_harness](packages/new-harness/) | Answer a few questions and get a coding agent of your own | IO, FS, Env, Process | [Guide](packages/new-harness/AGENT.md) |
 | [sunholo/anthropic_messages](packages/anthropic-messages/) | Claude's Messages API: streaming, tools, caching, reasoning kept between steps | Stream, SharedMem | [Guide](packages/anthropic-messages/AGENT.md) |
+| [sunholo/gemini_messages](packages/gemini-messages/) | Gemini's Interactions API: streaming, tools, reasoning kept between steps | Stream | [Guide](packages/gemini-messages/AGENT.md) |
 | [sunholo/openai_responses](packages/openai-responses/) | OpenAI's Responses API: streaming, tools, reasoning kept between steps | Stream, SharedMem | [Guide](packages/openai-responses/AGENT.md) |
 | [sunholo/background_jobs](packages/background-jobs/) | Commands and helpers that run while an agent goes on, and tell it when they end | FS, Process, Clock | [Guide](packages/background-jobs/AGENT.md) |
 | [sunholo/coding_tools](packages/coding-tools/) | Read, write, edit, bash, grep and glob, with two ways to edit | FS, Process | [Guide](packages/coding-tools/AGENT.md) |
 | [sunholo/compaction](packages/compaction/) | Keeps long conversations inside the model's limit; swap in your own method | Pure | [Guide](packages/compaction/AGENT.md) |
+| [sunholo/context](packages/context/) | Show what a model's context is made of: conversation, skills, tools and instructions | Pure | [Guide](packages/context/AGENT.md) |
+| [sunholo/documents](packages/documents/) | Reads PDF, Office and e-book files, scans and pictures of text as Markdown, on this machine and without a model | FS, Process | [Guide](packages/documents/AGENT.md) |
 | [sunholo/extensions](packages/extensions/) | The model writes its own tools and hooks as AILANG files, and uses them at once | FS, Process | [Guide](packages/extensions/AGENT.md) |
 | [sunholo/mcp_servers](packages/mcp-servers/) | MCP servers for agents: reads `mcp.json`, starts local servers, calls and signs in to remote ones | IO, FS, Env, Process, Stream, SharedMem, Clock, Net, Rand | [Guide](packages/mcp-servers/AGENT.md) |
 | [sunholo/mcp_login](packages/mcp-login/) | Signs in to remote MCP servers through the browser, and keeps the token fresh | IO, FS, Process, Clock, Net, Rand | [Guide](packages/mcp-login/AGENT.md) |
 | [sunholo/model_choice](packages/model-choice/) | Short names for models, a list of your own, and keys fetched by a command | FS, Env, Process | [Guide](packages/model-choice/AGENT.md) |
+| [sunholo/acp](packages/acp/) | Editors and other programs drive your agent: the Agent Client Protocol, agent side | IO, Stream, Process | [Guide](packages/acp/AGENT.md) |
+| [sunholo/permissions](packages/permissions/) | Ask the person before a command runs or a file outside the project changes | IO, FS, Env, Process, Clock | [Guide](packages/permissions/AGENT.md) |
+| [sunholo/progress](packages/progress/) | Notices when a model goes round in circles, and says what it has done so far | none | [Guide](packages/progress/AGENT.md) |
 | [sunholo/questions](packages/questions/) | An agent asks the person to choose; their next message is the answer | none | [Guide](packages/questions/AGENT.md) |
-| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, goes on with it later, and goes back to an earlier message | FS | [Guide](packages/sessions/AGENT.md) |
+| [sunholo/replay](packages/replay/) | Tries other limits on a conversation that already happened, without a model | none | [Guide](packages/replay/AGENT.md) |
+| [sunholo/sessions](packages/sessions/) | Saves a conversation as it happens, goes on with it later, and goes back to an earlier message | FS, Clock | [Guide](packages/sessions/AGENT.md) |
 | [sunholo/skills](packages/skills/) | Folders of instructions (`SKILL.md`) an agent opens only when a job needs them | FS | [Guide](packages/skills/AGENT.md) |
 | [sunholo/subagents](packages/subagents/) | Hands parts of a job to helpers that work at once | FS, IO, Process, Stream | [Guide](packages/subagents/AGENT.md) |
 | [sunholo/todo](packages/todo/) | A to-do list an agent keeps while it works, read back from its conversation | none | [Guide](packages/todo/AGENT.md) |
 | [sunholo/undo](packages/undo/) | Takes back the file changes an agent made for the last message or several, and redoes them | FS | [Guide](packages/undo/AGENT.md) |
+| [sunholo/usage](packages/usage/) | Counts the tokens an agent used, and about what they cost, from its saved conversations | FS | [Guide](packages/usage/AGENT.md) |
 | [sunholo/web_pages](packages/web-pages/) | Reads a web page, a PDF or an Office file as Markdown, and searches with the service you have a key for | Net, Env, FS, Process | [Guide](packages/web-pages/AGENT.md) |
 | [sunholo/terminal_ui](packages/terminal-ui/) | Terminal layout, Markdown, input boxes, widgets, event replay | IO, Env | [Guide](packages/terminal-ui/AGENT.md) |
-| [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal | Pure | [Guide](packages/tern-surface/AGENT.md) |
+| [sunholo/tern_surface](packages/tern-surface/) | Native components in the Tern terminal, clicks and edits, and A2UI cards with working controls | Pure | [Guide](packages/tern-surface/AGENT.md) |
 
 ### Billing Packages (DocParse)
 

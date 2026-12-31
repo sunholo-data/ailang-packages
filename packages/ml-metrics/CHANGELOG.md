@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- New: `adjustedRandIndex` in `sunholo/ml_metrics/clustering` compares two groupings.
+- The guide says where `None` is returned and scikit-learn gives 0.
+- Existing functions give the same results as before.
+- Ships the licence text, and lists its sources in `ailang.toml`.
+
 ## 0.1.2
 
 - `rocAuc` and `prAuc` never returned when a score was NaN: they used a full processor core until stopped. They now return `None`. **If scores can come from outside your program, upgrade.**

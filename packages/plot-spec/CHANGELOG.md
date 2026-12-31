@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- **Charts with several layers were wrong in Vega-Lite**: every layer drew the points of all layers. Each layer now has its own `data`, and there is no `data` at the top level of such a chart.
+- New: `intervalBand` draws a band such as a 95% interval, and `stepPoints` and `stepBand` make step curves.
+- New `Datum` constructor `Interval`. Code that matches on every `Datum` needs a case for it.
+- Ships the licence text, and lists its sources in `ailang.toml`.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.

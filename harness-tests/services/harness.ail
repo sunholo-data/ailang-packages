@@ -1,0 +1,83 @@
+module sunholo/harness_tests/services/harness
+
+-- Runs a harness made from harness_starter against a scripted model, in a home of its own.
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, writeFile)
+import std/json (Json, decode)
+import std/list (filter, filterMap, flatMapE, length as count, map, sortBy)
+import std/option (None, Some)
+import std/result (Err, Ok)
+import std/string (compare, endsWith, join, lines, replace)
+import pkg/sunholo/harness_test/program (sh)
+import pkg/sunholo/harness_test/web (Answer, Request, Web, answer, during, open)
+import pkg/sunholo/scripted_model/play (env, inTurn, model, next, path)
+import pkg/sunholo/scripted_model/wire (Api, Reply, Seen)
+
+-- `app` is the harness's folder. `keys` is what a person types at a terminal, instead of `stdin`. `through` is a shell command that its output goes through first, or "".
+export type Go = { app: string, words: [string], stdin: string, keys: string, context: string, env: [(string, string)], through: string }
+
+export type Played = { seen: [Seen], out: string, err: string }
+
+export func starter() -> string ! {Env} = "${getEnvOr("CHECK_HERE", ".")}/../packages/harness-starter"
+
+-- Commands run without a question.
+export func go(words: [string]) -> Go ! {Env} = { asking(words) | words: "--no-ask" :: words }
+
+export func asking(words: [string]) -> Go ! {Env} = { app: starter(), words: words, stdin: "", keys: "", context: "100000", env: [], through: "" }
+
+export pure func capabilities() -> string = "IO,FS,Env,Process,Stream,SharedMem,Clock,Net,Rand"
+
+pure func quoted(s: string) -> string tests [("it's", "'it'\\''s'")] { "'${replace(s, "'", "'\\''")}'" }
+
+-- Runs a program in a terminal, which AILANG can't open (sunholo-data/ailang#3088), but zsh can.
+pure func inTerminal() -> string = "zmodload zsh/zpty || exit 9
+keys=$1; shift
+run() { \"$@\" >out 2>err; print $? >code; }
+zpty -b t run \"$@\"
+zpty -w -n t \"$keys\"
+for ((i = 0; i < 700; i++)); do [[ -s code ]] && break; zpty -r t x 2>/dev/null; sleep 0.1; done
+cat out; cat err >&2; [[ -s code ]] || exit 8
+exit $(<code)"
+
+-- A server for the next run. Each has a folder of its own, so a test can have several.
+export func server(d: string) -> Web ! {FS, Process, Stream} {
+  mkdirAll("${d}/.webs")
+  open("${d}/.webs/${show(count(listDir("${d}/.webs")))}")
+}
+
+export func home(d: string) -> string ! {Env, FS, Process} {
+  let h = "${d}/home"
+  mkdirAll(h)
+  -- Only AILANG's own downloads are shared with you, so no session goes to your home.
+  let _ = sh(d, "for f in .ailang .cache; do [ -e \"home/$f\" ] || [ ! -e \"$HOME/$f\" ] || ln -s \"$HOME/$f\" \"home/$f\"; done", [])
+  h
+}
+
+-- `other` answers what isn't for the model.
+export func playWith[s, e](api: Api, d: string, w: Web, state: s, other: (s, Request) -> (s, Answer) ! {e}, choose: (Seen, int) -> Reply, g: Go) -> (Played, s) ! {Env, FS, Process, Stream, e} {
+  let h = home(d)
+  let args = ["run", "--package-dir", g.app, "--caps", capabilities(), "--stream-allow-http", "--stream-allow-localhost", "--net-allow-http", "--net-allow-localhost", "--no-print", "--entry", "main", "${g.app}/main.ail", "--"]
+  -- For the helpers. Installed, it is harness-starter.
+  writeFile("${d}/itself", "#!/bin/sh\nexec ailang ${join(" ", map(quoted, args))} \"$@\"\n")
+  let _ = sh(d, "chmod +x itself", [])
+  let vars = [("HOME", h), ("PWD", d), ("HARNESS_COMMAND", "${d}/itself"), ("AILANG_MCP_URL", "http://127.0.0.1:9/"), ("HARNESS_MODEL", model(api)), ("HARNESS_CONTEXT", g.context)] ++ env(api, w.url) ++ g.env
+  let script = "in=$1; shift; printf %s \"$in\" | \"$@\"${if g.through == "" then "" else " | ${g.through}"}"
+  let reply = \(seen, s) r. if r.path == path(api) then (match next(api, choose, seen, r) { (more, a) => ((more, s), a) }) else (match other(s, r) { (after, a) => ((seen, after), a) })
+  let (ended, (seen, after)) = during(w, ([], state), reply, { cwd: d, env: vars, cmd: if g.keys == "" then "sh" else "zsh", args: (if g.keys == "" then ["-c", script, "sh", g.stdin] else ["-fc", inTerminal(), "zsh", g.keys]) ++ ["${d}/itself"] ++ g.words, ms: 80000 })
+  ({ seen: seen, out: ended.out, err: ended.err }, after)
+}
+
+export func playAs(api: Api, d: string, choose: (Seen, int) -> Reply, g: Go) -> Played ! {Env, FS, Process, Stream} {
+  let (p, _) = playWith(api, d, server(d), (), \u _. (u, answer("404 Not Found", "text/plain", "")), choose, g)
+  p
+}
+
+export func play(api: Api, d: string, replies: [Reply], g: Go) -> Played ! {Env, FS, Process, Stream} = playAs(api, d, inTurn(replies), g)
+
+-- The files of the saved conversations, oldest first. `name` is the harness's folder in the home.
+export func sessions(d: string, name: string) -> [string] ! {FS} {
+  let top = "${d}/home/${name}/sessions"
+  if not fileExists(top) then [] else sortBy(compare, flatMapE(\f. map(\s. "${top}/${f}/${s}", filter(\s. endsWith(s, ".jsonl"), listDir("${top}/${f}"))), listDir(top)))
+}
+
+export func entries(file: string) -> [Json] ! {FS} = filterMap(\l. match decode(l) { Ok(j) => Some(j), Err(_) => None }, lines(readFile(file)))
