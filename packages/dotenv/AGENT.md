@@ -27,9 +27,9 @@ import pkg/sunholo/dotenv/dotenv (
 ### Key rules (`.env`)
 
 A key must be non-empty and contain only letters, digits, `_`, `.` and `-`.
-A key **must not start with a digit**: `1A=2` is `Err` (line 1, `invalid key '1A'`),
-while `_1A=2`, `A1=2`, `.x=2` and `-z=2` parse fine. This matches `sunholo/config`,
-so the two packages agree on every `.env` line.
+A key may start with a digit, as in python-dotenv: `1A=2` gives the key `1A`.
+`sunholo/config` 0.2.2 and later use the same rule. POSIX shells cannot `export`
+such names, nor names with `.` or `-`.
 
 ## Choosing between `sunholo/dotenv` and `sunholo/config`
 

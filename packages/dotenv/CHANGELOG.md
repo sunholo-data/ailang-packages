@@ -1,9 +1,8 @@
 # Changelog
 
-## 0.2.0
+## 0.1.2
 
-- **Breaking:** `.env` keys may no longer start with a digit (`1A=2` is now `Err({ line: 1, message: "invalid key '1A'" })` where 0.1.1 returned `Ok`). Keys may still contain digits after the first character (`A1=2` is fine), and `_`, `.` or `-` are still accepted as the first character. This aligns `sunholo/dotenv` with `sunholo/config`, which already rejected digit-leading keys; the two packages now agree on the `.env` dialect.
-- `AGENT.md` documents the key rule and adds a "Choosing between `sunholo/dotenv` and `sunholo/config`" section.
+- `AGENT.md` states the key rule and says when to use `sunholo/config` instead. New test for keys that start with a digit. No behaviour change.
 
 ## 0.1.1
 
