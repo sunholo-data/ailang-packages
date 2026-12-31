@@ -1,0 +1,150 @@
+module sunholo/mcp_apps/host
+
+-- Shows one app in the browser for as long as `run` goes on. Give each app a process of its own.
+-- The page around the app is on http://127.0.0.1, and the app in a frame on http://localhost: to a browser those are different sites.
+-- Each has a key that nobody else can guess, and the app is never given the key of the page around it.
+import std/bytes (toBase64URL)
+import std/clock (sleep)
+import std/fs (createTemp, fileExists, mkdirAllResult, renameFileResult, writeFileResult)
+import std/json (Json, decode, encode, get, getObject, getString, ja, jint, jo, js, kv)
+import std/list (all, contains, map)
+import std/net (httpRequest)
+import std/option (Option, Some, None, getOrElse)
+import std/rand (randInt, randomBytes)
+import std/result (Result, Ok, Err)
+import std/stream (ProcessExited, SourceText, StreamEvent, StreamSource, asyncExecProcessLines, cancelProcessSource, selectEventsFold)
+import std/string (chars, contains as holds, length)
+import ./app (App, policy, said)
+import ./page (around, frame, routes)
+
+-- `dir` is a folder only the person can read. `owner` is the process to end with. `client` is your harness's name.
+export type Place = { ailang: string, dir: string, owner: int, client: string }
+
+-- What the person sees: `server` is the MCP server's name, `tool` the tool as the server lists it (name and inputSchema at least), and
+-- `result` what tools/call gave. `mayCall` are the tools of that server that the app may call.
+export type Shown = { server: string, tool: Json, arguments: Json, result: Json, mayCall: [string], app: App }
+
+export type Event =
+    Ready(string)      -- the address to open
+  | Said(string)       -- the app wants to say this in the person's name. Let the person decide
+  | Context(string)    -- what the model should know at the next message. It takes the place of what the app said before
+  | Called(string)     -- the app calls this tool
+
+func key() -> Result[string, string] ! {Rand} = match randomBytes(24) { Ok(b) => Ok(toBase64URL(b)), Err(e) => Err(e) }
+
+-- Whole, or not there at all: the other side looks for the name.
+func put(dir: string, name: string, text: string) -> Result[(), string] ! {FS} = match createTemp(dir, "new") {
+  Err(e) => Err(e),
+  Ok(t) => match writeFileResult(t, text) { Err(e) => Err(e), Ok(_) => renameFileResult(t, "${dir}/${name}") }
+}
+
+func putAll(dir: string, files: [(string, string)]) -> Result[(), string] ! {FS} = match files {
+  [] => Ok(()),
+  (name, text) :: rest => match put(dir, name, text) { Ok(_) => putAll(dir, rest), Err(e) => Err(e) }
+}
+
+pure func facts(p: Place, s: Shown, frameAt: string) -> string = encode(jo([
+  kv("client", js(p.client)), kv("server", js(s.server)), kv("tool", s.tool), kv("arguments", s.arguments), kv("result", s.result),
+  kv("html", js(s.app.html)), kv("frame", js(frameAt)), kv("refused", ja(map(js, s.app.refused))),
+  kv("csp", jo([kv("connectDomains", ja(map(js, s.app.reach.connect))), kv("resourceDomains", ja(map(js, s.app.reach.load))), kv("frameDomains", ja(map(js, s.app.reach.frames)))]))
+]))
+
+-- Ends when the server does, or the process that owns it.
+pure func keeping() -> string = "trap 'kill $s 2>/dev/null; rm -rf \"$2\"' EXIT
+trap 'exit 5' INT TERM HUP
+MCP_APP=$2 \"$1\" serve-api --routes-only --no-introspection --port \"$3\" --bind 127.0.0.1 --caps IO,FS,Env,Clock \"$2/app_routes.ail\" 2>/dev/null </dev/null &
+s=$!
+while kill -0 $4 2>/dev/null && kill -0 $PPID 2>/dev/null && kill -0 $s 2>/dev/null; do sleep 1; done
+"
+
+-- False as soon as the server has ended, which takes its folder with it.
+func waitFor(url: string, dir: string, left: int) -> bool ! {FS, Net, Clock} = match httpRequest("GET", url, [], "") {
+  Ok(r) if r.ok => true,
+  _ => if left <= 0 || not fileExists(dir) then false else {
+    sleep(100)
+    waitFor(url, dir, left - 1)
+  }
+}
+
+-- Serves the app until `owner` ends. `ask` sends a request to the app's own MCP server and gives its result. `tell` hears what goes on.
+export func run[e](p: Place, s: Shown, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}) -> Result[(), string] ! {FS, Process, Stream, Clock, Net, Rand, e} = attempt(p, s, ask, tell, 5)
+
+-- Another program may have the port, so it tries a few. Systems don't give these ports out themselves.
+func attempt[e](p: Place, s: Shown, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}, left: int) -> Result[(), string] ! {FS, Process, Stream, Clock, Net, Rand, e} = match (key(), key(), key()) {
+  (Ok(pageKey), Ok(frameKey), Ok(name)) => {
+    let dir = "${p.dir}/app-${name}"
+    let port = show(randInt(20000, 32000))
+    let origin = "http://127.0.0.1:${port}"
+    let files = [("app_routes.ail", routes()), ("page-key", pageKey), ("frame-key", frameKey), ("page", around()), ("frame", frame(origin)), ("policy", policy(s.app.reach, origin)), ("page-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-src http://localhost:${port}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"), ("facts", facts(p, s, "http://localhost:${port}/frame?k=${frameKey}"))]
+    match (match mkdirAllResult(dir) { Ok(_) => putAll(dir, files), Err(e) => Err(e) }) {
+      Err(e) => Err(e),
+      Ok(_) => {
+        let server = asyncExecProcessLines("sh", ["-c", keeping(), "sh", p.ailang, dir, port, show(p.owner)], "app", 1)
+        if waitFor("${origin}/up?k=${pageKey}", dir, 100) then {
+          tell(Ready("${origin}/?k=${pageKey}"))
+          relay(dir, s, server, ask, tell)
+          Ok(())
+        } else {
+          let _ = cancelProcessSource(server)
+          if left > 1 && not fileExists(dir) then attempt(p, s, ask, tell, left - 1) else Err("the page could not be served")
+        }
+      }
+    }
+  },
+  _ => Err("there is no randomness to make a safe address with")
+}
+
+type Heard = Line(string) | Quiet | Over
+
+-- One request at a time, outside the event loop, since `ask` may wait for events itself.
+func relay[e](dir: string, s: Shown, server: StreamSource, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}) -> () ! {FS, Stream, e} {
+  let (heard, _) = selectEventsFold([server], { idleTimeoutMs: 600000, maxDurationMs: 600000 }, Quiet, \_ e. match e { SourceText(_, l) => (Line(l), false), ProcessExited(_, _) => (Over, false), _ => (Quiet, true) })
+  match heard {
+    Over => (),
+    Quiet => relay(dir, s, server, ask, tell),
+    Line(l) => {
+      match decode(l) {
+        Ok(j) => match (getString(j, "for"), getObject(j, "ask")) {
+          (Some(id), Some(m)) if isName(id) => {
+            let answer = match handle(s, getOrElse(getString(m, "method"), ""), getOrElse(getObject(m, "params"), jo([])), ask, tell) {
+              Ok(r) => jo([kv("result", r)]),
+              Err(why) => jo([kv("error", jo([kv("code", jint(0 - 32000)), kv("message", js(why))]))])
+            }
+            let _ = put(dir, "answer-${id}", encode(answer))
+            ()
+          },
+          _ => ()
+        },
+        Err(_) => ()
+      }
+      relay(dir, s, server, ask, tell)
+    }
+  }
+}
+
+pure func isName(s: string) -> bool = s != "" && length(s) <= 40 && all(\c. holds("abcdefghijklmnopqrstuvwxyz0123456789", c), chars(s))
+
+@allow_empty_ok("the protocol answers these requests with an empty object")
+func handle[e](s: Shown, method: string, params: Json, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}) -> Result[Json, string] ! {e} = match method {
+  "tools/call" => {
+    let name = getOrElse(getString(params, "name"), "")
+    if not contains(s.mayCall, name) then Err("this app may not call ${if name == "" then "a tool without a name" else name}") else {
+      tell(Called(name))
+      ask(method, jo([kv("name", js(name)), kv("arguments", getOrElse(getObject(params, "arguments"), jo([])))]))
+    }
+  },
+  "resources/read" => match getString(params, "uri") { Some(u) => ask(method, jo([kv("uri", js(u))])), None => Err("there is no address to read") },
+  "ui/message" => match said(params) {
+    "" => Err("only text can be sent"),
+    t => {
+      tell(Said(t))
+      Ok(jo([]))
+    }
+  },
+  "ui/update-model-context" => {
+    let data = match get(params, "structuredContent") { Some(JObject(o)) => encode(JObject(o)), _ => "" }
+    tell(Context(match said(params) { "" => data, t => t }))
+    Ok(jo([]))
+  },
+  _ => Err("this host doesn't know ${method}")
+}

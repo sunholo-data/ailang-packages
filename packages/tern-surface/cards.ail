@@ -1,0 +1,115 @@
+module sunholo/tern_surface/cards
+
+-- Draws an A2UI 1.0 card (sunholo/a2ui/view) with Tern's own buttons, menus, switches and text fields. Pure.
+-- A part's node is named after its place in the card, such as "c.0.2", so that an event leads back to the part.
+import std/json (Json, encode, js, jb, jint, ja, jo, kv, jn, asArray, asBool, asString, asObject, get, getString, getArray, getObject)
+import std/list (any, enumerate, filter, foldl, flatMap, length as listLength, map, nth, zip)
+import std/option (Option, Some, None, getOrElse)
+import std/string (foldChars, charCode, join, length, split, startsWith, stringToInt, substring)
+import pkg/sunholo/a2ui/view (View, Input, Button, Words, Picture, Media, Icon, Across, Down, Card, Tabs, Popup, Line, Press, Ask, Unknown)
+import ./surface (node, set, add, del)
+
+pure func plain(id: string, text: string) -> Json = node(id, "text", [kv("spans", ja([jo([kv("t", js(text)), kv("s", js("muted"))])]))], [])
+
+pure func link(id: string, url: string, said: string) -> Json = node(id, "text", [kv("spans", ja([jo([kv("t", js(if said == "" then url else said)), kv("href", js(url))])]))], [])
+
+pure func several(id: string, vs: [View]) -> [Json] = map(\p. match p { (i, v) => draw("${id}.${show(i)}", v) }, enumerate(vs))
+
+-- The node for a card. Pictures and media are links, so that nothing is fetched just because a card came.
+export pure func draw(id: string, v: View) -> Json ! {} = match v {
+  Words(t, small) => if small then plain(id, t) else node(id, "md", [kv("text", js(t))], []),
+  Picture(url, said) => link(id, url, said),
+  Media(_, url, said) => link(id, url, said),
+  Icon(_) => node(id, "text", [kv("text", js(""))], []),
+  Across(vs) => node(id, "row", [kv("gap", js("md")), kv("wrap", jb(true))], several(id, vs)),
+  Down(vs) => node(id, "col", [kv("gap", js("sm"))], several(id, vs)),
+  Card(x) => node(id, "card", [], [draw("${id}.0", x)]),
+  Tabs(ts) => node(id, "col", [kv("gap", js("md"))], flatMap(\p. match p { (i, t) => [node("${id}.${show(i)}t", "md", [kv("text", js("**${t.title}**"))], []), draw("${id}.${show(i)}", t.body)] }, enumerate(ts))),
+  Popup(_, x) => draw("${id}.1", x),
+  Line => node(id, "rule", [], []),
+  Press(b) => node(id, "button", [kv("text", js(b.label)), kv("variant", js(if b.primary then "primary" else "default")), kv("disabled", if b.event == "" then js("This only works in a web app") else jb(false))], []),
+  Ask(i) => if i.kind == "yesNo" then control(id, i) else node("${id}f", "field", [kv("label", js(i.label))], [control(id, i)]),
+  Unknown(what) => plain(id, "(can't show ${if what == "" then "an unnamed part" else what})")
+}
+
+pure func said(j: Json) -> string = match j { JNull => "", JString(t) => t, _ => encode(j) }
+
+pure func chosen(i: Input) -> [string] = map(said, filter(\x. x != jn(), getOrElse(asArray(i.value), [i.value])))
+
+pure func among(x: string, xs: [string]) -> bool = any(\y. y == x, xs)
+
+pure func control(id: string, i: Input) -> Json =
+  if i.kind == "yesNo" then node(id, "switch", [kv("on", jb(i.value == JBool(true))), kv("label", js(i.label)), kv("variant", js("compact"))], [])
+  else if i.kind == "choice" && i.many then node(id, "col", [], map(\p. match p { (n, o) => node("${id}.${show(n)}", "switch", [kv("on", jb(among(o.value, chosen(i)))), kv("label", js(o.label)), kv("variant", js("compact"))], []) }, enumerate(i.options)))
+  else if i.kind == "choice" then node(id, "select", [kv("value", js(join("", chosen(i)))), kv("options", ja(map(\o. jo([kv("value", js(o.value)), kv("label", js(o.label))]), i.options)))], [])
+  else if i.kind == "date" then node(id, "date", [kv("value", js(said(i.value)))], [])
+  else node(id, if i.kind == "longText" then "editor" else "input", [kv("text", js(said(i.value))), kv("cursor", jint(units(said(i.value)))), kv("secret", jb(i.kind == "obscured"))], [])
+
+-- Tern counts in UTF-16 units, where an emoji takes two.
+export pure func units(s: string) -> int ! {} tests [("aλ", 2), ("\u{1F600}b", 3)] { foldChars(\n c. n + (if charCode(c) > 0xFFFF then 2 else 1), 0, s) }
+
+-- ---- From an event back to the card ----
+
+pure func steps(id: string, node: string) -> Option[[int]] =
+  if node == id then Some([]) else if not startsWith(node, "${id}.") then None
+  else foldl(\acc s. match (acc, stringToInt(s)) { (Some(ns), Some(n)) => Some(ns ++ [n]), _ => None }, Some([]), split(substring(node, length(id) + 1, length(node)), "."))
+
+pure func reach(v: View, path: [int]) -> Option[(View, [int])] = match path {
+  [] => Some((v, [])),
+  n :: rest => match v {
+    Across(vs) => within(nth(vs, n), rest),
+    Down(vs) => within(nth(vs, n), rest),
+    Card(x) => reach(x, rest),
+    Tabs(ts) => match nth(ts, n) { Some(t) => reach(t.body, rest), None => None },
+    Popup(_, x) => reach(x, rest),
+    Ask(_) => Some((v, path)),
+    _ => None
+  }
+}
+
+pure func within(v: Option[View], path: [int]) -> Option[(View, [int])] = match v { Some(x) => reach(x, path), None => None }
+
+pure func part(id: string, v: View, node: string) -> Option[(View, [int])] = match steps(id, node) { Some(path) => reach(v, path), None => None }
+
+-- The button that `Pressed` names.
+export pure func button(id: string, v: View, node: string) -> Option[Button] ! {} = match part(id, v, node) { Some((Press(b), [])) => if b.event == "" then None else Some(b), _ => None }
+
+-- The text field that `Focused` or `Edited` names. The program keeps its text.
+export pure func field(id: string, v: View, node: string) -> Option[Input] ! {} = match part(id, v, node) {
+  Some((Ask(i), [])) => if any(\k. k == i.kind, ["yesNo", "choice", "date"]) then None else Some(i),
+  _ => None
+}
+
+-- The input that `Changed` names, and the value that a2ui's `answer` takes for it.
+export pure func changed(id: string, v: View, node: string, value: Json) -> Option[(Input, Json)] ! {} = match part(id, v, node) {
+  Some((Ask(i), [])) => if i.kind == "yesNo" then (match asBool(value) { Some(_) => Some((i, value)), None => None })
+    else match asString(value) {
+      Some(t) => if i.kind == "date" then Some((i, value)) else if i.kind == "choice" && not i.many && any(\o. o.value == t, i.options) then Some((i, ja([value]))) else None,
+      None => None
+    },
+  Some((Ask(i), [n])) => match (nth(i.options, n), asBool(value)) {
+    (Some(o), Some(on)) => {
+      let others = filter(\x. x != o.value, chosen(i))
+      Some((i, ja(map(js, if on then others ++ [o.value] else others))))
+    },
+    _ => None
+  },
+  _ => None
+}
+
+-- ---- After an answer ----
+
+pure func kids(n: Json) -> [Json] = getOrElse(getArray(n, "c"), [])
+
+pure func name(n: Json) -> string = getOrElse(getString(n, "id"), "")
+
+pure func alike(a: Json, b: Json) -> bool = name(a) == name(b) && get(a, "k") == get(b, "k") && listLength(kids(a)) == listLength(kids(b)) && not any(\p. match p { (x, y) => not alike(x, y) }, zip(kids(a), kids(b)))
+
+pure func differences(old: Json, new: Json) -> [Json] {
+  let was = getOrElse(getObject(old, "p"), jo([]))
+  let own = filter(\e. get(was, e.key) != Some(e.value), match getObject(new, "p") { Some(p) => getOrElse(asObject(p), []), None => [] })
+  (if listLength(own) == 0 then [] else [set(name(new), own)]) ++ flatMap(\p. match p { (x, y) => differences(x, y) }, zip(kids(old), kids(new)))
+}
+
+-- What turns one drawing of a card, in the node `parent`, into another. A card whose parts changed is drawn again.
+export pure func redraw(parent: string, old: Json, new: Json) -> [Json] ! {} = if alike(old, new) then differences(old, new) else [del(name(old)), add(parent, name(new), new)]

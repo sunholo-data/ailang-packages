@@ -12,7 +12,7 @@
 module sunholo/survival/survival
 
 import std/array (axpy, dot, foldl as arrFoldl, fromList, get, length, make, matmul as arrMatmul, scale)
-import std/list (any, enumerate, foldl, map, range, reverse, sortBy)
+import std/list (any, foldl, map, range, reverse, sortBy)
 import std/math (absFloat, exp, intToFloat, isFinite, log, sqrt)
 import std/option (None, Option, Some)
 import std/result (Err, Ok)
@@ -524,13 +524,16 @@ pure func slopeAt(rows: [Person], ties: CoxTies, beta: Array[float], p: int) -> 
   slopeLoop(rows, ties, beta, shift, zero, zero, { ll: 0.0, score: zero.s1, info: zero.s2 })
 }
 
-pure func largest(xs: Array[float]) -> float =
-  arrFoldl(\m x. if absFloat(x) > m then absFloat(x) else m, 0.0, xs)
+pure func largest(xs: Array[float], i: int, acc: float) -> float =
+  if i >= length(xs) then acc
+  else largest(xs, i + 1, if absFloat(get(xs, i)) > acc then absFloat(get(xs, i)) else acc)
 
 -- True if some covariate has lost almost all its information: the estimate is running away to infinity,
 -- as it does when a covariate separates those with events from the others.
-pure func runsAway(start: Array[float], now: Array[float], p: int) -> bool =
-  any(\j. get(now, j * p + j) < 1.0e-8 * get(start, j * p + j), range(0, p))
+pure func runsAway(start: Array[float], now: Array[float], p: int, j: int) -> bool =
+  if j >= p then false
+  else if get(now, j * p + j) < 1.0e-8 * get(start, j * p + j) then true
+  else runsAway(start, now, p, j + 1)
 
 type CoxFit = {
   beta: Array[float],
@@ -552,9 +555,9 @@ pure func climb(rows: [Person], ties: CoxTies, start: Slope, beta: Array[float],
     Err(_) => None,
     Ok(step) => {
       let (next, s) = tryStep(rows, ties, beta, step, at.ll, p, 30)
-      let done = largest(step) < 1.0e-9
+      let done = largest(step, 0, 0.0) < 1.0e-9
       if !isFinite(s.ll) then None
-      else if runsAway(start.info, s.info, p) || iter >= 100 then Some({ beta: next, at: s, converged: false, iterations: iter })
+      else if runsAway(start.info, s.info, p, 0) || iter >= 100 then Some({ beta: next, at: s, converged: false, iterations: iter })
       else if done then Some({ beta: next, at: s, converged: true, iterations: iter })
       else climb(rows, ties, start, next, s, p, iter + 1)
     }
@@ -566,12 +569,34 @@ pure func centreAndSpread(col: Array[float]) -> (float, float) {
   (mean, sqrt(arrFoldl(\a x. a + (x - mean) * (x - mean) / n, 0.0, col)))
 }
 
-pure func toPeople(obs: Array[SurvObs], x: Matrix, scales: [(float, float)]) -> [Person] =
-  map(\i. {
+pure func scaledRow(x: Matrix, means: Array[float], sds: Array[float], i: int, j: int, acc: [float]) -> Array[float] =
+  if j < 0 then fromList(acc)
+  else scaledRow(x, means, sds, i, j - 1, (get(x.data, i * x.cols + j) - get(means, j)) / get(sds, j) :: acc)
+
+pure func toPeople(obs: Array[SurvObs], x: Matrix, means: Array[float], sds: Array[float], i: int, acc: [Person]) -> [Person] =
+  if i < 0 then acc else {
     let o = get(obs, i)
-    let z = fromList(map(\(j, (mean, sd)). (get(x.data, i * x.cols + j) - mean) / sd, enumerate(scales)))
-    { time: o.time, event: o.event, z: z, zz: products(z) }
-  }, range(0, length(obs)))
+    let z = scaledRow(x, means, sds, i, x.cols - 1, [])
+    toPeople(obs, x, means, sds, i - 1, { time: o.time, event: o.event, z: z, zz: products(z) } :: acc)
+  }
+
+pure func latestFirst(a: Person, b: Person) -> int = if a.time > b.time then -1 else if a.time < b.time then 1 else 0
+
+type CoxRun = { start: Slope, fit: CoxFit }
+
+-- All work that grows with the number of people is in this one function, and what it calls are plain loops,
+-- so that AILANG can compile it as a whole. Called piece by piece, or with std/array.foldl inside, the
+-- people are copied in and out of compiled code at every step, and a fit takes several times longer.
+pure func runCox(obs: Array[SurvObs], x: Matrix, ties: CoxTies, means: Array[float], sds: Array[float]) -> Option[CoxRun] {
+  let p = x.cols
+  let rows = sortBy(latestFirst, toPeople(obs, x, means, sds, length(obs) - 1, []))
+  let beta0 = make(p, 0.0)
+  let start = slopeAt(rows, ties, beta0, p)
+  match climb(rows, ties, start, beta0, start, p, 1) {
+    None => None,
+    Some(fit) => Some({ start: start, fit: fit })
+  }
+}
 
 pure func coxModelOf(fit: CoxFit, start: Slope, sds: Array[float], covZ: Matrix) -> CoxModel {
   let p = length(sds)
@@ -616,14 +641,12 @@ export pure func coxPh(obs: Array[SurvObs], x: Matrix, ties: CoxTies) -> Option[
     let hasEvent = arrFoldl(\found o. found || o.event, false, obs)
     if !hasEvent || any(\(mean, sd). !isFinite(sd) || sd <= 1.0e-12 * absFloat(mean), scales) then None
     else {
-      let rows = sortBy(\a b. if a.time > b.time then -1 else if a.time < b.time then 1 else 0, toPeople(obs, x, scales))
-      let beta0 = make(p, 0.0)
-      let start = slopeAt(rows, ties, beta0, p)
-      match climb(rows, ties, start, beta0, start, p, 1) {
+      let sds = fromList(map(\(_, sd). sd, scales))
+      match runCox(obs, x, ties, fromList(map(\(mean, _). mean, scales)), sds) {
         None => None,
-        Some(fit) => match inv({ rows: p, cols: p, data: fit.at.info }) {
+        Some(run) => match inv({ rows: p, cols: p, data: run.fit.at.info }) {
           Err(_) => None,
-          Ok(covZ) => Some(coxModelOf(fit, start, fromList(map(\(_, sd). sd, scales)), covZ))
+          Ok(covZ) => Some(coxModelOf(run.fit, run.start, sds, covZ))
         }
       }
     }

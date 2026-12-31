@@ -1,0 +1,69 @@
+module sunholo/harness_tests/harness_test
+
+-- The test package itself: the server that a test plays.
+import std/bytes as B
+import std/clock (now, sleep)
+import std/fs (readFile)
+import std/io (exit)
+import std/list (map, range)
+import std/string (join, length, lines, repeat, split, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, same)
+import pkg/sunholo/harness_test/web (Command, answer, data, during, header, open)
+
+pure func shell(d: string, script: string, args: [string], ms: int) -> Command = { cwd: d, env: [("GIVEN", "yes")], cmd: "sh", args: ["-c", script, "sh"] ++ args, ms: ms }
+
+func remembers(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let reply = \n q. (n + 1, answer("200 OK", "text/plain", "${q.method} ${q.path} ${show(n)} ${header(q, "x-key")} ${q.body}"))
+  let (r, n) = during(w, 5, reply, shell(d, "curl -s -H 'X-Key: k' -d 'a=é' \"$1/one?x=1\"; echo; curl -s \"$1/two\"; echo; echo \"$GIVEN$CHECK_SELF\"; pwd; echo oops >&2; exit 3", [w.url], 20000))
+  let (again, m) = during(w, n, reply, shell(d, "curl -s \"$1/three\"", [w.url], 20000))
+  all([same("what came back", lines(trim(r.out)), ["POST /one?x=1 5 k a=é", "GET /two 6  ", "yes", d]), same("how it ended", (r.code, r.err), (3, "oops\n")), same("the next program", again.out, "GET /three 7  "), same("counted", (n, m), (7, 8))])
+}
+
+func severalAtOnce(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let began = now()
+  let (r, n) = during(w, 0, \n q. (n + 1, { answer("200 OK", "text/plain", q.path) | delay: 1000 }), shell(d, "for i in 1 2 3 4 5 6 7 8; do curl -s \"$1/$i\" > \"got$i\" & done; wait; cat got*", [w.url], 20000))
+  all([same("answers", r.out, "/1/2/3/4/5/6/7/8"), same("requests", n, 8), isTrue("together: ${show(now() - began)} ms", now() - began < 5000)])
+}
+
+func bitByBit(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let slow = { status: "200 OK", headers: ["Content-Type: text/event-stream"], parts: map(\n. B.fromString("data: ${show(n)}\n\n"), range(0, 4)), delay: 0, pace: 400 }
+  let (r, _) = during(w, (), \u _. (u, slow), shell(d, "curl -sN \"$1\" | while read -r l; do [ -z \"$l\" ] || echo \"$l $(date +%s)\"; done", [w.url], 20000))
+  let at = map(\l. match split(l, " ") { [_, n, t] => (n, t), _ => (l, "") }, lines(trim(r.out)))
+  match at { [("0", a), ("1", _), ("2", _), ("3", b)] => isTrue("not all at once", a != b), _ => "got ${show(at)}" }
+}
+
+func anyBytes(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let b = B.fromInts(range(0, 256))
+  let (r, _) = during(w, (), \u q. (u, if q.path == "/big" then answer("200 OK", "text/plain", repeat("x", 3000000)) else data("200 OK", "image/png", b)), shell(d, "curl -s \"$1/b\" | od -An -v -tu1 | tr -s ' \\n' ' '; echo; curl -s \"$1/big\" | wc -c; head -c 300000 /dev/zero | tr '\\0' y > y; curl -s --data-binary @y \"$1/b\" | wc -c", [w.url], 20000))
+  same("bytes", map(trim, lines(trim(r.out))), [join(" ", map(show, range(0, 256))), "3000000", "256"])
+}
+
+func tooLong(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let began = now()
+  let (r, _) = during(w, (), \u _. (u, answer("200 OK", "text/plain", "")), shell(d, "echo started; while :; do echo x >> asked; sleep 0.1; done & while curl -s \"$1\"; do sleep 0.1; done", [w.url], 1000))
+  let soon = length(readFile("${d}/asked"))
+  sleep(500)
+  all([same("code", r.code, -2), same("said", r.out, "started\n"), has(r.err, "stopped after 1000 ms"), isTrue("it was running", soon > 4), same("it is gone", length(readFile("${d}/asked")), soon), isTrue("in time", now() - began < 5000)])
+}
+
+func brokenOff(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let cut = { answer("200 OK", "text/plain", "half") | headers: ["Content-Length: 100"] }
+  let (r, _) = during(w, (), \u _. (u, cut), shell(d, "curl -s \"$1\"; echo \" $?\"", [w.url], 20000))
+  same("what curl says", r.out, "half 18\n")
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("what the server knows goes on from request to request", remembers),
+  ("several requests are answered at once", severalAtOnce),
+  ("an answer can come bit by bit", bitByBit),
+  ("any bytes, and many", anyBytes),
+  ("a program that takes too long is stopped", tooLong),
+  ("an answer can break off", brokenOff)
+], 6, 30))

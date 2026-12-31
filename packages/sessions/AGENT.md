@@ -2,7 +2,7 @@
 
 ## Modules
 
-- `sunholo/sessions/store`: `folder`, `create`, `createAt`, `add`, `keepStep`, `useModel`, `note`, `load`, `latest`, `turn`, `turns`, `rewind`. Effect: `FS`.
+- `sunholo/sessions/store`: `folder`, `create`, `createAt`, `add`, `keepStep`, `useModel`, `note`, `load`, `latest`, `turn`, `turns`, `rewind`. Effects: `FS`, and `Clock` in those that write, since every line gets a `timestamp`.
 - `sunholo/sessions/file` (pure): `parse`, `header`, `line`, `modelLine`, `stepLine`, `messages`, `stepsBy`, `own`, `changesAt`,
   `turnRows`, `pickTurn`, `rewindNews`, and the types `Session`, `About`, `Kept`, `Step`, `Turn`.
 
