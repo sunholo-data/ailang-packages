@@ -30,12 +30,12 @@ import pkg/sunholo/stats_desc/summary (
 | `weightedMean` | `(Array[float], Array[float]) -> Option[float]` | Non-negative weights summing > 0 |
 | `variance` | `(Array[float]) -> Option[float]` | Population (`N`), compensated two-pass |
 | `sampleVariance` | `(Array[float]) -> Option[float]` | Unbiased Bessel (`N - 1`, `None` if `N < 2`) |
-| `stdDev` | `(Array[float]) -> Option[float]` | `sqrt(variance)` |
-| `sampleStdDev` | `(Array[float]) -> Option[float]` | `sqrt(sampleVariance)` |
-| `skewness` | `(Array[float]) -> Option[float]` | Population Fisher-Pearson `m3 / m2^(3/2)` |
+| `stdDev` | `(Array[float]) -> Option[float]` | Computed from deviations scaled by the largest one (see *Extreme scales*); equals `sqrt(variance)` whenever the variance is representable |
+| `sampleStdDev` | `(Array[float]) -> Option[float]` | Computed as `stdDev` is, with the `N - 1` divisor |
+| `skewness` | `(Array[float]) -> Option[float]` | Population Fisher-Pearson `m3 / m2^(3/2)`, from scaled deviations (see *Extreme scales*) |
 | `sampleSkewness` | `(Array[float]) -> Option[float]` | Adjusted `G1` (`N >= 3`, same definition as SciPy `bias=False`) |
-| `kurtosis` | `(Array[float]) -> Option[float]` | Population **excess** kurtosis `m4 / m2^2 - 3` (`Normal = 0`) |
-| `quantile` | `(Array[float], float) -> Option[float]` | Type 7 linear interpolation (NumPy / R default / `std/numeric`) |
+| `kurtosis` | `(Array[float]) -> Option[float]` | Population **excess** kurtosis `m4 / m2^2 - 3` (`Normal = 0`), from scaled deviations (see *Extreme scales*) |
+| `quantile` | `(Array[float], float) -> Option[float]` | Type 7 linear interpolation (NumPy / R default / `std/numeric`); no interpolation when the position is exactly on an element |
 | `median` | `(Array[float]) -> Option[float]` | `quantile(xs, 0.5)` |
 | `iqr` | `(Array[float]) -> Option[float]` | `Q3 - Q1` |
 | `mad` | `(Array[float]) -> Option[float]` | Unscaled `median(|x - median(x)|)` (`scale=1.0`) |
@@ -64,6 +64,21 @@ import pkg/sunholo/stats_desc/corr (
 ### `sunholo/stats_desc/lists`
 
 Wrappers suffixed with `List`: `meanList`, `weightedMeanList`, `varianceList`, `sampleVarianceList`, `stdDevList`, `sampleStdDevList`, `skewnessList`, `sampleSkewnessList`, `kurtosisList`, `quantileList`, `medianList`, `iqrList`, `madList`, `covarianceList`, `popCovarianceList`, `pearsonCorrList`, `spearmanCorrList`, `kendallTauList`, `ranksList`, `histogramBinsList`, `describeList`.
+
+## Extreme scales
+
+`stdDev`, `sampleStdDev`, `skewness`, `sampleSkewness` and `kurtosis` compute
+their moments from deviations scaled by the largest absolute deviation (the
+same trick `pearsonCorr` uses), so squaring neither overflows nor underflows.
+For `x = [1e200, 2e200, 4e200, 9e200]` they give the NumPy 2.6.0 / SciPy 1.18.1
+references (`stdDev` 3.082207001484488e200, `sampleStdDev`
+3.5590260840104366e200, `skewness` 0.7684172579878226, `kurtosis` -1.0), and
+the same holds at 1e-200 instead of 1e200. `variance` and `sampleVariance`
+return the float closest to the true value: `Some(inf)` at a scale of 1e200,
+where the variance does not fit in a float, and `Some(0.0)` at 1e-200, where it
+underflows. `quantile` (and so `median`, `iqr`, `describe`) returns an element
+directly when the quantile position lands exactly on it, so `median([1.0,
+infinity, 3.0])` is `3.0`, not `NaN`.
 
 ## NaN
 

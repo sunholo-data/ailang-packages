@@ -6,7 +6,7 @@ module sunholo/stats_desc/summary
 
 import std/array (fromList, get, length)
 import std/list (reverse, sortBy)
-import std/math (absFloat, floatToInt, floor, intToFloat, maxInt, minInt, sqrt)
+import std/math (absFloat, floatToInt, floor, intToFloat, isNaN, maxInt, minInt, sqrt)
 import std/option (None, Option, Some)
 
 export type HistBin = {
@@ -107,6 +107,51 @@ pure func compensatedSS(xs: Array[float], m: float) -> float {
   nonNegVar(s2 - (s1 * s1) / intToFloat(n))
 }
 
+-- Largest |x - m|; NaN and infinity come through as they are.
+pure func maxDevLoop(xs: Array[float], i: int, n: int, m: float, acc: float) -> float =
+  if i >= n then acc
+  else {
+    let d = absFloat(get(xs, i) - m)
+    maxDevLoop(xs, i + 1, n, m, if d > acc || isNaN(d) then d else acc)
+  }
+
+-- Sums of the deviations from m, scaled by the largest absolute deviation s,
+-- raised to powers 1 to 4: (t1, t2, t3, t4) = (sum u, sum u^2, sum u^3, sum u^4)
+-- with u = (x - m) / s. Every |u| <= 1, so no power overflows at a scale of
+-- 1e200 and no square underflows to zero at a scale of 1e-200.
+pure func scaledMomentLoop(xs: Array[float], i: int, n: int, m: float, s: float, t1: float, t2: float, t3: float, t4: float) -> (float, float, float, float)
+  requires { s > 0.0 }
+=
+  if i >= n then (t1, t2, t3, t4)
+  else {
+    let u = (get(xs, i) - m) / s
+    let u2 = u * u
+    scaledMomentLoop(xs, i + 1, n, m, s, t1 + u, t2 + u2, t3 + u2 * u, t4 + u2 * u2)
+  }
+
+-- (s, t1, t2, t3, t4) from scaledMomentLoop, or s = 0.0/0.0 when the scale is
+-- unusable: constant data (s == 0) or a NaN/infinite deviation.
+pure func scaledMomentSums(xs: Array[float], n: int, m: float) -> (float, float, float, float, float) {
+  let s = maxDevLoop(xs, 0, n, m, 0.0)
+  if isFin(s) && s > 0.0 then {
+    let (t1, t2, t3, t4) = scaledMomentLoop(xs, 0, n, m, s, 0.0, 0.0, 0.0, 0.0)
+    (s, t1, t2, t3, t4)
+  }
+  else (0.0 / 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+-- Standard deviation from precomputed scaled moment sums. `divisor` is N (population)
+-- or N - 1 (sample); the compensation term always uses the full count N.
+-- Falls back to sqrt(plain) when the scale is unusable (NaN or infinite data).
+pure func scaledStdDev(sums: (float, float, float, float, float), n: int, divisor: float, plain: float) -> float {
+  let (s, t1, t2, _, _) = sums
+  if s != s then sqrt(plain)
+  else {
+    let nf = intToFloat(n)
+    s * sqrt(nonNegVar(t2 - (t1 * t1) / nf) / divisor)
+  }
+}
+
 -- Population variance (divides by N). Returns None on empty input.
 export pure func variance(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
@@ -132,27 +177,42 @@ export pure func sampleVariance(xs: Array[float]) -> Option[float]
   }
 }
 
--- Population standard deviation (sqrt of population variance).
+-- Population standard deviation.
+-- Computed from deviations scaled by the largest one, so it neither overflows
+-- (data at a scale of 1e200, where the variance does not fit in a float) nor
+-- underflows to 0.0 (data at a scale of 1e-200). Equals sqrt(variance) whenever
+-- the variance is representable.
 export pure func stdDev(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
 {
-  match variance(xs) {
-    None => None,
-    Some(v) => Some(sqrt(v))
+  let n = length(xs)
+  if n == 0 then None
+  else {
+    let nf = intToFloat(n)
+    let m = sumLoop(xs, 0, n, 0.0) / nf
+    let v = nonNegVar(compensatedSS(xs, m) / nf)
+    Some(scaledStdDev(scaledMomentSums(xs, n, m), n, nf, v))
   }
 }
 
--- Sample standard deviation (sqrt of sample variance). Returns None for N < 2.
+-- Sample standard deviation (Bessel's correction). Returns None for N < 2.
+-- Computed from deviations scaled by the largest one, as stdDev above.
 export pure func sampleStdDev(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) >= 2, None => length(xs) < 2 } }
 {
-  match sampleVariance(xs) {
-    None => None,
-    Some(v) => Some(sqrt(v))
+  let n = length(xs)
+  if n < 2 then None
+  else {
+    let nf = intToFloat(n)
+    let m = sumLoop(xs, 0, n, 0.0) / nf
+    let v = nonNegVar(compensatedSS(xs, m) / intToFloat(n - 1))
+    Some(scaledStdDev(scaledMomentSums(xs, n, m), n, intToFloat(n - 1), v))
   }
 }
 
 -- Population Fisher-Pearson skewness: m3 / m2^(3/2).
+-- Computed from deviations scaled by the largest one, so it is exact at any
+-- data scale (the ratio is scale-free, but the unscaled moments are not).
 -- Returns None on empty input or zero variance.
 export pure func skewness(xs: Array[float]) -> Option[float]
   ensures { match result { Some(_) => length(xs) > 0, None => true } }
@@ -162,10 +222,18 @@ export pure func skewness(xs: Array[float]) -> Option[float]
   else {
     let nf = intToFloat(n)
     let m = sumLoop(xs, 0, n, 0.0) / nf
-    let (s1, s2, s3, _) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-    let m2 = nonNegVar((s2 - (s1 * s1) / nf) / nf)
-    if m2 <= 0.0 then None
-    else Some((s3 / nf) / (m2 * sqrt(m2)))
+    let (s, t1, t2, t3, _) = scaledMomentSums(xs, n, m)
+    let m2 = nonNegVar(t2 - (t1 * t1) / nf) / nf
+    let scaled = if m2 <= 0.0 then None else Some((t3 / nf) / (m2 * sqrt(m2)))
+    if s != s then {
+      -- Unusable scale (constant data, or NaN/infinite values): unscaled moments,
+      -- which pass NaN through as before.
+      let (s1, s2, s3, _) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
+      let m2u = nonNegVar((s2 - (s1 * s1) / nf) / nf)
+      if m2u <= 0.0 then None
+      else Some((s3 / nf) / (m2u * sqrt(m2u)))
+    }
+    else scaled
   }
 }
 
@@ -186,6 +254,7 @@ export pure func sampleSkewness(xs: Array[float]) -> Option[float]
 }
 
 -- Population excess kurtosis: m4 / m2^2 - 3.0 (normal distribution has excess kurtosis 0.0).
+-- Computed from deviations scaled by the largest one, as skewness above.
 -- Returns None on empty input or zero variance.
 export pure func kurtosis(xs: Array[float]) -> Option[float]
   ensures { match result { Some(_) => length(xs) > 0, None => true } }
@@ -195,10 +264,18 @@ export pure func kurtosis(xs: Array[float]) -> Option[float]
   else {
     let nf = intToFloat(n)
     let m = sumLoop(xs, 0, n, 0.0) / nf
-    let (s1, s2, _, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-    let m2 = nonNegVar((s2 - (s1 * s1) / nf) / nf)
-    if m2 <= 0.0 then None
-    else Some((s4 / nf) / (m2 * m2) - 3.0)
+    let (s, t1, t2, _, t4) = scaledMomentSums(xs, n, m)
+    let m2 = nonNegVar(t2 - (t1 * t1) / nf) / nf
+    let scaled = if m2 <= 0.0 then None else Some((t4 / nf) / (m2 * m2) - 3.0)
+    if s != s then {
+      -- Unusable scale (constant data, or NaN/infinite values): unscaled moments,
+      -- which pass NaN through as before.
+      let (s1, s2, _, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
+      let m2u = nonNegVar((s2 - (s1 * s1) / nf) / nf)
+      if m2u <= 0.0 then None
+      else Some((s4 / nf) / (m2u * m2u) - 3.0)
+    }
+    else scaled
   }
 }
 
@@ -211,7 +288,10 @@ pure func quantileSorted(sorted: Array[float], q: float) -> float {
     let hi = minInt(lo + 1, n - 1)
     let frac = pos - intToFloat(lo)
     let vlo = get(sorted, lo)
-    vlo + frac * (get(sorted, hi) - vlo)
+    -- When the position is exactly on an element, return it without
+    -- interpolating: 0.0 * (hi - vlo) would be NaN if hi is infinite.
+    if frac == 0.0 || lo == hi then vlo
+    else vlo + frac * (get(sorted, hi) - vlo)
   }
 }
 
@@ -307,6 +387,8 @@ export pure func histogramBins(xs: Array[float], numBins: int) -> Option[Array[H
 
 -- Compute a full descriptive summary record for xs.
 -- Returns None on empty input. Uses Option for quantities undefined at N == 1 or zero variance.
+-- Variance and the moment ratios use deviations scaled by the largest one (see
+-- stdDev/skewness), so extreme scales do not overflow or underflow.
 export pure func describe(xs: Array[float]) -> Option[Summary]
   ensures { match result { Some(s) => s.count == length(xs) && s.count > 0 && s.min <= s.max && s.variance >= 0.0 && s.stdDev >= 0.0 && s.iqr >= 0.0, None => length(xs) == 0 } }
 {
@@ -315,13 +397,21 @@ export pure func describe(xs: Array[float]) -> Option[Summary]
   else {
     let nf = intToFloat(n)
     let m = sumLoop(xs, 0, n, 0.0) / nf
-    let (s1, s2, s3, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-    let ss = nonNegVar(s2 - (s1 * s1) / nf)
+    let (s, t1, t2, t3, t4) = scaledMomentSums(xs, n, m)
+    let ss = nonNegVar(compensatedSS(xs, m))
     let vPop = nonNegVar(ss / nf)
     let vSamp = if n >= 2 then Some(nonNegVar(ss / intToFloat(n - 1))) else None
-    let sdSamp = match vSamp { Some(v) => Some(sqrt(v)), None => None }
-    let sk = if vPop > 0.0 then Some((s3 / nf) / (vPop * sqrt(vPop))) else None
-    let ku = if vPop > 0.0 then Some((s4 / nf) / (vPop * vPop) - 3.0) else None
+    let sdPop = scaledStdDev((s, t1, t2, t3, t4), n, nf, vPop)
+    let sdSamp = match vSamp {
+      None => None,
+      Some(v) => Some(scaledStdDev((s, t1, t2, t3, t4), n, intToFloat(n - 1), v))
+    }
+    let m2u = nonNegVar(t2 - (t1 * t1) / nf) / nf
+    -- vPop > 0.0 requires finite, non-constant data, in which case the scaled
+    -- sums are usable; otherwise (NaN/infinite or constant data) both the old
+    -- gate and this one give None.
+    let sk = if s == s && m2u > 0.0 then Some((t3 / nf) / (m2u * sqrt(m2u))) else None
+    let ku = if s == s && m2u > 0.0 then Some((t4 / nf) / (m2u * m2u) - 3.0) else None
     let sorted = sortedArray(xs)
     let q25 = quantileSorted(sorted, 0.25)
     let med = quantileSorted(sorted, 0.5)
@@ -330,7 +420,7 @@ export pure func describe(xs: Array[float]) -> Option[Summary]
       count: n,
       mean: m,
       variance: vPop,
-      stdDev: sqrt(vPop),
+      stdDev: sdPop,
       sampleVariance: vSamp,
       sampleStdDev: sdSamp,
       min: get(sorted, 0),
