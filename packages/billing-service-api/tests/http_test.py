@@ -108,6 +108,10 @@ def main():
                "STRIPE_SECRET_KEY": "sk_test_local", "STRIPE_WEBHOOK_SECRET": "whsec_local", "BILLING_PLAN_CATALOG": "[]",
                "STRIPE_PRICE_MAP": "price_1=pro_monthly", "AILANG_NO_TRACE": "1"}
         subprocess.run([AILANG, "lock"], cwd=app, env=env, check=True, capture_output=True)
+        lock = json.loads((app / "ailang.lock").read_text())
+        for name in ["sunholo/firebase_auth", "sunholo/billing_stripe"]:
+            if not any(p["name"] == name and p["source"] == "path" for p in lock["packages"]):
+                sys.exit(f"{name} is not the local copy; refusing to run against the real service")
         port = free_port()
         log = open(folder / "server.log", "w")
         server = subprocess.Popen([AILANG, "serve-api", "--routes-only", "--no-introspection", "--bind", "127.0.0.1",
