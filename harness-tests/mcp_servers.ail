@@ -1,0 +1,256 @@
+module sunholo/harness_tests/mcp_servers
+
+-- Real servers, local ones and over HTTP. How signing in works is tested in mcp_login, whose service this uses too.
+import std/clock (now)
+import std/env (getEnvOr)
+import std/fs (listDir, readFile, writeFile)
+import std/io (exit)
+import std/json (Json, JNull, JObject, decode, encode, getOr, getString, getStringArrayOrEmpty, ja, jint, jo, js, kv)
+import std/list (all as every, contains as holds, dedup, drop, filter, length as count, map, nthOr, reverse)
+import std/option (getOrElse)
+import std/result (Err, Ok)
+import std/string (endsWith, find, join, length, lines, repeat, split, startsWith, substring, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, sh)
+import pkg/sunholo/harness_test/web (Answer, Request, Web, answer, during, open)
+import ./services/login (Odd, Service, honest, serve, service)
+import ./services/mcp (State, names, new, web)
+
+-- `notes` is what a login says, `out` the answers to the calls, and `after` what the server on the web knows then.
+type Did[s] = { notes: [string], tools: [string], bad: [string], out: [string], after: s }
+
+func do[s, e](d: string, w: Web, state: s, reply: (s, Request) -> (s, Answer) ! {e}, servers: [(string, Json)], login: string, calls: [(string, string)]) -> Did[s] ! {Env, FS, Process, Stream, e} {
+  writeFile("${d}/mcp.json", encode(jo([kv("mcpServers", jo(map(\(n, c). kv(n, c), servers)))])))
+  let given = jo([kv("config", js("${d}/mcp.json")), kv("dir", js("${d}/state")), kv("login", js(login)), kv("calls", ja(map(\(n, a). jo([kv("name", js("mcp__${n}")), kv("arguments", js(a))]), calls)))])
+  let args = ["run", "--net-allow-http", "--net-allow-localhost"] ++ drop(1, ailang(getEnvOr("CHECK_HERE", "."), "programs/mcp_servers.ail", "IO,FS,Env,Process,Stream,SharedMem,Clock,Net,Rand", given))
+  let env = [("OPENAI_API_KEY", "fake"), ("SECRET", "it's $a secret"), ("MCP_TOKEN", "fake-token"), ("MCP_KEPT", "1")]
+  let (r, after) = during(w, state, reply, { cwd: d, env: env, cmd: "ailang", args: args, ms: 55000 })
+  let ls = if r.code == 0 then lines(trim(r.out)) else ["code ${show(r.code)}: ${r.err}${r.out}"]
+  let notes = filter(\l. not startsWith(l, "{") && not startsWith(l, "\""), ls)
+  let found = match filter(\l. startsWith(l, "{"), ls) { l :: _ => (match decode(l) { Ok(j) => j, Err(_) => JNull }), [] => JNull }
+  let out = map(\l. match decode("{\"t\":${l}}") { Ok(j) => getOrElse(getString(j, "t"), l), Err(e) => e }, filter(\l. startsWith(l, "\""), ls))
+  { notes: notes, tools: getStringArrayOrEmpty(found, "tools"), bad: getStringArrayOrEmpty(found, "bad"), out: out, after: after }
+}
+
+-- With local servers only.
+func here(d: string, servers: [(string, Json)], calls: [(string, string)]) -> Did[()] ! {Env, FS, Process, Stream} =
+  do(d, open(d), (), \u _. (u, answer("404 Not Found", "text/plain", "")), servers, "", calls)
+
+func local(d: string, args: [string], more: [(string, Json)]) -> Json ! {Env} {
+  let at = getEnvOr("CHECK_HERE", ".")
+  let run = ["run", "--package-dir", at, "--caps", "IO,FS,Env,Process,Clock", "--no-print", "--entry", "main", "${at}/programs/mcp_server.ail", "--"]
+  jo([kv("command", js("ailang")), kv("args", ja(map(js, run ++ (if args == [] then [""] else args)))), kv("cwd", js(d))] ++ map(\(k, v). kv(k, v), more))
+}
+
+pure func nth(said: [string], n: int) -> string = nthOr(said, n, "(it said nothing)")
+
+pure func mine(d: string) -> string = nthOr(reverse(split(d, "/")), 0, "")
+
+func aLocalServer(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let s = [("s", local(d, ["", "a b", "$HOME"], [("env", jo([kv("TOKEN", js("\${SECRET}"))]))]))]
+  let r = here(d, s, [("s__echo", "{\"text\":\"hi\\n'\\\"\\\\\"}"), ("s__env", "{}"), ("s__fail", "{}"), ("s__count", "{}")])
+  all([same("tools", r.tools, map(\n. "mcp__s__${n}", names())), same("bad", r.bad, []), same("said", [nth(r.out, 0), nth(r.out, 2)], ["hi\n'\"\\", "error: it broke"]), same("one server for all calls", nth(r.out, 3), "4"),
+    same("what it sees", nth(r.out, 1), "{\"kept\":true,\"keys\":[],\"token\":true,\"args\":[\"a b\",\"$HOME\"],\"cwd\":\"${mine(d)}\"}")])
+}
+
+pure func cardCalls() -> [(string, string)] = [("s__weather", "{}"), ("s__gone", "{}"), ("s__only_card", "{}"), ("s__weather", "{}")]
+
+-- The tool for buttons is left out. One layout is missing. With no text, the model gets the card's.
+pure func cardsAreRight[s](what: string, r: Did[s]) -> string {
+  let weather = "It is 3 degrees in Ulm.\n=== card\nUlm\n\n3 degrees"
+  all([same("tools, ${what}", r.tools, ["mcp__s__weather", "mcp__s__gone", "mcp__s__only_card"]), same("cards, ${what}", r.out, [weather, "It is 3 degrees in Ulm.", "Just a card\n=== card\nJust a card", weather])])
+}
+
+func localCards(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let s = [("s", local(d, ["cards"], []))]
+  let one = here(d, s, cardCalls())
+  all([cardsAreRight("at first", one), cardsAreRight("from the saved list", here(d, s, cardCalls()))])
+}
+
+pure func appCalls() -> [(string, string)] = [("s__clock", "{\"zone\":\"UTC\"}"), ("s__clock", "{\"broken\":true}"), ("s__secret", "{}"), ("s__tick", "{}")]
+
+pure func appsAreRight[s](what: string, r: Did[s]) -> string {
+  let text = nth(r.out, 0)
+  let i = find(text, "\n=== app\n")
+  let a = match decode(if i < 0 then "" else substring(text, i + 9, length(text))) { Ok(j) => j, Err(_) => jo([]) }
+  let part = \k. encode(getOr(a, k, JNull))
+  let last = nth(r.out, 3)
+  all([same("tools, ${what}", r.tools, ["mcp__s__clock", "mcp__s__secret"]), isTrue("the text comes first: ${text}", startsWith(text, "clock\n=== app\n")), same("page", part("page"), "\"ui://s/clock.html\""),
+    same("arguments", part("arguments"), "{\"zone\":\"UTC\"}"), has(part("result"), "\"structuredContent\":{\"at\":\"noon\"}"), same("may call", part("mayCall"), "[\"clock\",\"tick\"]"), has(part("tool"), "\"name\":\"clock\""), has(part("read"), "<p>clock</p>"),
+    same("the others", [nth(r.out, 1), nth(r.out, 2)], ["error: clock", "secret"]), isTrue("one for apps only can't be called: ${last}", holds(["error: there is no tool mcp__s__tick", "NOT OURS"], last))])
+}
+
+func localApps(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let s = [("s", local(d, ["apps"], []))]
+  let one = here(d, s, appCalls())
+  let two = here(d, s, appCalls())
+  let saved = "${d}/state/s.json"
+  let had = match decode(readFile(saved)) { Ok(JObject(fs)) => { writeFile(saved, encode(jo(filter(\f. f.key != "appTools", fs)))); count(filter(\f. f.key == "appTools", fs)) }, _ => 0 }
+  let three = here(d, s, appCalls())
+  all([appsAreRight("at first", one), appsAreRight("from the saved list", two), same("the list had its app tools", had, 1), appsAreRight("with a list from before apps", three)])
+}
+
+pure func remote(url: string, more: [(string, Json)]) -> Json = jo([kv("type", js("http")), kv("url", js("${url}/mcp"))] ++ map(\(k, v). kv(k, v), more))
+
+func remoteApps(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  appsAreRight("over HTTP", do(d, w, new("apps"), \s r. web("", s, r), [("s", remote(w.url, []))], "", appCalls()))
+}
+
+func remoteCards(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  cardsAreRight("over HTTP", do(d, w, new("cards"), \s r. web("", s, r), [("s", remote(w.url, []))], "", cardCalls()))
+}
+
+func large(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let r = here(d, [("s", local(d, [], []))], [("s__big", "{\"n\":700000}"), ("s__pieces", "{}"), ("s__echo", encode(jo([kv("text", js(repeat("x", 100000)))])))])
+  all([isTrue("much: ${show(length(nth(r.out, 0)))}", nth(r.out, 0) == repeat("é", 700000)), same("in pieces", nth(r.out, 1), "in pieces"), isTrue("a long question", nth(r.out, 2) == repeat("x", 100000))])
+}
+
+func asks(d: string) -> string ! {Clock, Env, FS, Process, Stream} =
+  same("answers", here(d, [("s", local(d, [], []))], [("s__ask", "{}")]).out, ["[[\"id\",\"jsonrpc\",\"result\"],[\"error\",\"id\",\"jsonrpc\"]]"])
+
+func diesOrIsSlow(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let r = here(d, [("s", local(d, [], [("timeout", jint(3000))]))], [("s__die", "{}"), ("s__echo", "{\"text\":\"back\"}"), ("s__slow", "{\"s\":6}"), ("s__echo", "{\"text\":\"again\"}")])
+  all([has(nth(r.out, 0), "exit code 3"), same("back", nth(r.out, 1), "back"), has(nth(r.out, 2), "no answer in time"), same("again", nth(r.out, 3), "again")])
+}
+
+func onlyWhenNeeded(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  writeFile("${d}/starts", "")
+  let s = [("s", local(d, [], []))]
+  let _ = here(d, s, [])
+  let _ = here(d, s, [])
+  let one = readFile("${d}/starts")
+  let r = here(d, s, [("s__echo", "{\"text\":\"a\"}")])
+  let two = readFile("${d}/starts")
+  let _ = here(d, [("s", local(d, ["", "other settings"], []))], [])
+  all([same("to list its tools, once", one, "x"), same("answer", r.out, ["a"]), same("for a call", two, "xx"), same("with other settings", readFile("${d}/starts"), "xxx"), same("pipes left", filter(\f. endsWith(f, ".pipe"), listDir("${d}/state")), [])])
+}
+
+func oneBroken(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let program = \c. jo([kv("command", js(c))])
+  let s = [("gone", program("/no/such/program")), ("unset", jo([kv("command", js("x")), kv("env", jo([kv("A", js("\${NOT_SET_ANYWHERE}"))]))])), ("loud", jo([kv("command", js("sh")), kv("args", ja([js("-c"), js("echo bad config >&2; exit 4")]))])), ("s", local(d, [], []))]
+  let r = here(d, s, [])
+  let again = here(d, s, [])
+  all([same("tools", count(r.tools), 9), same("bad ones", count(r.bad), 3), has(join("\n", r.bad), "gone"), has(join("\n", r.bad), "NOT_SET_ANYWHERE is not set"), has(join("\n", r.bad), "bad config"), same("not tried again at once", again.bad, [])])
+}
+
+func noneLeft(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let look = \u. trim(sh(d, "pgrep -f \"[f]ind-me-$1\" | wc -l", [mine(d)]).out)
+  let s = [("s", local(d, ["", "find-me-${mine(d)}"], []))]
+  let r = here(d, s, [("s__echo", "{\"text\":\"a\"}")])
+  let after = look(())
+  -- And that it would have been found.
+  let _ = sh(d, "sh -c 'sleep 5; :' \"find-me-$1\" >/dev/null 2>&1 &", [mine(d)])
+  all([same("answer", r.out, ["a"]), same("left", after, "0"), same("this way finds one", look(()), "1")])
+}
+
+func noSecret(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let r = here(d, [("s", local(d, [], [("env", jo([kv("TOKEN", js("plain-secret"))]))]))], [("s__env", "{}")])
+  let found = sh(d, "ls state | wc -l; grep -rl plain-secret state", [])
+  all([same("it was used", count(r.out), 1), isTrue("files were saved, none with the secret: ${found.out}", count(lines(trim(found.out))) == 1 && trim(found.out) != "0")])
+}
+
+func aRemoteServer(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let s = [("w", remote(w.url, [("headers", jo([kv("Authorization", js("Bearer \${MCP_TOKEN}"))]))]))]
+  let r = do(d, w, new(""), \s r. web("fake-token", s, r), s, "", [("w__echo", "{\"text\":\"hi\"}"), ("w__fail", "{}")])
+  all([same("tools", count(r.tools), 9), same("answers", r.out, ["hi", "error: it broke"])])
+}
+
+func wantsALogin(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let r = do(d, w, new(""), \s r. web("fake-token", s, r), [("w", jo([kv("url", js("${w.url}/mcp"))]))], "", [])
+  all([same("tools", r.tools, []), has(join("\n", r.bad), "wants you to sign in")])
+}
+
+-- ---- Signing in ----
+
+type Signed = { w: Web, servers: [(string, Json)], tools: [string], st: Service, wrong: string }
+
+func signIn(d: string, w: Web, st: Service, more: [(string, Json)]) -> Signed ! {Clock, Env, FS, Process, Stream} {
+  let s = [("s", jo([kv("url", js("${w.url}/mcp"))] ++ map(\(k, v). kv(k, v), more)))]
+  let one = do(d, w, st, serve, s, "in", [])
+  let (r, st2) = during(w, one.after, serve, { cwd: d, env: [], cmd: "curl", args: ["-s", "-o", "/dev/null", "-w", "%{redirect_url}", nth(one.notes, 0)], ms: 20000 })
+  let two = do(d, w, st2, serve, s, r.out, [])
+  { w: w, servers: s, tools: two.tools, st: two.after, wrong: all([same("a login begins", drop(1, one.notes), ["false"]), same("and ends", two.notes, ["done"])]) }
+}
+
+pure func theToken(st: Service) -> string = match st.access { (t, _) :: _ => t, [] => "(no token)" }
+
+func aLogin(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let first = do(d, w, service(w.url, honest()), serve, [("s", jo([kv("url", js("${w.url}/mcp"))]))], "", [])
+  let s = signIn(d, w, first.after, [])
+  let r = do(d, w, s.st, serve, s.servers, "", [("s__who", "{}"), ("s__who", "{}")])
+  let out = do(d, w, r.after, serve, s.servers, "out", [])
+  let you = "you, with ${theToken(s.st)}"
+  -- Its tools are there at once, though it had failed a moment ago.
+  all([same("before", (first.tools, first.bad), ([], ["MCP server s: it wants you to sign in. The person can do that with /login s"])), s.wrong, same("tools", s.tools, ["mcp__s__who"]), same("answers", r.out, [you, you]),
+    same("signed out", (out.notes, out.tools), (["true"], []))])
+}
+
+func renewed(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  -- It ends sooner than the service says.
+  let s = signIn(d, w, service(w.url, { honest() | says: 3600 }), [])
+  let old = theToken(s.st)
+  let r = do(d, w, { s.st | access: [] }, serve, s.servers, "", [("s__who", "{}")])
+  let over = do(d, w, { r.after | access: [], refresh: [] }, serve, s.servers, "", [("s__who", "{}")])
+  all([s.wrong, isTrue("a new token: ${nth(r.out, 0)}", startsWith(nth(r.out, 0), "you, with access-") && not endsWith(nth(r.out, 0), old)),
+    same("over", over.out, ["error: the MCP server s can't be used: it wants you to sign in. The person can do that with /login s"])])
+}
+
+func ownId(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let st = { service(w.url, honest()) | clients: [{ id: "me", secret: "it's $a secret", way: "client_secret_basic", redirects: ["http://127.0.0.1:47222/callback"] }] }
+  let s = signIn(d, w, st, [("oauth", jo([kv("clientId", js("me")), kv("clientSecret", js("\${SECRET}")), kv("callbackPort", jint(47222))]))])
+  all([s.wrong, same("tools", s.tools, ["mcp__s__who"]), isTrue("nobody registered", not holds(s.st.log, "POST /register"))])
+}
+
+func keyNoLogin(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let s = [("s", jo([kv("url", js("${w.url}/mcp")), kv("headers", jo([kv("authorization", js("Bearer wrong"))]))])), ("l", local(d, [], []))]
+  let r = do(d, w, service(w.url, honest()), serve, s, "in", [])
+  all([has(nth(r.notes, 0), "needs no login"), has(nth(r.notes, 1), "program on this machine"), same("bad", r.bad, ["MCP server s: it doesn't accept the key in its `headers`"])])
+}
+
+func endsBetween(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let s = signIn(d, w, service(w.url, honest()), [])
+  -- Two messages to connect, and one call.
+  let r = do(d, w, { s.st | uses: [], odd: { honest() | uses: 3 } }, serve, s.servers, "", [("s__who", "{}"), ("s__who", "{}"), ("s__who", "{}")])
+  all([s.wrong, same("different tokens", count(dedup(r.out)), 3), isTrue("all answered: ${show(r.out)}", every(\o. startsWith(o, "you, with access-"), r.out))])
+}
+
+func keyFirst(d: string) -> string ! {Clock, Env, FS, Process, Stream} {
+  let w = open(d)
+  let s = signIn(d, w, service(w.url, honest()), [])
+  let mine1 = [("s", jo([kv("url", js("${w.url}/mcp")), kv("headers", jo([kv("Authorization", js("Bearer mine"))]))]))]
+  let r = do(d, w, { s.st | access: ("mine", now() + 99000) :: s.st.access }, serve, mine1, "", [("s__who", "{}")])
+  all([s.wrong, same("answer", r.out, ["you, with mine"])])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("a local server", aLocalServer),
+  ("cards from a local server", localCards),
+  ("apps from a local server", localApps),
+  ("apps from a remote server", remoteApps),
+  ("large answers, and answers in pieces", large),
+  ("a server that asks is answered", asks),
+  ("a server that dies or is slow is started again", diesOrIsSlow),
+  ("nothing starts until it is needed", onlyWhenNeeded),
+  ("one broken server does not stop the others", oneBroken),
+  ("no server is left running", noneLeft),
+  ("no secret is in the saved files", noSecret),
+  ("a remote server", aRemoteServer),
+  ("cards from a remote server", remoteCards),
+  ("a remote server that wants a login", wantsALogin),
+  ("a server that wants a login", aLogin),
+  ("a login is renewed in the middle", renewed),
+  ("an id of one's own", ownId),
+  ("a key in the settings needs no login", keyNoLogin),
+  ("a login that ends between two calls", endsBetween),
+  ("a key in the settings comes before a login", keyFirst)
+], 6, 60))

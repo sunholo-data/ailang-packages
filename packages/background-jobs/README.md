@@ -12,4 +12,4 @@ don't outlive the program the person sees: a small shell watches each job, and s
 ailang install sunholo/background_jobs
 ```
 
-It needs `sh`, on macOS or Linux. `uvx pytest run_test.py` runs real jobs; no model is called.
+It needs `sh`, on macOS or Linux. `harness-tests/run background-jobs` in the repository runs real jobs; no model is called.

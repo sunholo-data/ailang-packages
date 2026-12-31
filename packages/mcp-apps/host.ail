@@ -5,7 +5,7 @@ module sunholo/mcp_apps/host
 -- Each has a key that nobody else can guess, and the app is never given the key of the page around it.
 import std/bytes (toBase64URL)
 import std/clock (sleep)
-import std/fs (createTemp, mkdirAllResult, renameFileResult, writeFileResult)
+import std/fs (createTemp, fileExists, mkdirAllResult, renameFileResult, writeFileResult)
 import std/json (Json, decode, encode, get, getObject, getString, ja, jint, jo, js, kv)
 import std/list (all, contains, map)
 import std/net (httpRequest)
@@ -57,32 +57,36 @@ s=$!
 while kill -0 $4 2>/dev/null && kill -0 $PPID 2>/dev/null && kill -0 $s 2>/dev/null; do sleep 1; done
 "
 
-func waitFor(url: string, left: int) -> bool ! {Net, Clock} = match httpRequest("GET", url, [], "") {
+-- False as soon as the server has ended, which takes its folder with it.
+func waitFor(url: string, dir: string, left: int) -> bool ! {FS, Net, Clock} = match httpRequest("GET", url, [], "") {
   Ok(r) if r.ok => true,
-  _ => if left <= 0 then false else {
+  _ => if left <= 0 || not fileExists(dir) then false else {
     sleep(100)
-    waitFor(url, left - 1)
+    waitFor(url, dir, left - 1)
   }
 }
 
 -- Serves the app until `owner` ends. `ask` sends a request to the app's own MCP server and gives its result. `tell` hears what goes on.
-export func run[e](p: Place, s: Shown, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}) -> Result[(), string] ! {FS, Process, Stream, Clock, Net, Rand, e} = match (key(), key(), key()) {
+export func run[e](p: Place, s: Shown, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}) -> Result[(), string] ! {FS, Process, Stream, Clock, Net, Rand, e} = attempt(p, s, ask, tell, 5)
+
+-- Another program may have the port, so it tries a few. Systems don't give these ports out themselves.
+func attempt[e](p: Place, s: Shown, ask: (string, Json) -> Result[Json, string] ! {e}, tell: Event -> () ! {e}, left: int) -> Result[(), string] ! {FS, Process, Stream, Clock, Net, Rand, e} = match (key(), key(), key()) {
   (Ok(pageKey), Ok(frameKey), Ok(name)) => {
     let dir = "${p.dir}/app-${name}"
-    let port = show(randInt(20000, 60000))
+    let port = show(randInt(20000, 32000))
     let origin = "http://127.0.0.1:${port}"
     let files = [("app_routes.ail", routes()), ("page-key", pageKey), ("frame-key", frameKey), ("page", around()), ("frame", frame(origin)), ("policy", policy(s.app.reach, origin)), ("page-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-src http://localhost:${port}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"), ("facts", facts(p, s, "http://localhost:${port}/frame?k=${frameKey}"))]
     match (match mkdirAllResult(dir) { Ok(_) => putAll(dir, files), Err(e) => Err(e) }) {
       Err(e) => Err(e),
       Ok(_) => {
         let server = asyncExecProcessLines("sh", ["-c", keeping(), "sh", p.ailang, dir, port, show(p.owner)], "app", 1)
-        if waitFor("${origin}/up?k=${pageKey}", 100) then {
+        if waitFor("${origin}/up?k=${pageKey}", dir, 100) then {
           tell(Ready("${origin}/?k=${pageKey}"))
           relay(dir, s, server, ask, tell)
           Ok(())
         } else {
           let _ = cancelProcessSource(server)
-          Err("the page could not be served")
+          if left > 1 && not fileExists(dir) then attempt(p, s, ask, tell, left - 1) else Err("the page could not be served")
         }
       }
     }

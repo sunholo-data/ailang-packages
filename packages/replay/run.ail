@@ -1,0 +1,187 @@
+module sunholo/replay/run
+
+-- Walks through a conversation that already happened and makes room in it by other rules, to see what they would have
+-- done. No model is asked: its replies stay as they were, and where the rules ask for notes or a summary that was never
+-- written, a stand-in takes its place. So this shows what the rules do, not what the model would then
+-- have done. Pure, except for what your method does.
+import std/ai (Message, ToolCall)
+import std/list (filter, filterMap, foldl, foldlE, length as listLength, nth, reverse, sortBy)
+import std/map as Map (Map, empty, insert, lookup)
+import std/option (Option, Some, None)
+import std/result (Result)
+import std/string (length, repeat, split)
+import pkg/sunholo/compaction/log (Entry, Said, Counted, Asked, LeftOut, Cut, Handoff, Notes, Kind, isPerson, message)
+import pkg/sunholo/compaction/room (Choice, Older, Answer, Full, makeRoom)
+
+-- As it was, or with this many tokens as the limit.
+export type Way = Recorded | Limit(int) deriving (Eq)
+
+export type Event = { step: int, what: string } deriving (Eq)
+
+-- `sent` is what all requests took together and `largest` the biggest of them, in tokens. `text` is what the tools
+-- returned, in characters of lines of 40 or more. `inView` of it the model had been given before and still saw, and
+-- `forgotten` it had been given before but no longer saw. `asks` counts requests for notes or a summary.
+export type Report = { steps: int, sent: int, largest: int, asks: int, trims: int, cuts: int, text: int, inView: int, forgotten: int, events: [Event] }
+
+-- One message still in view. `n` is the number of a tool result, or 0.
+type Part = { at: int, n: int, size: int, keep: bool }
+
+-- `perToken` is characters for each token, times 100, and `base` the tokens of what is not in the log, such as the tools.
+export type Scale = { perToken: int, base: int } deriving (Eq)
+
+type State = { log: [Entry], at: int, n: int, parts: [Part], size: int, lines: Map[string, int], live: Map[int, bool], report: Report }
+
+pure func sizeOf(m: Message) -> int = foldl(\k c. k + length(c.name) + length(c.arguments), length(m.content), m.tool_calls)
+
+pure func note(r: Report, what: string) -> Report = { r | events: { step: r.steps, what: what } :: r.events }
+
+-- How the provider counted, from two of its own counts before anything was left out: the first and the last.
+export pure func scaleOf(log: [Entry]) -> Scale ! {}
+ensures { result.perToken > 0, result.base >= 0 }
+{
+  let seen = foldl(\s e. if s.over then s else match e {
+    Said(m) => { s | chars: s.chars + sizeOf(m), points: match s.points { p :: rest if p.open => { p | chars: s.chars + sizeOf(m), open: false } :: rest, ps => ps } },
+    Counted(k) => if k > 0 then { s | points: { tokens: k, chars: 0, open: true } :: s.points } else s,
+    Asked(_, t) => { s | chars: s.chars + length(t) },
+    _ => { s | over: true }
+  }, { chars: 0, over: false, points: [] }, log)
+  let points = filter(\p. not p.open, seen.points)
+  match (nth(points, 0), nth(points, listLength(points) - 1)) {
+    (Some(b), Some(a)) => {
+      let (chars, tokens) = (b.chars - a.chars, b.tokens - a.tokens)
+      if tokens < 1000 || chars < tokens then { perToken: 350, base: 0 } else {
+        let per = chars * 100 / tokens
+        let base = a.tokens - a.chars * 100 / per
+        { perToken: per, base: if base < 0 then 0 else base }
+      }
+    },
+    _ => { perToken: 350, base: 0 }
+  }
+}
+
+-- How long a stand-in is, in characters, for notes and for a summary. Notes of 0 mean that the model goes on without any.
+export type Habit = { notes: int, summary: int } deriving (Eq)
+
+-- How this model answered such requests: the middle one of its replies to each. Without any, 2,000 and 8,000.
+export pure func habitOf(log: [Entry]) -> Habit ! {}
+ensures { result.notes >= 0, result.summary >= 0 }
+{
+  let s = foldl(\s e. match e {
+    Asked(k, _) => { s | open: if k == Handoff then 2 else 1 },
+    Said(m) => if m.role != "assistant" || s.open == 0 then s
+      else if s.open == 2 then { s | open: 0, summaries: length(m.content) :: s.summaries } else { s | open: 0, notes: length(m.content) :: s.notes },
+    _ => s
+  }, { open: 0, notes: [], summaries: [] }, log)
+  let notes = middle(s.notes, 2000)
+  { notes: if notes < 100 then 0 else notes, summary: middle(s.summaries, 8000) }
+}
+
+pure func middle(xs: [int], none: int) -> int tests [(([], 7), 7), (([9, 1, 5], 7), 5), (([0, 0, 0, 40], 7), 0)] {
+  let sorted = sortBy(\a b. a - b, xs)
+  match nth(sorted, (listLength(xs) - 1) / 2) { Some(n) => if xs == [] then none else n, None => none }
+}
+
+pure func tokens(k: Scale, chars: int) -> int = k.base + chars * 100 / k.perToken
+
+type Heard = { lines: Map[string, int], text: int, inView: int, forgotten: int }
+
+pure func hear(live: Map[int, bool], n: int, h: Heard, line: string) -> Heard = if length(line) < 40 then h else {
+  let size = length(line)
+  let h2 = { h | lines: Map.insert(h.lines, line, n), text: h.text + size }
+  match Map.lookup(h.lines, line) {
+    None => h2,
+    Some(old) => if old == n || Map.lookup(live, old) != None then { h2 | inView: h.inView + size } else { h2 | forgotten: h.forgotten + size }
+  }
+}
+
+pure func said(s: State, m: Message) -> State {
+  let at = s.at + 1
+  let size = sizeOf(m)
+  let tool = m.role == "tool"
+  let n = if tool then s.n + 1 else s.n
+  let part = { at: at, n: if tool then n else 0, size: size, keep: isPerson(m) || m.role == "system" }
+  let s2 = { s | log: s.log, at: at, n: n, parts: part :: s.parts, size: s.size + size }
+  if not tool then s2 else {
+    let r = s.report
+    let h = foldl(\h l. hear(s.live, n, h, l), { lines: s.lines, text: 0, inView: 0, forgotten: 0 }, split(m.content, "\n"))
+    { s2 | lines: h.lines, live: Map.insert(s.live, n, true), report: { r | text: r.text + h.text, inView: r.inView + h.inView, forgotten: r.forgotten + h.forgotten } }
+  }
+}
+
+pure func total(parts: [Part]) -> int = foldl(\k p. k + p.size, 0, parts)
+
+pure func alive(parts: [Part], left: Map[int, bool]) -> Map[int, bool] = foldl(\m p. if p.n > 0 && Map.lookup(left, p.n) == None then Map.insert(m, p.n, true) else m, Map.empty(), parts)
+
+-- What an entry that makes room does to what is in view.
+pure func change(s: State, e: Entry) -> State = match e {
+  LeftOut(ts) => {
+    let sizes = foldl(\m t. Map.insert(m, t.n, length(t.note)), Map.empty(), ts)
+    let parts = foldl(\out p. match (if p.n == 0 then None else Map.lookup(sizes, p.n)) { Some(k) => { p | size: k } :: out, None => p :: out }, [], reverse(s.parts))
+    -- A result once left out stays so, unless it is recalled, which makes a new one.
+    let live = foldl(\m p. if p.n > 0 && Map.lookup(s.live, p.n) != None && Map.lookup(sizes, p.n) == None then Map.insert(m, p.n, true) else m, Map.empty(), s.parts)
+    { s | parts: parts, size: total(parts), live: live, report: note({ s.report | trims: s.report.trims + 1 }, "left out ${show(listLength(ts))} results") }
+  },
+  Cut(c) => {
+    let kept = filter(\p. p.keep || p.at > c.upTo, s.parts)
+    let live = foldl(\m p. if p.n > 0 && Map.lookup(s.live, p.n) != None then Map.insert(m, p.n, true) else m, Map.empty(), kept)
+    { s | parts: kept, size: total(kept) + length(c.note), live: live, report: note({ s.report | cuts: s.report.cuts + 1 }, "a summary of ${show(length(c.summary))} characters replaced the older part") }
+  },
+  Asked(k, t) => {
+    let s2 = said(s, { role: "user", content: t, tool_calls: [], tool_call_id: "", media: [] })
+    { s2 | report: note({ s.report | asks: s.report.asks + 1 }, if k == Handoff then "asked for a summary" else "asked for notes") }
+  },
+  _ => s
+}
+
+pure func blank() -> State = { log: [], at: 0, n: 0, parts: [], size: 0, lines: Map.empty(), live: Map.empty(), report: { steps: 0, sent: 0, largest: 0, asks: 0, trims: 0, cuts: 0, text: 0, inView: 0, forgotten: 0, events: [] } }
+
+pure func request(k: Scale, s: State) -> State {
+  let now = tokens(k, s.size)
+  let r = s.report
+  { s | report: { r | sent: r.sent + now, largest: if now > r.largest then now else r.largest } }
+}
+
+pure func asksFor(add: [Entry]) -> Option[Kind] = foldl(\o e. match e { Asked(k, _) => Some(k), _ => o }, None, add)
+
+-- Makes room before a request. When the rules ask for notes or a summary, the stand-in answers, and they go on from there.
+func prepare[e](limit: int, k: Scale, h: Habit, pick: Choice -> Option[Result[[int], string]] ! {e}, write: Older -> Option[Result[Answer, string]] ! {e}, s: State, tries: int) -> State ! {e} {
+  let add = makeRoom(s.log, limit, Full, pick, write).add
+  let s2 = foldl(change, { s | log: s.log ++ add }, add)
+  let size = match asksFor(add) { Some(Handoff) => h.summary, Some(Notes) => h.notes, None => 0 }
+  if size == 0 || tries == 0 then s2 else {
+    let reply = message("assistant", repeat("x", size))
+    let s3 = said(request(k, s2), reply)
+    prepare(limit, k, h, pick, write, { s3 | log: s2.log ++ [Counted(tokens(k, s3.size)), Said(reply)] }, tries - 1)
+  }
+}
+
+func one[e](way: Way, k: Scale, h: Habit, pick: Choice -> Option[Result[[int], string]] ! {e}, write: Older -> Option[Result[Answer, string]] ! {e}, s: State, entry: Entry) -> State ! {e} = match entry {
+  Said(m) => if m.role != "assistant" then { said(s, m) | log: s.log ++ [entry] } else {
+    let s2 = request(k, match way { Recorded => s, Limit(l) => prepare(l, k, h, pick, write, s, 3) })
+    let s3 = said({ s2 | report: { s2.report | steps: s2.report.steps + 1 } }, m)
+    { s3 | log: s2.log ++ [Counted(tokens(k, s3.size)), entry] }
+  },
+  Counted(_) => s,
+  _ => match way { Recorded => change(s, entry), Limit(_) => s }
+}
+
+-- `pick` and `write` are the method, as for sunholo/compaction: `builtInPick` and `builtInSummary`, or your own.
+export func replay[e](log: [Entry], way: Way, pick: Choice -> Option[Result[[int], string]] ! {e}, write: Older -> Option[Result[Answer, string]] ! {e}) -> Report ! {e}
+ensures { result.inView + result.forgotten <= result.text }
+{
+  let k = scaleOf(log)
+  let h = habitOf(log)
+  let r = foldlE(\s x. one(way, k, h, pick, write, s, x), blank(), log).report
+  { r | events: reverse(r.events) }
+}
+
+-- Each step's tool calls with their results, for trying other packages on.
+export pure func steps(log: [Entry]) -> [[{ call: ToolCall, result: string }]] ! {}
+{
+  let done = foldl(\s e. match e {
+    Said(m) => if m.role == "assistant" then { calls: m.tool_calls, now: [], all: if s.open then reverse(s.now) :: s.all else s.all, open: true }
+      else if m.role == "tool" then (match filter(\c. c.id == m.tool_call_id, s.calls) { c :: _ => { s | now: { call: c, result: m.content } :: s.now }, [] => s }) else s,
+    _ => s
+  }, { calls: [], now: [], all: [], open: false }, log)
+  reverse(if done.open then reverse(done.now) :: done.all else done.all)
+}

@@ -26,6 +26,6 @@ has a keyboard and no parts were given. Without a keyboard and without flags, th
 
 ## Changing it
 
-`template.ail` is made from `harness_starter/main.ail` by `mark.py`, which puts marks round what belongs to a part: `⟦web:text⟧` is there with
-the part, `⟦!web:text⟧` without it. After a change to the starter or a new version of a package, run `python3 mark.py`; it stops if a mark no longer
-fits. `uvx pytest run_test.py` fails until that is done.
+`template.ail` is made from `harness_starter/main.ail` by `harness-tests/mark`, which puts marks round what belongs to a part: `⟦web:text⟧` is there with
+the part, `⟦!web:text⟧` without it. After a change to the starter or a new version of a package, run that again; it stops if a mark no longer
+fits. `harness-tests/run new-harness` fails until that is done.
