@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+Built with billing_stripe 0.1.10, so a saved subscription has its period dates and shows a pending cancellation.
+
 ## 0.6.1
 
 Two settings now matter to every deployment:

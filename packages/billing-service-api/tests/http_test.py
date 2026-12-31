@@ -276,6 +276,12 @@ def main():
         first = plan("erin")
         hook({"id": "evt_s2", "type": "checkout.session.completed", "data": {"object": {"id": "cs_1", "subscription": "sub_1", "metadata": {"principalId": "erin"}}}})
         check("finishing checkout does not reset the plan", first == plan("erin") == "pro_monthly", (first, plan("erin")))
+        ending = sub("s2b", who="erin")
+        ending["data"]["object"].update(cancel_at_period_end=True, current_period_end=1702592000)
+        hook(ending)
+        saved = docs["subscriptions/erin"]
+        check("a pending cancellation is saved and the plan stays", plan("erin") == "pro_monthly" and saved["cancelAtPeriodEnd"] == {"booleanValue": True}
+              and saved["currentPeriodEnd"] == {"stringValue": "1702592000"}, saved)
         gone = sub("s3", "customer.subscription.deleted", who="erin")
         gone["data"]["object"]["status"] = "canceled"
         hook(gone)
