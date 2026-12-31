@@ -8,6 +8,13 @@ Pure CommonMark-subset AST parser, XSS-safe HTML renderer, and plain-text extrac
 - `sunholo/markdown/parser` — `parse(md)`, `parseInlines(s)`.
 - `sunholo/markdown/render` — `escapeHtml`, `isSafeUrl`, `sanitizeUrl`, `toHtml`, `toPlainText`, `renderHtml`.
 
+## Known differences from CommonMark
+
+- Emphasis: `*` opens emphasis even before a space or next to punctuation, so `a * b c*` becomes emphasis. Code spans do not take priority over emphasis.
+- Block quotes: a paragraph ends at the first line without `>`.
+- Lists: items separated by blank lines are one list, but their text is not wrapped in `<p>`.
+- Not supported: raw HTML, indented code blocks, underlined (setext) headings, link reference definitions, autolinks and entities. Link titles are dropped.
+
 ## Security Conventions
 
 - All text nodes, code spans/blocks, info strings, table cells, link `href`, and image `src`/`alt` are HTML-escaped via single-pass `replaceMany` (`&`, `<`, `>`, `"`, `'`).
