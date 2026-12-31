@@ -1,0 +1,72 @@
+module sunholo/documents/image_width
+
+import std/list (length as count, map, zipWith)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import std/string (contains, endsWith, find, join, length, split, startsWith, stringToInt, substring, trim)
+import std/zip (readEntry)
+import docparse/services/docx_layout (docxUsableWidth)
+import docparse/services/docx_template (docxTplExtractSectPr)
+import docparse/services/markdown_parser (parseMarkdown)
+import docparse/types/document (Block, ImageBlock)
+
+-- 1440 twips per inch at 96 pixels per inch. Round once, to the nearest
+-- pixel. The generator clamps the final extent to the exact column width.
+pure func pixels(twips: int, percent: int) -> int
+ensures { result >= 0 && result <= 66667,
+  (result > 0) == (twips > 0 && twips <= 1000000 && percent > 0 && percent <= 100) }
+tests [((9306, 50), 310), ((1, 1), 1), ((9360, 100), 624), ((9360, 101), 0)] {
+  if twips <= 0 || twips > 1000000 || percent <= 0 || percent > 100 then 0
+  else {
+    let px = (twips * percent + 750) / 1500
+    if px < 1 then 1 else px
+  }
+}
+
+pure func attribute(token: string, width: int) -> string {
+  let n = length(token)
+  if not startsWith(token, "width=") || not endsWith(token, "%") || n < 8 || n > 10 then token
+  else match stringToInt(substring(token, 6, n - 1)) {
+    Some(p) => {
+      let px = pixels(width, p)
+      if px == 0 then token else "width=${show(px)}px"
+    },
+    _ => token
+  }
+}
+
+pure func sizedLine(line: string, width: int) -> string {
+  let raw = trim(line)
+  let brace = find(line, "){")
+  if brace < 0 || not startsWith(raw, "![") || not endsWith(raw, "}") then line
+  else {
+    let end = find(substring(line, brace + 2, length(line)), "}") + brace + 2
+    let attrs = split(substring(line, brace + 2, end), " ")
+    join("", [substring(line, 0, brace + 2), join(" ", map(\a. attribute(a, width), attrs)), substring(line, end, length(line))])
+  }
+}
+
+-- The parser discards percentages. Parse the adjusted lines too, taking
+-- only image widths so code samples and ordinary prose remain verbatim.
+pure func takeWidth(original: Block, adjusted: Block) -> Block = match (original, adjusted) {
+  (ImageBlock(i), ImageBlock(j)) if i.data == j.data && i.width == 0 && j.width > 0 =>
+    ImageBlock({ i | width: j.width }),
+  _ => original
+}
+
+export pure func sizedBlocks(markdown: string, section: string) -> [Block] {
+  let width = docxUsableWidth(section)
+  let original = parseMarkdown(markdown)
+  let changed = join("\n", map(\line. sizedLine(line, width), split(markdown, "\n")))
+  if changed == markdown then original else {
+    let adjusted = parseMarkdown(changed)
+    if count(original) != count(adjusted) then original else zipWith(takeWidth, original, adjusted)
+  }
+}
+
+export func blocksFor(kind: string, template: string, markdown: string) -> [Block] ! {FS @limit=1} =
+  if kind != "docx" || not contains(markdown, "width=") || not contains(markdown, "%") then parseMarkdown(markdown)
+  else match readEntry(template, "word/document.xml") {
+    Ok(xml) => sizedBlocks(markdown, docxTplExtractSectPr(xml)),
+    Err(_) => parseMarkdown(markdown)
+  }
