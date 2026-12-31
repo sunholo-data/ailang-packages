@@ -1,0 +1,78 @@
+module sunholo/acp/message_test
+import std/json (Json, JNull, decode, encode, get, getArray, getInt, getOr, getString, ja, jint, jo, js, kv)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (contains)
+import ./message (Always, Asked, Broke, CallEnded, CallMore, CallStarted, Cancel, Change, Chose, Close, Create, CutOff, Edits, Finished, Ignored, Initialize, Once, Permission, Prompt, Refused, Reopen, StepLimit, Declined, Stopped, Wrong, Words, ended, mcpFile, read, refuse, update, words, badParams, noMethod, notNow, unreadable)
+
+pure func code(line: string) -> int = match read(line) { Wrong(w) => w.code, _ => 0 }
+
+pure func field(line: string, path: [string]) -> Json = match decode(line) { Ok(j) => down(j, path), Err(_) => JNull }
+
+pure func down(j: Json, path: [string]) -> Json = match path { [] => j, k :: rest => down(getOr(j, k, JNull), rest) }
+
+test "requests are read" {
+  (match read("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}") { Asked(a) => a.id == jint(0) && (match a.request { Initialize => true, _ => false }), _ => false })
+    && (match read("{\"id\":\"x\",\"method\":\"session/new\",\"params\":{\"cwd\":\"/a\",\"mcpServers\":[{\"name\":\"s\"}]}}") { Asked(a) => a.id == js("x") && (match a.request { Create(w) => w.cwd == "/a" && encode(ja(w.servers)) == "[{\"name\":\"s\"}]", _ => false }), _ => false })
+    && (match read("{\"id\":1,\"method\":\"session/load\",\"params\":{\"sessionId\":\"i\",\"cwd\":\"/a\"}}") { Asked(a) => (match a.request { Reopen(o) => o.id == "i" && o.tell, _ => false }), _ => false })
+    && (match read("{\"id\":1,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"i\",\"cwd\":\"/a\"}}") { Asked(a) => (match a.request { Reopen(o) => not o.tell, _ => false }), _ => false })
+    && (match read("{\"id\":1,\"method\":\"session/close\",\"params\":{\"sessionId\":\"i\"}}") { Asked(a) => (match a.request { Close(i) => i == "i", _ => false }), _ => false })
+    && (match read("{\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"i\"}}") { Asked(a) => (match a.request { Cancel(i) => i == "i", _ => false }), _ => false })
+}
+
+test "what can't be read is refused with the right code" {
+  code("no") == unreadable() && code("{\"id\":1}") == notNow() && code("{\"id\":1,\"method\":\"fly\"}") == noMethod()
+    && code("{\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"a\"}}") == badParams() && code("{\"id\":1,\"method\":\"session/new\"}") == badParams()
+    && code("{\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"i\",\"prompt\":[]}}") == badParams()
+    && code("{\"id\":1,\"method\":\"session/prompt\",\"params\":{\"prompt\":[{\"type\":\"text\",\"text\":\"a\"}]}}") == badParams()
+}
+
+test "other notifications and empty lines need nothing" {
+  let nothing = \l. match read(l) { Ignored => true, _ => false }
+  nothing("") && nothing("{\"method\":\"$/other\"}") && nothing("{\"method\":\"session/new\",\"params\":{\"cwd\":\"/a\"}}")
+}
+
+test "only a clear yes is a yes" {
+  let chose = \l. match read(l) { Chose(c) => c, _ => { id: "none", choice: Refused } }
+  let picked = \o. "{\"id\":\"s:q\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"${o}\"}}}"
+  chose(picked("once")).id == "s:q" && chose(picked("once")).choice == Once && chose(picked("always")).choice == Always && chose(picked("no")).choice == Refused && chose(picked("yes")).choice == Refused
+    && chose("{\"id\":\"s:q\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\",\"optionId\":\"once\"}}}").choice == Refused && chose("{\"id\":\"s:q\",\"error\":{}}").choice == Refused && chose("{\"id\":\"s:q\",\"error\":{}}").id == "s:q"
+}
+
+test "a question offers a lasting yes only if there is one" {
+  let ask = \always. update("s", Permission({ id: "q", call: "c", title: "T", about: "rm a", always: always }))
+  contains(ask("this"), "allow_always") && not contains(ask(""), "allow_always") && contains(ask(""), "rm a") && contains(ask(""), "\"id\":\"s:q\"")
+}
+
+test "a prompt is one text, and files keep their names" {
+  match decode("[{\"type\":\"text\",\"text\":\"look at\"},{\"type\":\"resource_link\",\"name\":\"a.txt\",\"uri\":\"file:///x/a.txt\"},{\"type\":\"image\",\"data\":\"x\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x/b\",\"text\":\"in b\"}},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x/c\",\"blob\":\"eA==\"}}]") {
+    Ok(j) => words(getOrElse(getArray(jo([kv("a", j)]), "a"), [])) == "look at\n[a.txt](/x/a.txt)\n<file path=\"/x/b\">\nin b\n</file>",
+    Err(_) => false
+  }
+}
+
+test "a tool call is told in steps" {
+  let start = update("s", CallStarted({ id: "c", name: "edit", title: "edit a", kind: Edits, path: "/a", input: "{\"path\":\"a\"}" }))
+  let more = update("s", CallMore({ id: "c", title: "", shown: [Change({ path: "/a", old: "x", new: "y" })] }))
+  let done = update("s", CallEnded({ id: "c", ok: false, shown: [Words("no")] }))
+  field(start, ["params", "sessionId"]) == js("s") && field(start, ["params", "update", "sessionUpdate"]) == js("tool_call") && field(start, ["params", "update", "kind"]) == js("edit")
+    && encode(field(start, ["params", "update", "rawInput"])) == "{\"path\":\"a\"}" && encode(field(start, ["params", "update", "locations"])) == "[{\"path\":\"/a\"}]"
+    && encode(field(more, ["params", "update", "content"])) == "[{\"type\":\"diff\",\"path\":\"/a\",\"oldText\":\"x\",\"newText\":\"y\"}]" && field(more, ["params", "update", "title"]) == JNull
+    && field(done, ["params", "update", "status"]) == js("failed")
+}
+
+test "arguments that aren't JSON do no harm" {
+  encode(field(update("s", CallStarted({ id: "c", name: "x", title: "x", kind: Edits, path: "", input: "{\"pa" })), ["params", "update", "rawInput"])) == "{}"
+}
+
+test "how a turn ends" {
+  let why = \e. field(ended(jint(3), e), ["result", "stopReason"])
+  why(Finished) == js("end_turn") && why(CutOff) == js("max_tokens") && why(StepLimit) == js("max_turn_requests") && why(Declined) == js("refusal") && why(Stopped) == js("cancelled")
+    && field(ended(jint(3), Broke("no key")), ["error", "message"]) == js("no key") && field(ended(jint(3), Broke("no key")), ["id"]) == jint(3)
+}
+
+test "servers become a file, and nothing in them is a variable" {
+  let f = match decode("[{\"name\":\"w\",\"command\":\"/b\",\"args\":[\"a\",\"\${HOME}\"],\"env\":[{\"name\":\"T\",\"value\":\"s$\"}]},{\"type\":\"http\",\"name\":\"h\",\"url\":\"https://a.example\",\"headers\":[{\"name\":\"A\",\"value\":\"b\"}]},{\"command\":\"noname\"}]") { Ok(j) => mcpFile(getOrElse(getArray(jo([kv("a", j)]), "a"), [])), Err(_) => "" }
+  encode(field(f, ["mcpServers", "w"])) == "{\"command\":\"/b\",\"args\":[\"a\",\"\${ACP_NOT_SET:-\${}HOME}\"],\"env\":{\"T\":\"s$\"}}"
+    && field(f, ["mcpServers", "h", "url"]) == js("https://a.example") && field(f, ["mcpServers", "h", "headers", "A"]) == js("b") && not contains(f, "noname")
+}

@@ -1,0 +1,74 @@
+module sunholo/harness_tests/subagents
+
+-- Real processes.
+import std/clock (sleep)
+import std/env (getEnvOr)
+import std/fs (listDir, readFile)
+import std/io (exit)
+import std/json (Json, ja, jb, jo, js, kv)
+import std/list (contains, filter, foldl, last, length as count, map, range)
+import std/option (Some)
+import std/string (endsWith, join, length, lines, split, startsWith, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, isTrue, same)
+import pkg/sunholo/harness_test/program (ailang, sh, start, until)
+
+func arguments(commands: [string], keep: [string], everything: bool) -> [string] ! {Env} =
+  ailang(getEnvOr("CHECK_HERE", "."), "programs/subagents.ail", "IO,FS,Process,Stream", jo([kv("commands", ja(map(js, commands))), kv("keep", ja(map(js, keep))), kv("all", jb(everything))]))
+
+func run(d: string, commands: [string], keep: [string], everything: bool, env: [(string, string)]) -> ([string], [string]) ! {Env, Process} {
+  let r = start(d, env, "ailang", arguments(commands, keep, everything), 60000)
+  let ls = if r.code == 0 then lines(r.out) else ["ended ${r.err}"]
+  (filter(\l. startsWith(l, "ended"), ls), filter(\l. startsWith(l, "heard"), ls))
+}
+
+func inOrder(d: string) -> string ! {Clock, Env, FS, Process} {
+  let (ended, heard) = run(d, ["sleep 0.6; echo slow", "echo a b; echo; echo 'x 1'", "echo broke; exit 3", "true"], [], false, [])
+  all([same("ended", ended, ["ended 0 slow", "ended 0 a b||x 1", "ended 3 broke", "ended 0 "]), same("heard last", last(heard), Some("heard slow")), isTrue("heard a b", contains(heard, "heard a b"))])
+}
+
+func soMany(d: string) -> string ! {Clock, Env, FS, Process} {
+  let one = "echo + >> log; sleep 0.4; echo - >> log"
+  let _ = run(d, [one, one, one, one, one], [], false, [])
+  let (now, most) = foldl(\(n, m) l. { let k = if l == "+" then n + 1 else n - 1; (k, if k > m then k else m) }, (0, 0), lines(trim(readFile("${d}/log"))))
+  all([same("at once", most, 2), same("at the end", now, 0)])
+}
+
+func variables(d: string) -> string ! {Clock, Env, FS, Process} {
+  let see = "echo [$MODEL_KEY][$DB_PASSWORD][\${PATH:+path}]"
+  let env = [("MODEL_KEY", "k"), ("DB_PASSWORD", "secret")]
+  let (some, _) = run(d, [see], ["MODEL_KEY"], false, env)
+  let (every, _) = run(d, [see], [], true, env)
+  all([same("the ones named", some, ["ended 0 [k][][path]"]), same("all", every, ["ended 0 [k][secret][path]"])])
+}
+
+func noneLost(d: string) -> string ! {Clock, Env, FS, Process} {
+  let (ended, heard) = run(d, ["seq 1 3000", "seq 1 3000", "seq 1 3000"], [], false, [])
+  let one = "ended 0 ${join("|", map(\n. show(n), range(1, 3001)))}"
+  all([isTrue("every line is there: ${show(map(length, ended))}", ended == [one, one, one]), same("heard", count(heard), 9000)])
+}
+
+func sizes(d: string) -> [int] ! {FS} = map(length, contents(d, filter(\f. endsWith(f, ".log"), listDir(d))))
+
+func contents(d: string, files: [string]) -> [string] ! {FS} = match files { [] => [], f :: rest => readFile("${d}/${f}") :: contents(d, rest) }
+
+func stopping(d: string) -> string ! {Clock, Env, FS, Process} {
+  let beat = "while true; do echo x >> $$.log; sleep 0.1; done"
+  let p = trim(sh(d, "\"$@\" >/dev/null 2>&1 & echo $!", "ailang" :: arguments([beat, beat], [], false)).out)
+  let began = until(20000, \_. count(sizes(d)) == 2)
+  let _ = sh(d, "kill -TERM \"$1\"", [p])
+  sleep(1000)
+  let before = sizes(d)
+  sleep(600)
+  let after = sizes(d)
+  let _ = sh(d, "for f in *.log; do kill -9 \"\${f%.log}\"; done 2>/dev/null", [])
+  all([isTrue("both began", began), same("still running", after, before)])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("answers come in the order given", inOrder),
+  ("only so many at once", soMany),
+  ("a helper gets only the variables named for it", variables),
+  ("no line is lost", noneLost),
+  ("stopping the program stops them all", stopping)
+], 6, 60))

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- If another program has the port, the page is served on another one. Before, `run` waited ten seconds and gave up.
+
 ## 0.1.0
 
 First release: the host's side of MCP Apps (SEP-1865, version 2026-01-26).

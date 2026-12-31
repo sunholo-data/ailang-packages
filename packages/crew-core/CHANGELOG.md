@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.1
+
+Fix: **contracts for the cohort-network exports**. Nine functions added in
+0.8.0 had none, so `ailang pkg quality --strict` refused the package
+(`PUB011`). No signature or result changes, so callers need no edits.
+`[release] kind` is `breaking` by the measure only: the registry counts a
+contract added to a published export as a changed contract (`PUB025`).
+
+- `settleCap`: at least one round. `selfFloorPpm`, `contactSelfPpm`,
+  `contactTwinPpm`: a contact row passes the self floor, and self plus twin
+  fit in one row.
+- `bandCentrePpm`, `trustBandOfPpm`: a value's band is the one whose bounds
+  hold it, and the centre of a band maps back to that band.
+- `trustOpinionPpm`: the anchor for an empty cohort; otherwise between the
+  lowest and highest band centre (for four counts from 0 to 10^12).
+- `noInfluence`: the population's ids in order, and the identity matrix.
+- `trustTargets`: one band, `0..3`, for each cohort.
+
 ## 0.8.0
 
 Feature: **cohorts sway each other** (`cohorts.driftWith`, LL-6, D-208; pure,

@@ -1,0 +1,69 @@
+module sunholo/scripted_model/play
+
+-- Answers a harness in sunholo/harness_test/web, as the provider would.
+import std/bytes as B
+import std/json (js, jo, kv)
+import std/list (filter, foldl, length as count, map, nthOr)
+import std/string (join, startsWith)
+import pkg/sunholo/harness_test/web (Answer, Request, header, json)
+import ./wire (Api, Claude, Gemini, OpenAI, Reply, Seen, Vertex, events, fault, read, refuse)
+
+-- A name that a harness takes for a model of this provider.
+export pure func model(api: Api) -> string = match api { OpenAI => "gpt-m", Claude => "claude-m", Gemini => "gemini-m", Vertex => "vertex:gemini-m" }
+
+-- The key for this provider, which is none.
+pure func keys(api: Api) -> [(string, string)] = match api {
+  OpenAI => [("OPENAI_API_KEY", "k")],
+  Claude => [("ANTHROPIC_API_KEY", "k")],
+  Gemini => [("GEMINI_API_KEY", "k")],
+  Vertex => [("GOOGLE_ACCESS_TOKEN", "t"), ("GOOGLE_CLOUD_PROJECT", "p")]
+}
+
+-- The variables that send a harness here. `url` has no slash at the end, as in Web. The key comes first. The addresses of all
+-- providers are there, so that a harness that takes the wrong one doesn't reach the real one.
+export pure func env(api: Api, url: string) -> [(string, string)] ! {}
+ensures { count(result) > 4 }
+= keys(api) ++ [("OPENAI_BASE_URL", "${url}/v1"), ("ANTHROPIC_BASE_URL", url), ("GEMINI_BASE_URL", url), ("GOOGLE_VERTEX_BASE_URL", url)]
+
+export pure func path(api: Api) -> string = match api { OpenAI => "/v1/responses", Claude => "/v1/messages", Gemini => "/v1beta/interactions", Vertex => "/v1/projects/p/locations/global/interactions" }
+
+pure func allowed(api: Api, r: Request) -> bool = match api {
+  OpenAI => header(r, "authorization") == "Bearer k",
+  Claude => header(r, "x-api-key") == "k",
+  Gemini => header(r, "x-goog-api-key") == "k",
+  Vertex => header(r, "authorization") == "Bearer t"
+}
+
+-- `n` numbers the turns from 1.
+export pure func answer(api: Api, t: Reply, n: int) -> Answer
+requires { n > 0 }
+= if t.status > 299 then { json("${show(t.status)} No", jo([kv("error", jo([kv("message", js(t.say))]))])) | delay: t.delay } else {
+  let written = events(api, t, n)
+  -- One more byte is promised than sent, so whoever waits for the end of the connection waits long.
+  let size = foldl(\sum p. sum + B.length(B.fromString(p)), if t.hold > 0 then 1 else 0, written)
+  let parts = map(B.fromString, if t.hold > 0 then [join("", written)] else written)
+  { status: "200 OK", headers: ["Content-Type: text/event-stream", "Content-Length: ${show(size)}"], parts: parts, delay: t.delay, pace: if t.hold > 0 then t.hold else t.pace }
+}
+
+-- Answers one request with what `choose` says, from what this request holds and its number. `seen` are the earlier ones, oldest
+-- first, and gets this one too. A request with a wrong path, key or form is turned down and not in `seen`.
+export pure func next(api: Api, choose: (Seen, int) -> Reply, seen: [Seen], r: Request) -> ([Seen], Answer) ! {} {
+  let wrong = fault(api, r.json)
+  if r.path != path(api) then (seen, answer(api, refuse(404, "scripted model: nothing is at ${r.path}"), 1))
+  else if not allowed(api, r) then (seen, answer(api, refuse(401, "scripted model: the key is wrong"), 1))
+  else if wrong != "" then (seen, answer(api, refuse(400, "scripted model: ${wrong}"), 1))
+  else {
+    let this = read(api, r.json)
+    let n = count(seen) + 1
+    (seen ++ [this], answer(api, choose(this, n), n))
+  }
+}
+
+-- For `next`: these replies one after the other.
+export pure func inTurn(replies: [Reply]) -> ((Seen, int) -> Reply) = \_ n. nthOr(replies, n - 1, refuse(400, "scripted model: there is no reply ${show(n)}"))
+
+-- All of one kind in a request, such as "result".
+export pure func held(s: Seen, kind: string) -> [string] ! {}
+tests [(({ said: [("user", "a"), ("result", "b"), ("user", "c")], tools: [] }, "user"), ["a", "c"])] {
+  map(\(_, t). t, filter(\(k, _). k == kind, s.said))
+}
