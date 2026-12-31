@@ -1,0 +1,123 @@
+module sunholo/permissions/rule
+
+-- Which of a model's actions need the person's word. What the harness holds to limits by itself goes ahead: files in the project's
+-- folder, and AILANG tools with agreed effects. What nothing holds is asked about: shell commands, and changes elsewhere. Pure.
+import std/json (Json, decode, encode, getArray, getString, has, ja, jint, jo, js, kv)
+import std/list (any, filterMap, map, length as count)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Ok, Err)
+import std/string (endsWith, join, length, split, startsWith, stringToInt, substring, toLower, trim)
+import ./allowed (Allow, Ask, Deny, Exactly, File, Must, Nothing, Offer, Rule, Said, Tool, Yes, forCommand, forTool, onCommand, onFile, onTool, shown)
+
+-- `Free` stays within limits. `Changes` a file, by its real path (place.ail). `Runs` a shell command. `Uses` a tool of someone else, with this input.
+export type Deed = Free | Changes(string) | Runs(string) | Uses(string, string) deriving (Eq)
+
+-- `inside` is the project's folder. `guarded` are folders to ask about even in there: the harness's own, and `.git`, whose hooks run
+-- as commands. All are real paths. `known` is what the person has allowed and forbidden.
+export type Rules = { inside: string, guarded: [string], known: [Rule] }
+
+-- `what` is for the person. `offers` are ways to say "always", from the narrowest; there are none where a rule says to ask each time.
+export type Question = { what: string, offers: [Offer] }
+
+export type Decision = Go | Refuse(string) | Put(Question)
+
+-- What using a tool of an MCP server does. A server with many tools is offered as one, `mcp__name__`, whose `tool` is the one it uses.
+-- That only explains a tool when there are no arguments for it.
+export pure func ofServer(name: string, input: string) -> Deed ! {}
+tests [(("mcp__a__b", "{\"x\":1}"), Uses("mcp__a__b", "{\"x\":1}")), (("mcp__a__", "{\"tool\":\"t\"}"), Free), (("mcp__a__", "{\"tool\":\"t\",\"arguments\":{}}"), Uses("mcp__a__t", "{\"tool\":\"t\",\"arguments\":{}}")), (("mcp__a__", "x"), Uses("mcp__a__", "x"))] {
+  if not endsWith(name, "__") then Uses(name, input) else match decode(input) {
+    Ok(j) => if has(j, "arguments") then Uses("${name}${getOrElse(getString(j, "tool"), "")}", input) else Free,
+    Err(_) => Uses(name, input)
+  }
+}
+
+-- How long "always" is.
+export type Span = Session | Project | Everywhere deriving (Eq)
+
+-- `Always` has the numbers of the offers, from 0.
+export type Answer = Once | Always([int], Span) | No(string) deriving (Eq)
+
+pure func within(path: string, folder: string) -> bool = folder != "" && (path == folder || folder == "/" || startsWith(path, "${folder}/"))
+
+-- macOS doesn't tell .git from .GIT.
+pure func guards(path: string, folder: string) -> bool = within(toLower(path), toLower(folder))
+
+pure func decided(said: Said, what: string, offers: [Offer]) -> Decision = match said {
+  Yes => Go,
+  Nothing => Put({ what: what, offers: offers }),
+  Must(r) => if r.verdict == Deny then Refuse("the rule \"${shown(r.pattern)}\" in ${r.from} forbids it") else Put({ what: "${what}\n(The rule \"${shown(r.pattern)}\" in ${r.from} says to ask each time.)", offers: [] })
+}
+
+export pure func question(r: Rules, d: Deed) -> Decision ! {}
+tests [
+  (({ inside: "/w", guarded: ["/w/.git"], known: [] }, Free), Go), (({ inside: "/w", guarded: ["/w/.git"], known: [] }, Changes("/w/a/b.txt")), Go),
+  (({ inside: "/w", guarded: [], known: [] }, Changes("/work/a")), Put({ what: "Change /work/a, outside the project's folder?", offers: [{ group: "", shown: "/work/a", note: "this file", patterns: [File("/work/a")] }] })),
+  (({ inside: "/w", guarded: ["/w/.git"], known: [] }, Changes("/w/.GIT/hooks/x")), Put({ what: "Change /w/.GIT/hooks/x, a protected file?", offers: [{ group: "", shown: "/w/.GIT/hooks/x", note: "this file", patterns: [File("/w/.GIT/hooks/x")] }] })),
+  (({ inside: "/w", guarded: [], known: [{ verdict: Allow, pattern: Exactly("ls"), from: "" }] }, Runs("ls")), Go), (({ inside: "/w", guarded: [], known: [] }, Runs("ls $(x)")), Put({ what: "Run this command?\nls $(x)", offers: [{ group: "", shown: "ls $(x)", note: "exactly this", patterns: [Exactly("ls $(x)")] }] })),
+  (({ inside: "/w", guarded: [], known: [{ verdict: Deny, pattern: Exactly("ls"), from: "f" }] }, Runs("ls")), Refuse("the rule \"ls\" in f forbids it")), (({ inside: "/w", guarded: [], known: [{ verdict: Ask, pattern: Exactly("ls"), from: "f" }] }, Runs("ls")), Put({ what: "Run this command?\nls\n(The rule \"ls\" in f says to ask each time.)", offers: [] })),
+  (({ inside: "/w", guarded: [], known: [{ verdict: Allow, pattern: Tool("a"), from: "" }] }, Uses("a", "{}")), Go), (({ inside: "/w", guarded: [], known: [] }, Uses("b", "{}")), Put({ what: "Use the tool b?\n{}", offers: [{ group: "", shown: "b", note: "this tool", patterns: [Tool("b")] }] })), (({ inside: "", guarded: [], known: [] }, Changes("")), Put({ what: "Change a file whose place can't be told?", offers: [] }))
+] {
+  match d {
+    Free => Go,
+    Changes("") => Put({ what: "Change a file whose place can't be told?", offers: [] }),
+    Changes(path) => {
+      let guarded = any(\g. guards(path, g), r.guarded)
+      if within(path, r.inside) && not guarded then Go
+      else decided(onFile(r.known, path), if guarded then "Change ${path}, a protected file?" else "Change ${path}, outside the project's folder?", [{ group: "", shown: path, note: "this file", patterns: [File(path)] }])
+    },
+    Runs(command) => decided(onCommand(r.known, command), "Run this command?\n${command}", forCommand(r.known, command)),
+    Uses(tool, input) => decided(onTool(r.known, tool), "Use the tool ${tool}?\n${input}", forTool(tool))
+  }
+}
+
+-- What the person typed. Anything but a yes is a no, and more than a no is a reason that the model hears. "a" is the first offer, for this
+-- session; "a2p" is the second, for this project, and "e" is for everywhere. "a2,5" is both.
+export pure func answer(typed: string) -> Answer ! {}
+tests [("y", Once), (" Yes ", Once), ("a", Always([0], Session)), ("always", Always([0], Session)), ("a2p", Always([1], Project)), ("A 3 e", Always([2], Everywhere)), ("ap", Always([0], Project)), ("a2, 5 e", Always([1, 4], Everywhere)), ("a2,x", No("a2,x")), ("a0", No("a0")), ("n", No("")), ("", No("")), ("yes but use npm", No("yes but use npm")), ("Use npm", No("Use npm")), ("ask me", No("ask me"))] {
+  let said = trim(typed)
+  let t = toLower(said)
+  if t == "y" || t == "yes" then Once else if t == "" || t == "n" || t == "no" then No("") else if t == "always" then Always([0], Session)
+  else match always(join("", split(t, " "))) { Some(a) => a, None => No(said) }
+}
+
+pure func always(t: string) -> Option[Answer] = if not startsWith(t, "a") then None else {
+  let rest = substring(t, 1, length(t))
+  let end = if rest == "" then "" else substring(rest, length(rest) - 1, length(rest))
+  let (digits, span) = match end { "s" => (substring(rest, 0, length(rest) - 1), Session), "p" => (substring(rest, 0, length(rest) - 1), Project), "e" => (substring(rest, 0, length(rest) - 1), Everywhere), _ => (rest, Session) }
+  let given = split(digits, ",")
+  let ns = filterMap(\d. match stringToInt(d) { Some(n) => if n > 0 then Some(n - 1) else None, None => None }, given)
+  if digits == "" then Some(Always([0], span)) else if count(ns) == count(given) then Some(Always(ns, span)) else None
+}
+
+-- The result of a call that was refused.
+export pure func refusal(why: string) -> string ! {}
+ensures { startsWith(result, "error:") }
+tests [("", "error: the person said no. Don't try the same another way; ask what they want."), ("Use npm", "error: the person said no: Use npm")] {
+  if why == "" then "error: the person said no. Don't try the same another way; ask what they want." else "error: the person said no: ${why}"
+}
+
+pure func spanName(s: Span) -> string = match s { Session => "session", Project => "project", Everywhere => "everywhere" }
+
+pure func spanOf(t: string) -> Option[Span] = match t { "session" => Some(Session), "project" => Some(Project), "everywhere" => Some(Everywhere), _ => None }
+
+-- In words, for the person.
+export pure func spanWords(s: Span) -> string ! {} tests [(Project, "in this project")] { match s { Session => "in this session", Project => "in this project", Everywhere => "everywhere" } }
+
+export pure func written(a: Answer) -> string ! {} = encode(jo(match a { Once => [kv("answer", js("once"))], Always(n, s) => [kv("answer", js("always")), kv("offers", ja(map(jint, n))), kv("for", js(spanName(s)))], No(why) => [kv("answer", js("no")), kv("why", js(why))] }))
+
+pure func whole(j: Json) -> Option[int] = match stringToInt(encode(j)) { Some(n) => if n >= 0 then Some(n) else None, None => None }
+
+pure func numbers(j: Json) -> Option[[int]] = match getArray(j, "offers") { Some(xs) => { let ns = filterMap(whole, xs); if ns != [] && count(ns) == count(xs) then Some(ns) else None }, None => None }
+
+-- What can't be read is a no.
+export pure func readAnswer(text: string) -> Answer ! {}
+tests [("{\"answer\":\"once\"}", Once), ("{\"answer\":\"always\",\"offers\":[2],\"for\":\"project\"}", Always([2], Project)), ("{\"answer\":\"always\"}", No("")), ("{\"answer\":\"always\",\"offers\":[],\"for\":\"project\"}", No("")), ("{\"answer\":\"always\",\"offers\":[1,\"x\"],\"for\":\"project\"}", No("")), ("{\"answer\":\"always\",\"offers\":[0],\"for\":\"x\"}", No("")), ("{\"answer\":\"no\",\"why\":\"x\"}", No("x")), ("", No("")), ("once", No("")), ("{\"answer\":1}", No(""))] {
+  match decode(text) {
+    Ok(j) => match getString(j, "answer") {
+      Some("once") => Once,
+      Some("always") => match (numbers(j), spanOf(getOrElse(getString(j, "for"), ""))) { (Some(n), Some(s)) => Always(n, s), _ => No("") },
+      _ => No(getOrElse(getString(j, "why"), ""))
+    },
+    Err(_) => No("")
+  }
+}

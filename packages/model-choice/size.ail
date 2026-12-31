@@ -1,0 +1,82 @@
+module sunholo/model_choice/size
+
+-- How much a model takes, and when to start making room in a long conversation. Only Ollama is asked:
+-- the other providers either don't say or charge more for long prompts, so there the limit stays yours.
+import std/env (getEnvOr)
+import std/json (Json, JObject, decode, encode, jo, js, kv, get, getString, getObject, asNumber)
+import std/list (filterMap, head)
+import std/math (floatToInt)
+import std/net (httpRequestWith)
+import std/option (Option, Some, None, getOrElse, map)
+import std/result (Ok, Err)
+import std/string (endsWith, split, startsWith, stringToInt, substring, length, trim)
+
+pure func words(line: string) -> [string] = filterMap(\w. if trim(w) == "" then None else Some(trim(w)), split(line, " "))
+
+-- The model's own setting, from lines such as "num_ctx    16384".
+pure func setting(parameters: string) -> Option[int] tests [("temperature 1\nnum_ctx                        16384", Some(16384)), ("", None), ("num_ctx x", None)] {
+  head(filterMap(\l. match words(l) { ["num_ctx", n] => stringToInt(n), _ => None }, split(parameters, "\n")))
+}
+
+export pure func inCloud(model: string) -> bool ! {}
+ensures { not result || endsWith(model, "cloud") }
+tests [("ollama:glm:cloud", true), ("ollama:deepseek:1214-cloud", true), ("ollama:gemma:12b", false), ("ollama:mycloud", false)] {
+  endsWith(model, ":cloud") || endsWith(model, "-cloud")
+}
+
+pure func trained(j: Json) -> int = match getObject(j, "model_info") {
+  Some(JObject(pairs)) => getOrElse(head(filterMap(\p. if endsWith(p.key, ".context_length") then map(floatToInt, asNumber(p.value)) else None, pairs)), 0),
+  _ => 0
+}
+
+-- The size Ollama serves a model with, from its answer to /api/show, or 0 if it doesn't say. For a local model the size
+-- it was trained for is not that: Ollama serves it with less, unless the model or the server is set otherwise.
+export pure func served(cloud: bool, answer: string) -> int ! {}
+ensures { result >= 0 }
+tests [
+  ((false, "{\"parameters\":\"num_ctx   16384\\ntop_k 64\",\"model_info\":{\"gemma4.context_length\":262144}}"), 16384),
+  ((false, "{\"parameters\":\"top_k 64\",\"model_info\":{\"gemma4.context_length\":262144}}"), 0),
+  ((true, "{\"model_info\":{\"general.architecture\":\"d\",\"deepseek.context_length\":1048576}}"), 1048576),
+  ((true, "{\"parameters\":\"\"}"), 0), ((true, "no"), 0), ((true, "{\"model_info\":{\"d.context_length\":-5}}"), 0)
+] {
+  match decode(answer) {
+    Err(_) => 0,
+    Ok(j) => {
+      let n = match setting(getOrElse(getString(j, "parameters"), "")) { Some(k) => k, None => if cloud then trained(j) else 0 }
+      if n < 0 then 0 else n
+    }
+  }
+}
+
+pure func address(host: string) -> string tests [("", "http://127.0.0.1:11434"), ("0.0.0.0:80/", "http://127.0.0.1:80"), ("https://a/", "https://a"), ("a:1", "http://a:1")] {
+  let h = trim(host)
+  let bare = if endsWith(h, "/") then substring(h, 0, length(h) - 1) else h
+  if bare == "" then "http://127.0.0.1:11434" else if startsWith(bare, "http://") || startsWith(bare, "https://") then bare
+  else if startsWith(bare, "0.0.0.0") then "http://127.0.0.1${substring(bare, 7, length(bare))}" else "http://${bare}"
+}
+
+-- How many tokens this model takes, or 0 if nobody says. Waits at most three seconds.
+export func size(model: string) -> int ! {Env, Net}
+ensures { result >= 0 }
+{
+  if not startsWith(model, "ollama:") then 0 else {
+    let name = substring(model, 7, length(model))
+    let host = match getEnvOr("AILANG_OLLAMA_ENDPOINT", "") { "" => getEnvOr("OLLAMA_HOST", ""), e => e }
+    match httpRequestWith("POST", "${address(host)}/api/show", [{ name: "Content-Type", value: "application/json" }], encode(jo([kv("model", js(name))])), { timeoutMs: 3000 }) {
+      Ok(r) => if r.status == 200 then served(inCloud(model), r.body) else 0,
+      Err(_) => 0
+    }
+  }
+}
+
+-- When to start making room: at three quarters of what the model takes, so that new results still fit, but never above
+-- `most`, because every step sends the whole conversation. `usual` is for a model of unknown size.
+export pure func limitFor(size: int, most: int, usual: int) -> int ! {}
+requires { size >= 0, most > 0, usual > 0 }
+ensures { result > 0, size == 0 || result <= most, size < 4 || result <= size }
+tests [((1048576, 400000, 100000), 400000), ((16384, 400000, 100000), 12288), ((0, 400000, 100000), 100000), ((1, 400000, 100000), 1)] {
+  if size == 0 then usual else {
+    let n = size / 4 * 3
+    if n < 1 then 1 else if n > most then most else n
+  }
+}

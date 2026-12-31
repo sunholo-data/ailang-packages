@@ -1,0 +1,59 @@
+module sunholo/harness_tests/usage
+
+-- Real session files, as sunholo/sessions writes them.
+import std/clock (now)
+import std/fs (mkdirAll, writeFile)
+import std/io (exit)
+import std/json (decode)
+import std/list (length as count, map)
+import std/process (exec)
+import std/result (Result, Ok, Err)
+import pkg/sunholo/compaction/log (Said, message)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, same)
+import pkg/sunholo/sessions/file (pickTurn)
+import pkg/sunholo/sessions/store (add, createAt, note, rewind, turn, turns, useModel)
+import pkg/sunholo/usage/folder (read)
+import pkg/sunholo/usage/report (Folder, Model, day, totals)
+
+pure func said[a](r: Result[a, string]) -> string = match r { Ok(_) => "", Err(e) => e }
+
+func used(p: string, input: int) -> string ! {FS, Clock} = match decode("{\"in\":${show(input)},\"cached\":1,\"thinking\":2,\"out\":3}") { Ok(j) => said(note(p, "usage", j)), Err(e) => e }
+
+func make(p: string, cwd: string) -> string ! {FS, Clock} = said(createAt(p, { model: "m", effort: "", cwd: cwd }, []))
+
+func counts(d: string) -> string ! {FS, Clock, Process} {
+  let p = "${d}/-w/1798581272000-1.jsonl"
+  let made = [make(p, "/w"), used(p, 10), said(useModel(p, "n", "")), used(p, 20), make("${p}.helpers/2.jsonl", "/w"), used("${p}.helpers/2.jsonl", 5), make("${d}/-v/3.jsonl", "/v"), used("${d}/-v/3.jsonl", 7)]
+  let r = read(d, "ann")
+  let today = day(now(), "UTC")
+  let sums = \by. map(\t. (t.name, t.calls, t.input, t.cached, t.output), totals(by, "UTC", [], r.uses))
+  all([same("made", all(made), ""), same("unread", r.unread, []), same("by model", sums(Model), [("m", 3, 22, 3, 15), ("n", 1, 20, 1, 5)]), same("by folder", sums(Folder), [("/w", 3, 35, 3, 15), ("/v", 1, 7, 1, 5)]),
+    same("days", map(\u. (day(u.at, "UTC"), u.exact, u.user), r.uses), map(\_. (today, true, "ann"), r.uses))])
+}
+
+func copies(d: string) -> string ! {FS, Clock, Process} {
+  let p = "${d}/a.jsonl"
+  let made = [make(p, "/w"), said(turn(p, "one", 0)), said(add(p, Said(message("user", "one")))), used(p, 10), said(turn(p, "two", 0)), said(add(p, Said(message("user", "two")))), used(p, 20)]
+  let back = match turns(p) { Ok(ts) => (match pickTurn(ts, "1") { Ok(t) => said(rewind(p, "${d}/b.jsonl", t)), Err(e) => e }), Err(e) => e }
+  let after = used("${d}/b.jsonl", 30)
+  all([all(made), back, after, same("calls", map(\u. (u.session, u.input), read(d, "").uses), [("a", 10), ("a", 20), ("b", 30)])])
+}
+
+func others(d: string) -> string ! {FS, Clock, Process} {
+  let p = "${d}/a.jsonl"
+  let made = [make(p, "/w"), used(p, 10)]
+  mkdirAll("${p}.undo")
+  writeFile("${p}.undo/journal.jsonl", "{\"usage\":{\"in\":99}}\n")
+  writeFile("${d}/notes.txt", "{\"usage\":{\"in\":99}}\n")
+  writeFile("${d}/closed.jsonl", "{\"usage\":{\"in\":99}}\n")
+  let _ = exec("chmod", ["000", "${d}/closed.jsonl"])
+  let r = read(d, "")
+  all([all(made), same("calls", map(\u. u.input, r.uses), [10]), same("unread", r.unread, ["${d}/closed.jsonl"]), same("no folder", count(read("${d}/none", "").uses), 0)])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("every call counts, with its model and folder, helpers too", counts),
+  ("a conversation that went back counts once", copies),
+  ("other files are left alone, and one that can't be read is named", others)
+], 3, 60))
