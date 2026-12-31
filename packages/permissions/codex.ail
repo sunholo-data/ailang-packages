@@ -1,0 +1,123 @@
+module sunholo/permissions/codex
+
+-- Rules from Codex's .rules files: the prefix_rule(...) calls that are written with plain strings and lists. A file with anything that is
+-- not understood gives an error and no rules, since what it forbids might be missed. https://learn.chatgpt.com/docs/agent-configuration/rules. Pure.
+import std/list (filter, filterMap, foldl, map, reverse, length as count)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/string (contains, foldChars)
+import ./allowed (Allow, Ask, Begins, Deny, Rule)
+import ./command (runsAnything)
+
+type Token = Name(string) | Str(string) | Mark(string) deriving (Eq)
+
+type State = Between | InName | InStr(string) | Escape(string) | Comment | Broken deriving (Eq)
+
+type Lex = { state: State, word: string, out: [Token] }
+
+pure func letter(c: string) -> bool = contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c)
+
+pure func between(l: Lex, c: string) -> Lex =
+  if c == " " || c == "\n" || c == "\t" || c == "\r" then { l | state: Between }
+  else if c == "#" then { l | state: Comment }
+  else if c == "\"" || c == "'" then { l | state: InStr(c), word: "" }
+  else if contains("()[],=", c) then { l | state: Between, out: Mark(c) :: l.out }
+  else if letter(c) then { l | state: InName, word: c }
+  else { l | state: Broken }
+
+pure func escaped(c: string) -> Option[string] = match c { "n" => Some("\n"), "t" => Some("\t"), "\\" => Some("\\"), "\"" => Some("\""), "'" => Some("'"), _ => None }
+
+pure func step(l: Lex, c: string) -> Lex = match l.state {
+  Broken => l,
+  Comment => if c == "\n" then { l | state: Between } else l,
+  Between => between(l, c),
+  InName => if letter(c) then { l | word: "${l.word}${c}" } else if c == "\"" || c == "'" then { l | state: Broken } else between({ l | out: Name(l.word) :: l.out }, c),
+  InStr(q) => if c == q then { l | state: Between, out: Str(l.word) :: l.out } else if c == "\\" then { l | state: Escape(q) } else if c == "\n" then { l | state: Broken } else { l | word: "${l.word}${c}" },
+  Escape(q) => match escaped(c) { Some(x) => { l | state: InStr(q), word: "${l.word}${x}" }, None => { l | state: Broken } }
+}
+
+pure func tokens(text: string) -> Option[[Token]] {
+  let l = foldChars(step, { state: Between, word: "", out: [] }, "${text}\n")
+  if l.state == Between then Some(reverse(l.out)) else None
+}
+
+type Value = One(string) | Many([Value]) | Word(string)
+
+pure func value(ts: [Token]) -> Option[(Value, [Token])] = match ts {
+  Str(_) :: Str(_) :: _ => None,
+  Str(s) :: rest => Some((One(s), rest)),
+  Name(n) :: rest => Some((Word(n), rest)),
+  Mark("[") :: rest => items(rest, []),
+  _ => None
+}
+
+pure func items(ts: [Token], got: [Value]) -> Option[(Value, [Token])] = match ts {
+  Mark("]") :: rest => Some((Many(reverse(got)), rest)),
+  _ => match value(ts) {
+    Some((v, Mark(",") :: rest)) => items(rest, v :: got),
+    Some((v, Mark("]") :: rest)) => Some((Many(reverse(v :: got)), rest)),
+    _ => None
+  }
+}
+
+type Arg = { name: string, value: Value }
+
+pure func args(ts: [Token], got: [Arg]) -> Option[([Arg], [Token])] = match ts {
+  Mark(")") :: rest => Some((got, rest)),
+  Name(n) :: Mark("=") :: more => match value(more) {
+    Some((v, Mark(",") :: rest)) => args(rest, { name: n, value: v } :: got),
+    Some((v, Mark(")") :: rest)) => Some(({ name: n, value: v } :: got, rest)),
+    _ => None
+  },
+  _ => None
+}
+
+pure func texts(v: Value) -> Option[[string]] = match v {
+  One(s) => Some([s]),
+  Word(_) => None,
+  Many(vs) => { let ss = filterMap(\x. match x { One(s) => Some(s), _ => None }, vs); if ss != [] && count(ss) == count(vs) then Some(ss) else None }
+}
+
+pure func find(given: [Arg], name: string) -> Option[Value] = match filter(\a. a.name == name, given) { a :: _ => Some(a.value), [] => None }
+
+pure func made(from: string, given: [Arg]) -> Option[Rule] {
+  let verdict = match find(given, "decision") { None => Some(Allow), Some(One("allow")) => Some(Allow), Some(One("prompt")) => Some(Ask), Some(One("forbidden")) => Some(Deny), Some(_) => None }
+  match (verdict, find(given, "pattern")) {
+    (Some(v), Some(Many(vs))) => { let cs = filterMap(texts, vs); if cs != [] && count(cs) == count(vs) then Some({ verdict: v, pattern: Begins(cs), from: from }) else None },
+    _ => None
+  }
+}
+
+pure func calls(from: string, ts: [Token], got: [Rule]) -> Option[[Rule]] = match ts {
+  [] => Some(reverse(got)),
+  Name(f) :: Mark("(") :: more => match args(more, []) {
+    None => None,
+    Some((given, rest)) => if f == "prefix_rule" then match made(from, given) { Some(r) => calls(from, rest, r :: got), None => None }
+      else if f == "host_executable" || f == "network_rule" then calls(from, rest, got) else None
+  },
+  _ => None
+}
+
+-- "bash -c" and the like would allow anything, which Codex looks into and this doesn't.
+pure func narrow(r: Rule) -> bool = r.verdict != Allow || (match r.pattern { Begins(cs) => foldl(\ok w. ok && not runsAnything(w), true, starts(cs)), _ => true })
+
+pure func starts(cs: [[string]]) -> [[string]] = match cs {
+  [] => [[]],
+  c :: rest => { let more = starts(rest); foldl(\acc w. acc ++ map(\m. w :: m, more), [], c) }
+}
+
+-- `trusted` is whether the file may allow things.
+export pure func read(text: string, from: string, trusted: bool) -> Result[[Rule], string] ! {}
+tests [
+  (("# mine\nprefix_rule(pattern=[\"git\", [\"push\", 'pull']], decision=\"allow\")\nprefix_rule(\n  pattern = [\"rm\"],\n  decision = \"forbidden\", justification = \"a \\\"b\\\" # c\", match = [[\"rm\", \"x\"], \"rm y\"], canonical_matching = True,\n)", "f", true), Ok([{ verdict: Allow, pattern: Begins([["git"], ["push", "pull"]]), from: "f" }, { verdict: Deny, pattern: Begins([["rm"]]), from: "f" }])),
+  (("prefix_rule(pattern=[\"ls\"])\nprefix_rule(pattern=[\"a\"], decision=\"prompt\")", "f", false), Ok([{ verdict: Ask, pattern: Begins([["a"]]), from: "f" }])),
+  (("prefix_rule(pattern=[\"bash\", \"-lc\"])\nprefix_rule(pattern=[[\"ls\", \"sudo\"]])", "f", true), Ok([])), (("", "f", true), Ok([])),
+  (("X = [\"rm\"]\nprefix_rule(pattern=X)", "f", true), Err("f has something in it that this reader doesn't understand, so none of its rules are used")), (("prefix_rule(pattern=[\"a\" \"b\"])", "f", true), Err("f has something in it that this reader doesn't understand, so none of its rules are used")), (("prefix_rule(pattern=[\"a\"], decision=\"maybe\")", "f", true), Err("f has something in it that this reader doesn't understand, so none of its rules are used")), (("prefix_rule(pattern=[r\"a\"])", "f", true), Err("f has something in it that this reader doesn't understand, so none of its rules are used"))
+] {
+  match tokens(text) {
+    None => Err(unread(from)),
+    Some(ts) => match calls(from, ts, []) { Some(rs) => Ok(filter(\r. narrow(r) && (trusted || r.verdict != Allow), rs)), None => Err(unread(from)) }
+  }
+}
+
+pure func unread(from: string) -> string = "${from} has something in it that this reader doesn't understand, so none of its rules are used"

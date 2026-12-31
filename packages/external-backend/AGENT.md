@@ -1,5 +1,7 @@
 # Agent Guide — sunholo/external_backend
 
+One module: `sunholo/external_backend/runner`.
+
 For LLM agents touching this package. Keep it short, keep it accurate.
 
 ## What this package is
@@ -34,6 +36,7 @@ type BackendError = ExecFailed(string)
                   | InvalidJson({stderr: string, msg: string})
 
 runJson(cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process}
+runJsonWith(env: WorkerEnv, cmd: string, args: [string]) -> Result[Json, BackendError] ! {Process}
 formatError(err: BackendError) -> string   -- pure, ensures result non-empty
 describeProcessError(cmd: string, err: ProcessError) -> string   -- pure, ensures non-empty
 ```
@@ -43,6 +46,14 @@ Before 0.2.0 every `ProcessError` collapsed into `"could not execute '<cmd>'"`,
 which names the one cause (a missing binary) that is usually not what happened
 — a `Timeout(30000)` on a slow OCR backend read as `uv` being absent from a
 PATH that was correct, and had worked seconds earlier for the previous file.
+
+## What the backend gets of the environment
+
+`runJson` gives it the base variables (`PATH`, `HOME`, the language and so on: `baseNames()` in `sunholo/worker_rpc/env`), and none of your keys. A
+backend that needs more is told by name: `runJsonWith(baseAnd(["OCR_API_KEY"]), cmd, args)`. `InheritAll` gives it everything.
+
+The backend is started with `sh`, `awk` and `env`, so with `--process-allowlist` name `sh`, which then allows any command. Only with `InheritAll` is it
+started directly.
 
 ## Common usage patterns
 
@@ -79,7 +90,7 @@ match runJson("python3", [script, arg]) {
 
 ```bash
 ailang run --caps Process,IO --entry main _smoke.ail
-# expect: "OK: 9/9 checks passed"
+# expect: "OK: 15/15 checks passed"
 ```
 
 ## Modifying this package

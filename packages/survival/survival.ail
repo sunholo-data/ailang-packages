@@ -7,12 +7,17 @@
 --     variance and chi2(1) p-value via incGammaQ.
 --   - coxPh1d: 1-covariate Cox proportional hazards with Breslow tie handling
 --     via mean-centered, overflow-guarded Newton-Raphson.
+--   - survivalAt, medianInterval: the curve on a given day, and the interval of the median.
+--   - coxPh: any number of covariates, Efron or Breslow ties.
 module sunholo/survival/survival
 
-import std/array (fromList, get, length)
-import std/list (reverse, sortBy)
+import std/array (axpy, dot, foldl as arrFoldl, fromList, get, length, make, matmul as arrMatmul, scale)
+import std/list (any, foldl, map, range, reverse, sortBy)
 import std/math (absFloat, exp, intToFloat, isFinite, log, sqrt)
 import std/option (None, Option, Some)
+import std/result (Err, Ok)
+import pkg/sunholo/linalg/decomp (inv, solve)
+import pkg/sunholo/ndarray/matrix (Matrix)
 import pkg/sunholo/special_math/gamma (incGammaQ)
 import pkg/sunholo/special_math/normal (normalCdf)
 
@@ -356,5 +361,294 @@ export pure func coxPh1d(obs: Array[SurvObs], x: Array[float]) -> Option[CoxPhRe
     let meanX = sumXLoop(x, 0, n, 0.0) / intToFloat(n)
     let sortedDesc = sortBy(cmpCoxDesc, buildCoxRows(obs, x, meanX, 0, n, []))
     coxNewtonLoop(sortedDesc, 0.0, 1, 100)
+  }
+}
+
+-- ---- Reading a Kaplan-Meier curve ----
+
+export type KmEstimate = {
+  survival: float,
+  stdErr: float,
+  ciLower: float,
+  ciUpper: float
+} deriving (Eq)
+
+pure func lastStepLoop(curve: Array[KmPoint], time: float, i: int, n: int, acc: KmEstimate) -> KmEstimate =
+  if i >= n then acc
+  else {
+    let p = get(curve, i)
+    if p.time > time then acc
+    else lastStepLoop(curve, time, i + 1, n, { survival: p.survival, stdErr: p.stdErr, ciLower: p.ciLower, ciUpper: p.ciUpper })
+  }
+
+-- The curve at any time: the value of the last step at or before it, and 1 before the first event.
+-- After the last observation this repeats the last value, which the data do not support.
+-- Returns None for a negative or non-finite time.
+export pure func survivalAt(km: KmResult, time: float) -> Option[KmEstimate]
+  ensures { match result { Some(e) => time >= 0.0 && e.survival >= 0.0 && e.survival <= 1.0, None => true } }
+{
+  if !isFinite(time) || time < 0.0 then None
+  else Some(lastStepLoop(km.curve, time, 0, length(km.curve), { survival: 1.0, stdErr: 0.0, ciLower: 1.0, ciUpper: 1.0 }))
+}
+
+pure func firstAtHalf(curve: Array[KmPoint], bound: KmPoint -> float, i: int, n: int) -> Option[float] =
+  if i >= n then None
+  else {
+    let p = get(curve, i)
+    if bound(p) <= 0.5 then Some(p.time) else firstAtHalf(curve, bound, i + 1, n)
+  }
+
+-- 95% interval of the median: the first times at which the lower and the upper limit of the curve
+-- are 0.5 or less (Brookmeyer and Crowley 1982). None means that the limit never gets there.
+export pure func medianInterval(km: KmResult) -> (Option[float], Option[float])
+  ensures { length(km.curve) > 0 || result == (None, None) }
+{
+  let n = length(km.curve);
+  (firstAtHalf(km.curve, \p. p.ciLower, 0, n), firstAtHalf(km.curve, \p. p.ciUpper, 0, n))
+}
+
+-- ---- Cox model with any number of covariates ----
+
+export type CoxTies =
+  | Efron
+  | Breslow
+  deriving (Eq)
+
+-- One entry per covariate in each array. ciLower and ciUpper are the 95% limits of the hazard ratios.
+-- lrChi2 and lrPValue compare the model with one without covariates.
+export type CoxModel = {
+  coefs: Array[float],
+  stdErrors: Array[float],
+  hazardRatios: Array[float],
+  ciLower: Array[float],
+  ciUpper: Array[float],
+  zStats: Array[float],
+  pValues: Array[float],
+  covariance: Matrix,
+  logLik: float,
+  logLikNull: float,
+  lrChi2: float,
+  lrPValue: float,
+  converged: bool,
+  iterations: int
+}
+
+-- z: scaled covariates. zz: their products, z_j * z_k, row by row.
+type Person = {
+  time: float,
+  event: bool,
+  z: Array[float],
+  zz: Array[float]
+}
+
+-- Sums of w, w * z and w * zz over a set of people.
+type Sums = {
+  s0: float,
+  s1: Array[float],
+  s2: Array[float]
+}
+
+type Slope = {
+  ll: float,
+  score: Array[float],
+  info: Array[float]
+}
+
+type Tied = {
+  risk: Sums,
+  dead: Sums,
+  deaths: int,
+  deadZ: Array[float],
+  deadEta: float,
+  rest: [Person]
+}
+
+pure func addPerson(s: Sums, w: float, p: Person) -> Sums =
+  { s0: s.s0 + w, s1: axpy(w, p.z, s.s1), s2: axpy(w, p.zz, s.s2) }
+
+pure func products(z: Array[float]) -> Array[float] =
+  arrMatmul(z, length(z), 1, z, length(z))
+
+-- Everyone with the same time joins the risk set together.
+pure func takeTied(rows: [Person], t: float, beta: Array[float], shift: float, acc: Tied) -> Tied =
+  match rows {
+    [] => { acc | rest: [] },
+    p :: rest =>
+      if p.time != t then { acc | rest: rows }
+      else {
+        let eta = dot(beta, p.z)
+        let w = exp(eta - shift)
+        let risk = addPerson(acc.risk, w, p)
+        let next =
+          if p.event then { risk: risk, dead: addPerson(acc.dead, w, p), deaths: acc.deaths + 1, deadZ: axpy(1.0, p.z, acc.deadZ), deadEta: acc.deadEta + eta, rest: [] }
+          else { acc | risk: risk }
+        takeTied(rest, t, beta, shift, next)
+      }
+  }
+
+-- One term per death. Efron takes away a growing share of the tied deaths from the risk set; Breslow takes none.
+pure func deathTerms(tied: Tied, ties: CoxTies, shift: float, l: int, acc: Slope) -> Slope =
+  if l >= tied.deaths then acc
+  else {
+    let share = match ties {
+      Efron => intToFloat(l) / intToFloat(tied.deaths),
+      Breslow => 0.0
+    }
+    let s0 = tied.risk.s0 - share * tied.dead.s0
+    let mean = scale(1.0 / s0, axpy(-share, tied.dead.s1, tied.risk.s1))
+    let second = scale(1.0 / s0, axpy(-share, tied.dead.s2, tied.risk.s2))
+    let variance = axpy(-1.0, products(mean), second)
+    deathTerms(tied, ties, shift, l + 1, { ll: acc.ll - log(s0) - shift, score: axpy(-1.0, mean, acc.score), info: axpy(1.0, variance, acc.info) })
+  }
+
+-- rows: latest time first.
+pure func slopeLoop(rows: [Person], ties: CoxTies, beta: Array[float], shift: float, zero: Sums, risk: Sums, acc: Slope) -> Slope =
+  match rows {
+    [] => acc,
+    p :: _ => {
+      let tied = takeTied(rows, p.time, beta, shift, { risk: risk, dead: zero, deaths: 0, deadZ: zero.s1, deadEta: 0.0, rest: [] })
+      let summed = deathTerms(tied, ties, shift, 0, acc)
+      let next = if tied.deaths == 0 then acc else { summed | ll: summed.ll + tied.deadEta, score: axpy(1.0, tied.deadZ, summed.score) }
+      slopeLoop(tied.rest, ties, beta, shift, zero, tied.risk, next)
+    }
+  }
+
+-- Log partial likelihood with its first derivative and minus its second.
+pure func slopeAt(rows: [Person], ties: CoxTies, beta: Array[float], p: int) -> Slope {
+  -- Without the shift, exp overflows for large effects
+  let shift = foldl(\m r. {
+    let eta = dot(beta, r.z)
+    if eta > m then eta else m
+  }, -1.0e300, rows)
+  let zero = { s0: 0.0, s1: make(p, 0.0), s2: make(p * p, 0.0) }
+  slopeLoop(rows, ties, beta, shift, zero, zero, { ll: 0.0, score: zero.s1, info: zero.s2 })
+}
+
+pure func largest(xs: Array[float], i: int, acc: float) -> float =
+  if i >= length(xs) then acc
+  else largest(xs, i + 1, if absFloat(get(xs, i)) > acc then absFloat(get(xs, i)) else acc)
+
+-- True if some covariate has lost almost all its information: the estimate is running away to infinity,
+-- as it does when a covariate separates those with events from the others.
+pure func runsAway(start: Array[float], now: Array[float], p: int, j: int) -> bool =
+  if j >= p then false
+  else if get(now, j * p + j) < 1.0e-8 * get(start, j * p + j) then true
+  else runsAway(start, now, p, j + 1)
+
+type CoxFit = {
+  beta: Array[float],
+  at: Slope,
+  converged: bool,
+  iterations: int
+}
+
+-- Halve a step that makes the likelihood worse.
+pure func tryStep(rows: [Person], ties: CoxTies, beta: Array[float], step: Array[float], ll: float, p: int, halvings: int) -> (Array[float], Slope) {
+  let next = axpy(1.0, step, beta)
+  let s = slopeAt(rows, ties, next, p)
+  if halvings <= 0 || (isFinite(s.ll) && s.ll >= ll - 1.0e-9 * (1.0 + absFloat(ll))) then (next, s)
+  else tryStep(rows, ties, beta, scale(0.5, step), ll, p, halvings - 1)
+}
+
+pure func climb(rows: [Person], ties: CoxTies, start: Slope, beta: Array[float], at: Slope, p: int, iter: int) -> Option[CoxFit] =
+  match solve({ rows: p, cols: p, data: at.info }, at.score) {
+    Err(_) => None,
+    Ok(step) => {
+      let (next, s) = tryStep(rows, ties, beta, step, at.ll, p, 30)
+      let done = largest(step, 0, 0.0) < 1.0e-9
+      if !isFinite(s.ll) then None
+      else if runsAway(start.info, s.info, p, 0) || iter >= 100 then Some({ beta: next, at: s, converged: false, iterations: iter })
+      else if done then Some({ beta: next, at: s, converged: true, iterations: iter })
+      else climb(rows, ties, start, next, s, p, iter + 1)
+    }
+  }
+
+pure func centreAndSpread(col: Array[float]) -> (float, float) {
+  let n = intToFloat(length(col))
+  let mean = arrFoldl(\a x. a + x / n, 0.0, col);
+  (mean, sqrt(arrFoldl(\a x. a + (x - mean) * (x - mean) / n, 0.0, col)))
+}
+
+pure func scaledRow(x: Matrix, means: Array[float], sds: Array[float], i: int, j: int, acc: [float]) -> Array[float] =
+  if j < 0 then fromList(acc)
+  else scaledRow(x, means, sds, i, j - 1, (get(x.data, i * x.cols + j) - get(means, j)) / get(sds, j) :: acc)
+
+pure func toPeople(obs: Array[SurvObs], x: Matrix, means: Array[float], sds: Array[float], i: int, acc: [Person]) -> [Person] =
+  if i < 0 then acc else {
+    let o = get(obs, i)
+    let z = scaledRow(x, means, sds, i, x.cols - 1, [])
+    toPeople(obs, x, means, sds, i - 1, { time: o.time, event: o.event, z: z, zz: products(z) } :: acc)
+  }
+
+pure func latestFirst(a: Person, b: Person) -> int = if a.time > b.time then -1 else if a.time < b.time then 1 else 0
+
+type CoxRun = { start: Slope, fit: CoxFit }
+
+-- All work that grows with the number of people is in this one function, and what it calls are plain loops,
+-- so that AILANG can compile it as a whole. Called piece by piece, or with std/array.foldl inside, the
+-- people are copied in and out of compiled code at every step, and a fit takes several times longer.
+pure func runCox(obs: Array[SurvObs], x: Matrix, ties: CoxTies, means: Array[float], sds: Array[float]) -> Option[CoxRun] {
+  let p = x.cols
+  let rows = sortBy(latestFirst, toPeople(obs, x, means, sds, length(obs) - 1, []))
+  let beta0 = make(p, 0.0)
+  let start = slopeAt(rows, ties, beta0, p)
+  match climb(rows, ties, start, beta0, start, p, 1) {
+    None => None,
+    Some(fit) => Some({ start: start, fit: fit })
+  }
+}
+
+pure func coxModelOf(fit: CoxFit, start: Slope, sds: Array[float], covZ: Matrix) -> CoxModel {
+  let p = length(sds)
+  let each = \f. fromList(map(f, range(0, p)))
+  let coefs = each(\j. get(fit.beta, j) / get(sds, j))
+  let ses = each(\j. sqrt(get(covZ.data, j * p + j)) / get(sds, j))
+  let zs = each(\j. get(coefs, j) / get(ses, j))
+  let chi2 = 2.0 * (fit.at.ll - start.ll)
+  let lr = if chi2 < 0.0 then 0.0 else chi2
+  {
+    coefs: coefs,
+    stdErrors: ses,
+    hazardRatios: each(\j. exp(get(coefs, j))),
+    ciLower: each(\j. exp(get(coefs, j) - z95() * get(ses, j))),
+    ciUpper: each(\j. exp(get(coefs, j) + z95() * get(ses, j))),
+    zStats: zs,
+    pValues: each(\j. clampUnit(2.0 * normalCdf(-absFloat(get(zs, j))))),
+    covariance: { rows: p, cols: p, data: fromList(map(\k. get(covZ.data, k) / (get(sds, k / p) * get(sds, k % p)), range(0, p * p))) },
+    logLik: fit.at.ll,
+    logLikNull: start.ll,
+    lrChi2: lr,
+    lrPValue: incGammaQ(0.5 * intToFloat(p), 0.5 * lr),
+    converged: fit.converged,
+    iterations: fit.iterations
+  }
+}
+
+-- Cox proportional hazards regression. x has one row per person, in the order of obs, one column per
+-- covariate and no intercept. Efron is the usual choice for tied times, and the default in R and lifelines.
+-- converged is false if the likelihood has no maximum, for example if everyone with a covariate survives:
+-- the coefficients then only say "very large" and must not be reported.
+-- Returns None on a length mismatch, fewer than 2 people, invalid times or covariates, no events,
+-- a constant covariate, or covariates that determine each other.
+export pure func coxPh(obs: Array[SurvObs], x: Matrix, ties: CoxTies) -> Option[CoxModel]
+  ensures { match result { Some(m) => length(m.coefs) == x.cols && length(m.stdErrors) == x.cols && m.lrChi2 >= 0.0, None => true } }
+{
+  let n = length(obs)
+  let p = x.cols
+  if n < 2 || p < 1 || x.rows != n || length(x.data) != n * p || !allValidObs(obs) || !allFiniteX(x.data, 0, n * p) then None
+  else {
+    let scales = map(\j. centreAndSpread(fromList(map(\i. get(x.data, i * p + j), range(0, n)))), range(0, p))
+    let hasEvent = arrFoldl(\found o. found || o.event, false, obs)
+    if !hasEvent || any(\(mean, sd). !isFinite(sd) || sd <= 1.0e-12 * absFloat(mean), scales) then None
+    else {
+      let sds = fromList(map(\(_, sd). sd, scales))
+      match runCox(obs, x, ties, fromList(map(\(mean, _). mean, scales)), sds) {
+        None => None,
+        Some(run) => match inv({ rows: p, cols: p, data: run.fit.at.info }) {
+          Err(_) => None,
+          Ok(covZ) => Some(coxModelOf(run.fit, run.start, sds, covZ))
+        }
+      }
+    }
   }
 }

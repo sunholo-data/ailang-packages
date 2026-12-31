@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2
+
+- Fixed: old results were left out even when the model had written no notes on them, so it had to read them again. Now it is asked once more, for
+  notes only, and after that for a summary.
+
+## 0.2.1
+
+- `tooLong` knows how Gemini says it.
+
 ## 0.2.0
 
 - New results that are too big to fit are shortened. The model gets the start and end of each. Before, they went whole, so one step

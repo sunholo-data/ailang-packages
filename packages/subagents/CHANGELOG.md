@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+Security fix. A helper was given every environment variable this program had, keys and passwords included, with no way to say otherwise.
+
+- **Breaking:** `Job` has a field `env`: `baseAnd(["OPENAI_API_KEY"])` from `sunholo/worker_rpc/env` for the base variables and a model key, or
+  `InheritAll` for everything, as before.
+- Unless `env` is `InheritAll`, a helper is started through `sh`, so `--process-allowlist` must name that.
+
 ## 0.2.0
 
 Needs AILANG 1.7.0, for its event loop that carries state.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- New: `predictOls` predicts new rows, with confidence intervals of the mean and prediction intervals. Checked against statsmodels 0.15.0.
+- Existing functions give the same results as before.
+- Ships the licence text, and lists its sources in `ailang.toml`.
+
 ## 0.2.0
 
 - **AIC and BIC of `fitWls` change.** They left out the term for the weights, `sum(log(w))`, so they were wrong unless all weights were 1. Comparing models that share the same weights gave the right order before too. They now agree with statsmodels 0.15.0 in 25 random fits, apart from the next point.

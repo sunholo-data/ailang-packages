@@ -1,7 +1,7 @@
 module sunholo/harness_starter/main
 
 -- A small coding agent to copy and change. It asks a model, runs the tools the model calls, and goes
--- on until there are none. The model may run any command: use it where you accept that.
+-- on until there are none. It asks you before a command runs or a file outside the project changes.
 import std/ai (Message, ToolCall, ToolSchema)
 import std/bytes (fromString, toString)
 import std/clock (now)
@@ -14,15 +14,17 @@ import std/option (Option, Some, None, getOrElse)
 import std/process (exec)
 import std/result (Result, Ok, Err)
 import std/sharedmem as Memory
-import std/string (join, trim, length, substring, startsWith, stringToInt)
-import pkg/sunholo/coding_tools/calls (Action, Write, Edit, EditLines, decodeAction, schemas)
+import std/string (join, split, trim, length, substring, startsWith, stringToInt)
+import pkg/sunholo/coding_tools/calls (Action, Read, Write, Edit, EditLines, Bash, change, decodeAction, schemas)
 import pkg/sunholo/coding_tools/check (noCheck)
-import pkg/sunholo/coding_tools/run (modelKeys, run)
+import pkg/sunholo/coding_tools/run (buildNames, run)
 import pkg/sunholo/coding_tools/text (clip)
 import pkg/sunholo/compaction/log (Entry, Said, Counted, fromHarness, isPerson, message, messages, toolResult, sent, leftOut)
 import pkg/sunholo/compaction/room (Why, Full, Refused, makeRoom, builtInPick, builtInSummary, onlyNotes, goOn, recall, recallTool, tooLong)
 import pkg/sunholo/anthropic_messages/client as Claude
 import pkg/sunholo/anthropic_messages/wire (Text as ClaudeText)
+import pkg/sunholo/documents/ocr (ocrNamed)
+import pkg/sunholo/documents/tool as Documents (offered)
 import pkg/sunholo/extensions/file (Extension, changes, commandOf, findTool, withBuiltIns)
 import pkg/sunholo/extensions/guide (guide)
 import pkg/sunholo/extensions/hook (onCall, onResult)
@@ -31,20 +33,27 @@ import pkg/sunholo/extensions/run (call, refusal, rewrite)
 import pkg/sunholo/model_choice/key (keyFor)
 import pkg/sunholo/model_choice/list (Choice, entry, pick, rows)
 import pkg/sunholo/model_choice/store (Harness, available, named, usual)
+import pkg/sunholo/gemini_messages/client as Gemini
+import pkg/sunholo/gemini_messages/vertex as Vertex
+import pkg/sunholo/gemini_messages/wire (Text as GeminiText)
 import pkg/sunholo/openai_responses/client as OpenAI
 import pkg/sunholo/openai_responses/wire (Native, Finished, Trouble, Text as OpenAIText)
 import pkg/sunholo/sessions/file (Session, changesAt, pickTurn, rewindNews, stepsBy, turnRows)
 import pkg/sunholo/sessions/store as Store (add, folder, keepStep, latest, rewind, turn, turns, useModel)
 import pkg/sunholo/questions/ask as Ask (Question, shown, take, tool, waiting)
 import pkg/sunholo/todo/list as Todo (current, take, tool)
-import pkg/sunholo/mcp_servers/config (Server)
+import pkg/sunholo/mcp_servers/config (Server, ailang)
 import pkg/sunholo/mcp_servers/offer as Offer (Found)
 import pkg/sunholo/mcp_servers/pool as Mcp (read)
 import pkg/sunholo/mcp_servers/signin (signIn, signOut)
+import pkg/sunholo/permissions/place (real)
+import pkg/sunholo/permissions/rule (Deed, Free, Changes, Runs, ofServer)
+import pkg/sunholo/permissions/terminal (Asker, Parent, asker, heard, refused)
 import pkg/sunholo/skills/file as Skills (Skill, catalog)
 import pkg/sunholo/skills/folder as SkillFolder (asked, find)
 import pkg/sunholo/subagents/pool (runAll)
 import pkg/sunholo/web_pages/web as Web (Search)
+import pkg/sunholo/worker_rpc/env (InheritAll)
 import pkg/sunholo/subagents/task as Helpers (Rules, brief, parse, report, tool as helperTool)
 import pkg/sunholo/terminal_ui/markdown (settled, whole, standard)
 import pkg/sunholo/terminal_ui/rows (paint, plain, dim, firstRows)
@@ -52,21 +61,19 @@ import pkg/sunholo/undo/journal (Report, news as undoNews, rows as undoRows)
 import pkg/sunholo/undo/store as Undo (Place, backTo, copyTo, depth, saving, undo, redo)
 
 -- `log` is the whole conversation. What the model is sent is worked out from it. `limit` is in tokens.
-type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found], search: Option[Search] }
+type Setup = { url: string, key: string, model: string, effort: string, limit: int, command: string, session: string, host: Host, undo: Place, skills: [Skill], asks: bool, mcp: Mcp.Place, servers: [Server], found: [Found], search: Option[Search], asker: Asker }
 type Chat = { log: [Entry], native: [Native], saved: int, exts: [Extension] }
 
 pure func say(c: Chat, e: Entry) -> Chat = { c | log: c.log ++ [e] }
 
 -- ---- Saving: everything is in the session file before the next step ----
 
-func save(s: Setup, c: Chat) -> Chat ! {IO, FS} = if s.session == "" then c else {
+func save(s: Setup, c: Chat) -> Chat ! {IO, FS, Clock} = if s.session == "" then c else {
   forEachE(\e. match add(s.session, e) { Ok(_) => (), Err(why) => println("could not save this conversation: ${why}") }, drop(c.saved, c.log))
   { c | saved: listLength(c.log) }
 }
 
-pure func maker(model: string) -> string = if isClaude(model) then "claude" else "openai"
-
-func keep(s: Setup, step: Native) -> () ! {FS} = if s.session == "" then () else { let _ = keepStep(s.session, { by: maker(s.model), step: step }); () }
+func keep(s: Setup, step: Native) -> () ! {FS, Clock} = if s.session == "" then () else { let _ = keepStep(s.session, { by: maker(s.model), step: step }); () }
 
 func sessions() -> string ! {Env} = folder("${getEnvOr("HOME", ".")}/.harness/sessions", getEnvOr("PWD", ""))
 
@@ -92,23 +99,39 @@ pure func fresh(s: Setup) -> Chat = { log: [Said(message("system", "You are a co
 -- What the model is offered. To add one of your own, put its schema here and what it does in `use`.
 export pure func tools() -> [ToolSchema] ! {}
 ensures { listLength(result) > 0 }
-= schemas("text")
+= Documents.offered(schemas("text"))
 
-func use(s: Setup, c: ToolCall, log: [Entry]) -> string ! {IO, FS, Process} = match c.name {
+func use(s: Setup, c: ToolCall, log: [Entry]) -> string ! {IO, FS, Env, Process} = match c.name {
   "recall" => recall(log, c.arguments),
   "skill" => SkillFolder.open(s.skills, c.arguments),
   "todo" => Todo.take(c.arguments),
   "ask" => Ask.take(c.arguments),
   _ => {
     let action = decodeAction(c.name, c.arguments)
-    let done = saving(s.undo, fileOf(action), \_. run(action, { edit: "text", seen: "", hidden: hidden() }, noCheck))
+    let done = saving(s.undo, fileOf(action), \_. act(s, action))
     if done.problem == "" then () else println(done.problem)
     done.result
   }
 }
 
--- The keys that commands, extensions and MCP servers don't get to see.
-pure func hidden() -> [string] = modelKeys() ++ Web.keyNames()
+-- PDFs, Office files, e-books and pictures of text are read as Markdown, and Office files are made from it. HARNESS_OCR chooses what reads
+-- pictures: small, docling or off.
+func act(s: Setup, a: Action) -> string ! {FS, Env, Process} {
+  let document = match a {
+    Read(path, from, _) => match ocrNamed(getEnvOr("HARNESS_OCR", "")) {
+      Ok(ocr) => Documents.answer({ ocr: ocr, keep: if s.session == "" then "" else "${s.session}.documents" }, path, from),
+      Err(e) => Some("error: HARNESS_OCR is wrong: ${e}")
+    },
+    Write(path, text) => Documents.written(path, text),
+    Edit(path, old, new) => Documents.edited(path, old, new),
+    _ => Documents.refusal(fileOf(a))
+  }
+  match document { Some(said) => said, None => run(a, { edit: "text", seen: "", keep: s.host.keep }, noCheck) }
+}
+
+-- The environment variables that commands, extensions and MCP servers get besides the base ones. The person adds
+-- more by name in HARNESS_KEEP. They don't get the others, so they get no keys.
+pure func kept(more: string) -> [string] = buildNames() ++ filter(\n. n != "", split(join(" ", split(more, ",")), " "))
 
 -- The file a call changes, so that /undo can put it back. What a command changes is not known.
 pure func fileOf(a: Action) -> string = match a { Write(p, _) => p, Edit(p, _, _) => p, EditLines(p, _, _) => p, _ => "" }
@@ -125,7 +148,13 @@ func renew(s: Setup, chat: Chat) -> (Chat, [string]) ! {IO, FS, Process} {
 
 func perform(s: Setup, chat: Chat, c: ToolCall) -> string ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match findTool(chat.exts, c.name) {
   Some(t) => match call(s.host, t, c.arguments, 120000) { Ok(out) => out, Err(e) => "error: ${e}" },
-  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.call(s.mcp, s.found, 12, c.name, c.arguments) { Some(out) => out, None => match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) } }
+  None => if c.name == "task" && s.command != "" then help(s, c.arguments) else match Mcp.callWithCards(s.mcp, s.found, 12, c.name, c.arguments) { Some(a) => showCards(a), None => match Web.call(s.search, c.name, c.arguments) { Some(out) => out, None => use(s, c, chat.log) } }
+}
+
+-- Draws the cards a tool sent, and gives what the model is told.
+func showCards(a: Mcp.ToolAnswer) -> string ! {IO, Process} {
+  forEachE(\c. forEachE(println, whole(standard(), c.text, columns())), a.cards)
+  if listLength(a.cards) == 0 then a.text else "${a.text}\n(The person has seen this as a card.)"
 }
 
 -- ---- Helpers: parts of a job, each done by another run of this program ----
@@ -135,10 +164,11 @@ pure func rules() -> Rules = { most: 4, models: [] }
 pure func marker() -> string = "--- answer ---"
 
 -- What a helper prints before the marker is for a person, so only the rest goes back to the model.
+-- A helper is this same program, so it gets the whole environment, with the model key. What it runs gets as little as here.
 func help(s: Setup, arguments: string) -> string ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} = match parse(arguments, rules()) {
   Err(e) => "error: ${e}",
   Ok(ts) => {
-    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--undo", s.undo.dir, "--helper", brief(t)] }, ts), 4, \name line. if line == marker() then println(dim("  ${plain(name)} is done")) else ())
+    let done = runAll(map(\t. { name: t.name, command: s.command, arguments: ["-m", s.model, "--undo", s.undo.dir] ++ (if s.asker.asking then ["--asks", s.asker.dir] else ["--no-ask"]) ++ ["--helper", brief(t)], env: InheritAll }, ts), 4, \name line. if heard(s.asker, name, line) then () else if line == marker() then println(dim("  ${plain(name)} is done")) else ())
     report(map(\e. { name: e.name, failed: e.code != 0, answer: join("\n", drop(1, dropWhile(\l. l != marker(), e.lines))) }, done))
   }
 }
@@ -155,11 +185,23 @@ func show1(t: string) -> () ! {IO, SharedMem} {
   forEachE(println, drop(listLength(settled(standard(), before, columns())), settled(standard(), now, columns())))
 }
 
+-- ---- Permissions: what the person is asked about ----
+
+-- What a call does. Tools the model wrote itself are held to the effects they declare, and a helper asks for itself.
+func deed(s: Setup, exts: [Extension], c: ToolCall) -> Deed ! {Process} = match findTool(exts, c.name) {
+  Some(_) => Free,
+  None => if startsWith(c.name, "mcp__") then ofServer(c.name, c.arguments) else match decodeAction(c.name, c.arguments) {
+    Bash(command, _) => Runs(command),
+    a => match fileOf(a) { "" => Free, f => Changes(real(s.asker.cwd, f)) }
+  }
+}
+
 func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net} {
   println("${paint("36", "*")} ${c.name} ${dim(plain(substring(c.arguments, 0, if length(c.arguments) < 70 then length(c.arguments) else 70)))}")
   let chat = save(s, chat0)
-  let no = refusal(s.host, chat.exts, c.name, c.arguments)
-  let out = if no != "" then "error: ${no}" else rewrite(s.host, chat.exts, c.name, c.arguments, perform(s, chat, c))
+  let hook = refusal(s.host, chat.exts, c.name, c.arguments)
+  let no = if hook != "" then "error: ${hook}" else refused(s.asker, deed(s, chat.exts, c), change(decodeAction(c.name, c.arguments)))
+  let out = if no != "" then no else rewrite(s.host, chat.exts, c.name, c.arguments, perform(s, chat, c))
   forEachE(\r. println(dim("  ${r}")), firstRows(trim(out), 1, 4, columns() - 2))
   let (chat2, news) = renew(s, chat)
   say(chat2, Said(toolResult(c.id, join("\n", clip(out, 20000) :: news))))
@@ -167,19 +209,27 @@ func called(s: Setup, chat0: Chat, c: ToolCall) -> Chat ! {IO, FS, Env, Process,
 
 -- ---- The model ----
 
-pure func isClaude(model: string) -> bool = startsWith(model, "claude-")
+pure func maker(model: string) -> string = if startsWith(model, "claude-") then "claude" else if startsWith(model, "gemini-") then "gemini" else if Vertex.onVertex(model) then "vertex" else "openai"
 
 -- The models with a short name. The person adds their own, and says how to fetch a key, in ~/.harness/models.
 pure func models(home: string) -> Harness = {
-  dir: "${home}/.harness", builtIn: [entry("haiku", "claude-haiku-5-5"), entry("luna", "gpt-6-luna")],
-  keyOf: \m. if isClaude(m) then "ANTHROPIC_API_KEY" else "OPENAI_API_KEY"
+  dir: "${home}/.harness", builtIn: [entry("haiku", "claude-haiku-5-5"), entry("luna", "gpt-6-luna"), entry("flash-lite", "gemini-3.5-flash-lite")],
+  keyOf: \m. match maker(m) { "claude" => "ANTHROPIC_API_KEY", "gemini" => "GEMINI_API_KEY", "vertex" => "", _ => "OPENAI_API_KEY" }
 }
 
 -- To use another provider, add its call here.
-func think(s: Setup, messages: [Message], native: [Native], offered: [ToolSchema]) -> Result[Finished, Trouble] ! {IO, Stream, SharedMem} {
+func think(s: Setup, messages: [Message], native: [Native], offered: [ToolSchema]) -> Result[Finished, Trouble] ! {IO, FS, Env, Net, Stream, SharedMem} {
   let to = { url: s.url, key: s.key }
-  if isClaude(s.model) then Claude.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, \p. match p { ClaudeText(t) => show1(t), _ => () })
-  else OpenAI.ask(to, { model: s.model, effort: s.effort, cacheKey: "harness-starter", messages: messages, native: native, tools: offered }, \p. match p { OpenAIText(t) => show1(t), _ => () })
+  let hearGemini = \p. match p { GeminiText(t) => show1(t), _ => () }
+  match maker(s.model) {
+    "claude" => Claude.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, \p. match p { ClaudeText(t) => show1(t), _ => () }),
+    "gemini" => Gemini.ask(to, { model: s.model, effort: s.effort, messages: messages, native: native, tools: offered }, hearGemini),
+    "vertex" => match Vertex.open(s.url) {
+      Err(why) => Err({ why: why, retryable: false }),
+      Ok(signedIn) => Gemini.ask(signedIn, { model: Vertex.nameOf(s.model), effort: s.effort, messages: messages, native: native, tools: offered }, hearGemini)
+    },
+    _ => OpenAI.ask(to, { model: s.model, effort: s.effort, cacheKey: "harness-starter", messages: messages, native: native, tools: offered }, \p. match p { OpenAIText(t) => show1(t), _ => () })
+  }
 }
 
 -- ---- The loop ----
@@ -253,7 +303,7 @@ func respond(s: Setup, chat: Chat, line: string) -> Chat ! {IO, FS, Env, Process
 }
 
 -- The model is told too, or it would believe its changes still stand.
-func turnedBack(s: Setup, chat: Chat, r: Result[Report, string]) -> Chat ! {IO, FS} = match r {
+func turnedBack(s: Setup, chat: Chat, r: Result[Report, string]) -> Chat ! {IO, FS, Clock} = match r {
   Err(e) => {
     println(e)
     chat
@@ -319,12 +369,15 @@ func talk(s: Setup, chat: Chat) -> () ! {IO, FS, Env, Process, Stream, SharedMem
   }
 }
 
-type Options = { said: string, undo: string, resume: bool, helper: bool, list: bool, words: [string] }
+type Options = { said: string, undo: string, ask: bool, asks: string, resume: bool, helper: bool, list: bool, words: [string] }
 
 pure func options(words: [string], o: Options) -> Options = match words {
   "-m" :: m :: rest => options(rest, { o | said: m }),
   "--resume" :: rest => options(rest, { o | resume: true }),
   "--undo" :: dir :: rest => options(rest, { o | undo: dir }),
+  "--no-ask" :: rest => options(rest, { o | ask: false }),
+  -- For a helper: where its questions are answered.
+  "--asks" :: dir :: rest => options(rest, { o | asks: dir }),
   "--helper" :: rest => { o | helper: true, words: rest },
   "--models" :: _ => { o | list: true },
   _ => { o | words: words }
@@ -341,14 +394,20 @@ func choose(h: Harness, said: string, old: Option[Session]) -> Result[Choice, st
   None => usual(h)
 }
 
-func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} = match keyFor(h, c.model) {
+func setup(h: Harness, c: Choice, a: Asker) -> Result[Setup, string] ! {FS, Env, Process} = match keyFor(h, c.model) {
   Err(e) => Err(e),
   -- Which service searches the web, or "off". Without it, the first one that has a key.
   Ok(key) => match Web.open(getEnvOr("WEB_SEARCH", "")) { Err(e) => Err(e), Ok(search) => if stringToInt(getEnvOr("HARNESS_CONTEXT", "1")) == None || startsWith(getEnvOr("HARNESS_CONTEXT", "1"), "-") then Err("HARNESS_CONTEXT must be a number of tokens") else Ok({
-    url: if isClaude(c.model) then "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1" else getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    url: match maker(c.model) {
+      "claude" => "${getEnvOr("ANTHROPIC_BASE_URL", "https://api.anthropic.com")}/v1",
+      "gemini" => "${getEnvOr("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")}/v1beta",
+      "vertex" => getEnvOr("GOOGLE_VERTEX_BASE_URL", ""),
+      _ => getEnvOr("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    },
     key: key, model: c.model, effort: c.effort, limit: getOrElse(stringToInt(getEnvOr("HARNESS_CONTEXT", "")), 200000), command: getEnvOr("HARNESS_COMMAND", "harness-starter"), session: "", asks: false,
-    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), hidden: hidden(), client: "harness-starter", page: "" }, servers: [], found: [], search: search,
-    host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", hidden: hidden(), hooks: [onCall(), onResult()] },
+    mcp: { dir: "${h.dir}/mcp", id: show(getPid()), keep: kept(getEnvOr("HARNESS_KEEP", "")), client: "harness-starter", page: "", apps: false }, servers: [], found: [], search: search,
+    asker: a,
+    host: { ailang: "ailang", files: [], dir: "${h.dir}/extensions", scratch: "${h.dir}/run-${show(getPid())}", keep: kept(getEnvOr("HARNESS_KEEP", "")), hooks: [onCall(), onResult()] },
     undo: { dir: "", cwd: getEnvOr("PWD", ""), by: show(getPid()) },
     -- Your own first, so a project can't put another in place of one of them.
     skills: SkillFolder.find(["${h.dir}/skills", "${getEnvOr("HOME", ".")}/.agents/skills", "${getEnvOr("HOME", ".")}/.claude/skills", ".agents/skills", ".claude/skills"])
@@ -357,18 +416,23 @@ func setup(h: Harness, c: Choice) -> Result[Setup, string] ! {FS, Env, Process} 
 
 export func main() -> () ! {IO, FS, Env, Process, Stream, SharedMem, Clock, Net, Rand} {
   let h = models(getEnvOr("HOME", "."))
-  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), undo: "", resume: false, helper: false, list: false, words: [] })
+  let o = options(getArgs(), { said: getEnvOr("HARNESS_MODEL", ""), undo: "", ask: true, asks: "", resume: false, helper: false, list: false, words: [] })
+  let (permits, unread) = asker(getEnvOr("HOME", "."), h.dir, getEnvOr("PWD", ""), o.ask)
   if o.list then forEachE(println, rows(available(h), "")) else match previous(o.resume) {
     Err(e) => stop(e),
     Ok(old) => match choose(h, o.said, old) {
       Err(e) => stop(e),
-      Ok(c) => match setup(h, c) { Err(e) => stop(e), Ok(s) => {
+      Ok(c) => match setup(h, c, permits) { Err(e) => stop(e), Ok(s) => {
         -- A project's own .mcp.json could start any program, so only yours is read.
         let (servers, wrong) = Mcp.read(["${h.dir}/mcp.json"])
         let (found, bad) = Mcp.find(s.mcp, servers)
+        -- AILANG's documentation, unless that file has its own `ailang`. Without a network it is left out without a word.
+        let more = Mcp.extra(["${h.dir}/mcp.json"], [ailang()])
+        let (docs, _) = Mcp.find(s.mcp, more)
         forEachE(\w. println(plain(w)), wrong ++ bad)
-        begin({ s | servers: servers, found: found }, o, old, c)
-        Mcp.stop(s.mcp, servers)
+        if o.helper then () else forEachE(\w. println(plain(w)), unread)
+        begin({ s | servers: servers ++ more, found: found ++ docs }, o, old, c)
+        Mcp.stop(s.mcp, servers ++ more)
       } }
     }
   }
@@ -378,11 +442,11 @@ func begin(s0: Setup, o: Options, old: Option[Session], c: Choice) -> () ! {IO, 
   let asked = join(" ", o.words)
   if o.helper then {
     let (chat, _) = renew(s0, fresh(s0))
-    println("${marker()}\n${lastWords(answer({ s0 | command: "", undo: { s0.undo | dir: o.undo } }, say(chat, Said(message("user", asked))), 50))}")
+    println("${marker()}\n${lastWords(answer({ s0 | command: "", undo: { s0.undo | dir: o.undo }, asker: { s0.asker | dir: o.asks, who: Parent } }, say(chat, Said(message("user", asked))), 50))}")
   } else match open(s0, old, c) {
     Err(e) => stop(e),
     Ok((chat0, path)) => {
-      let s = { s0 | session: path, undo: { s0.undo | dir: "${path}.undo" } }
+      let s = { s0 | session: path, undo: { s0.undo | dir: "${path}.undo" }, asker: { s0.asker | dir: "${path}.asks" } }
       let (chat, _) = renew(s, chat0)
       if o.words == [] then { showQuestions(unanswered(chat)); talk({ s | asks: true }, chat) } else { let _ = respond(s, chat, asked); () }
     }

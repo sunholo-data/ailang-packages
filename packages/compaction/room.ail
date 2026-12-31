@@ -47,10 +47,11 @@ pure func dropped(p: Part, upTo: int) -> bool = mayDrop(p.at, upTo, p.person, p.
 export type Item = { n: int, tool: string, arguments: string, size: int, lines: int, at: int } deriving (Eq)
 
 -- `asked` is 0, or 1 once the model was asked for `kind` (notes or handoff), plus 1 for each reply
--- since, and `reply` is the first. `tries` counts requests for a handoff since the last cut. `cut`
+-- since, `reply` is the first, and `worked` says whether that one called tools. `tries` counts requests for a handoff since the last cut, and `noteTries` those
+-- for notes since something was last left out. `cut`
 -- is the last message dropped, and `summary` the last one written. `parts` is newest first. `fresh` are
 -- the results the model has not seen yet.
-type Room = { tokens: int, items: [Item], fresh: [Item], asked: int, kind: Kind, reply: string, tries: int, cut: int, summary: string, parts: [Part] }
+type Room = { tokens: int, items: [Item], fresh: [Item], asked: int, kind: Kind, reply: string, worked: bool, tries: int, noteTries: int, cut: int, summary: string, parts: [Part] }
 
 type Scan = { n: int, at: int, known: int, counted: bool, calls: [ToolCall], room: Room }
 
@@ -61,7 +62,7 @@ pure func messageRow(s0: Scan, m: Message) -> Scan {
   let s = { s0 | at: at }
   match m.role {
     -- Seeing a reply means the model has read everything before it. The provider has counted the reply.
-    "assistant" => { s | known: s.n, calls: m.tool_calls, room: { r | asked: if r.asked == 0 then 0 else r.asked + 1, reply: if r.asked == 1 then m.content else r.reply, tokens: if s.counted then r.tokens else r.tokens + part.size / 3 } },
+    "assistant" => { s | known: s.n, calls: m.tool_calls, room: { r | asked: if r.asked == 0 then 0 else r.asked + 1, reply: if r.asked == 1 then m.content else r.reply, worked: if r.asked == 1 then listLength(m.tool_calls) > 0 else r.worked, tokens: if s.counted then r.tokens else r.tokens + part.size / 3 } },
     "tool" => {
       let (tool, arguments) = match find(\c. c.id == m.tool_call_id, s.calls) { Some(c) => (c.name, c.arguments), None => ("tool", "") }
       let item = { n: s.n + 1, tool: tool, arguments: arguments, size: part.size, lines: countLines(m.content), at: at }
@@ -71,14 +72,14 @@ pure func messageRow(s0: Scan, m: Message) -> Scan {
   }
 }
 
-pure func askRow(s: Scan, kind: Kind) -> Scan = { s | room: { s.room | asked: 1, kind: kind, reply: "", tries: if kind == Handoff then s.room.tries + 1 else s.room.tries } }
+pure func askRow(s: Scan, kind: Kind) -> Scan = { s | room: { s.room | asked: 1, kind: kind, reply: "", worked: false, tries: if kind == Handoff then s.room.tries + 1 else s.room.tries, noteTries: if kind == Notes then s.room.noteTries + 1 else s.room.noteTries } }
 
 pure func trimRow(s: Scan, notes: [{ n: int, note: string }]) -> Scan {
   let r = s.room
   let (items, out) = resize(r.items, reverse(notes), [], [])
   -- What the model has not seen was added at a third of its size, not a quarter.
   let saved = foldl(\n o. n + (o.was - o.now) / (if o.n > s.known then 3 else 4), 0, out)
-  { s | room: { r | asked: stillAsked(r.asked), items: items, parts: shrink(r.parts, out, []), tokens: r.tokens - saved } }
+  { s | room: { r | asked: stillAsked(r.asked), noteTries: stillAsked(r.asked), items: items, parts: shrink(r.parts, out, []), tokens: r.tokens - saved } }
 }
 
 type Resized = { n: int, at: int, was: int, now: int }
@@ -103,7 +104,7 @@ pure func stillAsked(asked: int) -> int = if asked == 1 then 1 else 0
 
 pure func cutRow(s: Scan, upTo: int, summary: string) -> Scan {
   let r = s.room
-  { s | room: { r | asked: stillAsked(r.asked), tries: stillAsked(r.asked), cut: upTo, summary: summary, items: filter(\i. i.at > upTo, r.items), parts: filter(\p. not dropped(p, upTo), r.parts), tokens: r.tokens - droppable(r, upTo) / 4 } }
+  { s | room: { r | asked: stillAsked(r.asked), tries: stillAsked(r.asked), noteTries: 0, cut: upTo, summary: summary, items: filter(\i. i.at > upTo, r.items), parts: filter(\p. not dropped(p, upTo), r.parts), tokens: r.tokens - droppable(r, upTo) / 4 } }
 }
 
 pure func countLines(t: string) -> int = foldl(\n _. n + 1, 0, split(t, "\n"))
@@ -122,7 +123,7 @@ pure func sizes(items: [Item]) -> int = foldl(\n i. n + i.size - length(noteFor(
 pure func noteFor(i: Item) -> string = if i.tool == "recall" then "[Left out again: recall ${clip(i.arguments, 40)}. Call it once more only for a fact your notes lack.]" else "[Left out to save room: ${i.tool} ${clip(i.arguments, 160)}, ${show(i.lines)} lines. The recall tool with n ${show(i.n)} returns them for a while, if your notes lack something.]"
 
 pure func survey(log: [Entry]) -> Room {
-  let empty = { tokens: 0, items: [], fresh: [], asked: 0, kind: Notes, reply: "", tries: 0, cut: 0, summary: "", parts: [] }
+  let empty = { tokens: 0, items: [], fresh: [], asked: 0, kind: Notes, reply: "", worked: false, tries: 0, noteTries: 0, cut: 0, summary: "", parts: [] }
   let r = foldl(scanEntry, { n: 0, at: 0, known: 0, counted: false, calls: [], room: empty }, log)
   finish(r.room, r.known)
 }
@@ -319,10 +320,14 @@ func fromOlder[e](log: [Entry], r: Room, limit: int, why: Why, pick: Choice -> O
   }
   else if target < 0 || r.asked == 1 then none([])
   else if r.asked > 1 && r.kind == Handoff then (
-    if length(trim(r.reply)) >= 100 then cutOff(r, upTo, noteAfterReply(), r.reply, [])
+    if wrote(r.reply) then cutOff(r, upTo, noteAfterReply(), r.reply, [])
     else if r.tries == 2 then leaveOut(r, target, limit, false, pick)
     else askFor(Handoff, request(), ["the model wrote no summary; asked once more"])
   )
+  -- Many models go on with the task and write nothing. What they read would then be gone, and they would read it all again.
+  -- A short reply without tool calls is most likely the end of the job, so that is not asked again.
+  else if r.asked > 1 && not wrote(r.reply) && r.worked && r.noteTries < 2 then askFor(Notes, askOnlyForNotes(), ["the model wrote no notes; asked once more"])
+  else if r.asked > 1 && not wrote(r.reply) && r.noteTries > 1 && r.tries < 2 && worthIt(droppable(r, upTo) / 4, limit, false) then handOff(log, r, target, upTo, false, summarise)
   else if r.asked > 1 then leaveOut(r, target, limit, false, pick)
   else {
     let canSave = sizes(r.items) / 4
@@ -333,6 +338,11 @@ func fromOlder[e](log: [Entry], r: Room, limit: int, why: Why, pick: Choice -> O
 }
 
 pure func askForNotes() -> string = "This conversation is getting long. After your next reply, old tool results will be left out of it. In that reply, first write down every fact from them that the task still needs, exactly as it is: names, numbers, paths, decisions, what failed and why. Then go on with the task in the same reply. Your notes stay, and you can trust them later without checking."
+
+-- Whether a reply can be the notes or the summary that was asked for.
+pure func wrote(reply: string) -> bool tests [("", false), ("  Let me check the memo.  ", false), (repeat("fact ", 30), true)] { length(trim(reply)) >= 100 }
+
+pure func askOnlyForNotes() -> string = "Your last reply had no notes in it. Old tool results are about to be left out of this conversation, and what you don't write down now you would have to read again. Reply with the notes only, as text, and call no tools: every fact from the results that the task still needs, exactly as it is (names, numbers, paths, decisions, what failed and why), which files you have read and what is in them, and what to do next."
 
 pure func request() -> string = "This conversation is getting too long. After your next reply, your earlier replies and tool results will be left out of it, and only that reply will stand in for them. The person's own messages stay. Write a handoff for yourself, and call no tools. Give exact facts, not descriptions of them:\n1. Goal, and what the person asked for or ruled out.\n2. Done: files changed, with paths, and how each change was checked.\n3. State now: what works, what fails with its exact error, what is half finished.\n4. Decisions, with their reasons, and what was tried and did not work.\n5. Names, numbers, paths and commands still needed.\n6. Next steps, in order.\nDon't mention this request or the handoff itself."
 
@@ -388,11 +398,11 @@ pure func nth(ms: [Message], n: int) -> Option[string] = match ms {
 export pure func tooLong(why: string) -> bool ! {}
 ensures { not result || why != "" }
 tests [
-  ("ContextLength: x", true), ("ProtocolError: prompt is too long: 210000 tokens > 200000 maximum", true),
+  ("ContextLength: x", true), ("gemini: HTTP 400: The input token count (1100000) exceeds the maximum number of tokens allowed (1048576).", true), ("ProtocolError: prompt is too long: 210000 tokens > 200000 maximum", true),
   ("Your input exceeds the context window of this model", true), ("Internal: overloaded", false)
 ] {
   let w = toLower(why)
-  any(\s. contains(w, s), ["contextlength", "context length", "context_length", "context window", "prompt is too long", "maximum context", "too many tokens"])
+  any(\s. contains(w, s), ["contextlength", "context length", "context_length", "context window", "prompt is too long", "maximum context", "too many tokens", "maximum number of tokens"])
 }
 
 pure func clip(s: string, max: int) -> string ! {}

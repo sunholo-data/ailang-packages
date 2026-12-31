@@ -1,0 +1,136 @@
+module sunholo/gemini_messages/wire_test
+import std/ai (Message, ToolSchema)
+import std/json (Json, decode, encode, getArray, getObject, getString, jo, ja, kv, js)
+import std/list (map, range, length)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (contains, startsWith)
+import ./client (Server, signIn)
+import ./vertex (address)
+import ./wire (Native, Finished, Trouble, Text, ToolNamed, ToolArguments, request, finished, pieceOf)
+
+pure func said(role: string, content: string) -> Message = { role: role, content: content, tool_calls: [], tool_call_id: "", media: [] }
+
+pure func result(id: string) -> Message = { said("tool", "text") | tool_call_id: id }
+
+pure func step(arguments: string) -> [Message] = [said("system", "Be brief."), said("user", "hi"), { said("assistant", "") | tool_calls: [{ id: "c1", name: "read", arguments: arguments }, { id: "c2", name: "bash", arguments: "{}" }] }, result("c1"), result("c2"), said("user", "and?")]
+
+pure func parsed(s: string) -> Json = match decode(s) { Ok(j) => j, Err(_) => jo([]) }
+
+pure func inputs(body: string, key: string) -> [string] = map(\i. getOrElse(getString(i, key), "?"), getOrElse(getArray(parsed(body), "input"), []))
+
+pure func one() -> [ToolSchema] = [{ name: "read", description: "Reads", parameters: "{\"type\":\"object\",\"properties\":{}}" }]
+
+test "a conversation becomes steps, with the tool's name beside each answer" {
+  let body = request("m", "low", step("{}"), [], [], true)
+  inputs(body, "type") == ["user_input", "function_call", "function_call", "function_result", "function_result", "user_input"]
+    && inputs(body, "name") == ["?", "read", "bash", "read", "bash", "?"] && inputs(body, "call_id") == ["?", "?", "?", "c1", "c2", "?"]
+    && contains(body, "\"system_instruction\":\"Be brief.\"") && contains(body, "\"thinking_level\":\"low\"")
+}
+
+test "a step goes back as Gemini wrote it when it was kept" {
+  let kept = [{ call: "c1", items: [jo([kv("type", js("thought")), kv("signature", js("s"))]), jo([kv("type", js("function_call"))])] }]
+  let body = request("m", "", step("{}"), kept, [], true)
+  inputs(body, "type") == ["user_input", "thought", "function_call", "function_result", "function_result", "user_input"] && inputs(body, "signature") == ["?", "s", "?", "?", "?", "?"]
+}
+
+test "nothing is stored at Google, and what it could refuse is not sent" {
+  let body = request("m", "", step("{\"path\": \"a") ++ [said("assistant", " \n")], [], [], true)
+  length(inputs(body, "type")) == 6 && contains(body, "\"store\":false") && contains(body, "INVALID_JSON")
+    && not contains(body, "\"tools\"") && not contains(body, "generation_config") && not contains(request("m", "", [said("user", "x")], [], [], true), "system_instruction")
+}
+
+test "arguments are asked for as they are written only where Google can" {
+  contains(request("m", "", [], [], one(), true), "\"stream_function_call_arguments\":true") && not contains(request("m", "", [], [], one(), false), "generation_config")
+}
+
+pure func event(name: string, fields: [{ key: string, value: Json }]) -> string = encode(jo([kv("event_type", js(name))] ++ fields))
+
+pure func opened(fields: [{ key: string, value: Json }]) -> string = event("step.start", [kv("step", jo(fields))])
+
+pure func delta(kind: string, key: string, value: Json) -> string = event("step.delta", [kv("delta", jo([kv("type", js(kind)), kv(key, value)]))])
+
+pure func call() -> string = opened([kv("type", js("function_call")), kv("id", js("t1")), kv("name", js("read")), kv("signature", js("own")), kv("later", js("new")), kv("arguments", jo([]))])
+
+pure func ended(status: string) -> string = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"${status}\",\"usage\":{\"total_input_tokens\":9,\"total_cached_tokens\":4,\"total_output_tokens\":2,\"total_thought_tokens\":5}}}"
+
+pure func reply(status: string) -> Result[Finished, Trouble] = finished([event("interaction.created", []), opened([kv("type", js("thought"))]), delta("thought_signature", "signature", js("sig")), event("step.stop", []),
+  opened([kv("type", js("model_output"))]), delta("text", "text", js("Hel")), delta("text", "text", js("lo")), delta("new_kind", "text", js("no")), event("new.event", []),
+  call(), delta("arguments_delta", "arguments", js("{\"path\":")), delta("arguments_delta", "arguments", js("\"a\"}")), ended(status)])
+
+test "a reply is put back together, with reasoning and cached input counted apart" {
+  match reply("requires_action") {
+    Ok(f) => f.content == "Hello" && f.finish == "tool_calls" && map(\c. "${c.id} ${c.name} ${c.arguments}", f.calls) == ["t1 read {\"path\":\"a\"}"]
+      && f.tokensIn == 9 && f.cached == 4 && f.thinking == 5 && f.tokensOut == 2,
+    Err(_) => false
+  }
+}
+
+test "every step goes back signed, in order, with its arguments as an object" {
+  match reply("requires_action") {
+    Ok(f) => map(\i. getOrElse(getString(i, "type"), ""), f.native) == ["thought", "model_output", "function_call"]
+      && map(\i. getOrElse(getString(i, "signature"), ""), f.native) == ["sig", "", "own"]
+      && map(\i. getOrElse(getString(i, "later"), ""), f.native) == ["", "", "new"]
+      && map(\i. match getObject(i, "arguments") { Some(o) => getOrElse(getString(o, "path"), ""), None => "" }, f.native) == ["", "", "a"],
+    Err(_) => false
+  }
+}
+
+test "a summary of the reasoning goes back whole, and steps this package does not know are kept" {
+  let part = \s. jo([kv("type", js("text")), kv("text", js(s))])
+  let search = [kv("type", js("google_search_call")), kv("id", js("g"))]
+  match finished([opened([kv("type", js("thought")), kv("signature", js("")), kv("summary", ja([part("a")]))]), delta("thought_summary", "content", part("b")), delta("thought_signature", "signature", js("s")), opened(search), ended("completed")]) {
+    Ok(f) => f.native == [jo([kv("type", js("thought")), kv("signature", js("s")), kv("summary", ja([part("a"), part("b")]))]), jo(search)],
+    Err(_) => false
+  }
+}
+
+test "text and arguments that come with the start of a step are not lost" {
+  match finished([opened([kv("type", js("model_output")), kv("content", ja([jo([kv("type", js("text")), kv("text", js("He"))])]))]), delta("text", "text", js("y")),
+    opened([kv("type", js("function_call")), kv("id", js("t")), kv("name", js("read")), kv("arguments", jo([kv("path", js("b"))]))]), ended("requires_action")]) {
+    Ok(f) => f.content == "Hey" && map(\c. c.arguments, f.calls) == ["{\"path\":\"b\"}"],
+    Err(_) => false
+  }
+}
+
+test "calls in a reply that was cut off are not handed over" {
+  match reply("incomplete") { Ok(f) => f.finish == "length" && length(f.calls) == 0 && f.content == "Hello", Err(_) => false }
+}
+
+pure func failure(r: Result[Finished, Trouble]) -> Trouble = match r { Ok(_) => { why: "none", retryable: false }, Err(t) => t }
+
+pure func broke(code: string, why: string) -> Trouble = failure(finished([call(), event("error", [kv("error", jo([kv("code", js(code)), kv("message", js(why))]))])]))
+
+test "a block, a bad call, an unknown ending and a break each say why" {
+  broke("safety", "Blocked.") == { why: "gemini: Blocked.", retryable: false } && broke("malformed_function_call", "Bad call.").retryable
+    && broke("spii", "") == { why: "gemini: error spii", retryable: false }
+    && not failure(reply("budget_exceeded")).retryable && contains(failure(reply("budget_exceeded")).why, "budget_exceeded")
+    && failure(reply("failed")).retryable && failure(finished([call()])) == { why: "gemini: the reply stopped early", retryable: true }
+    && startsWith(failure(finished(["{"])).why, "gemini: unreadable event")
+}
+
+test "a reply of 30,000 pieces is no trouble" {
+  match finished([opened([kv("type", js("model_output"))])] ++ map(\_. delta("text", "text", js("ab")), range(0, 30000)) ++ [ended("completed")]) { Ok(f) => startsWith(f.content, "abab") && f.finish == "stop", Err(_) => false }
+}
+
+pure func piece(s: string) -> string = match decode(s) { Ok(j) => show(pieceOf(j)), Err(e) => e }
+
+test "pieces say which tool call they belong to" {
+  piece(delta("text", "text", js("a"))) == show(Some(Text("a")))
+    && piece("{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"b\"}}") == show(Some(ToolArguments(2, "b")))
+    && piece("{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"name\":\"read\"}}") == show(Some(ToolNamed(2, "read")))
+    && piece("{\"event_type\":\"step.start\",\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}]}}") == show(Some(Text("a")))
+    && piece(opened([kv("type", js("model_output"))])) == "None" && piece(delta("thought_signature", "signature", js("s"))) == "None" && piece(event("step.stop", [])) == "None"
+}
+
+pure func header(to: Server) -> string = { let h = signIn(to); "${h.name}: ${h.value}" }
+
+test "Google Cloud has its own address, and a sign-in instead of a key" {
+  address("", "p", "global") == Ok("https://aiplatform.googleapis.com/v1/projects/p/locations/global")
+    && address("", "p", "eu") == Ok("https://aiplatform.eu.rep.googleapis.com/v1/projects/p/locations/eu")
+    && address("http://127.0.0.1:1", "p", "us") == Ok("http://127.0.0.1:1/v1/projects/p/locations/us")
+    && (match address("", "", "global") { Err(w) => contains(w, "GOOGLE_CLOUD_PROJECT"), Ok(_) => false })
+    && (match address("", "p", "us-central1") { Err(w) => contains(w, "us-central1"), Ok(_) => false })
+    && header({ url: "https://x/v1/projects/p/locations/global", key: "t" }) == "Authorization: Bearer t"
+    && header({ url: "https://x/v1beta", key: "k" }) == "x-goog-api-key: k"
+}

@@ -1,0 +1,150 @@
+module sunholo/harness_tests/undo
+
+-- Real files.
+import std/bytes as B
+import std/env (getEnvOr)
+import std/fs (fileExists, listDir, mkdirAll, readFile, readFileRaw, removeFile, writeFile, writeFileBytes)
+import std/io (exit)
+import std/json (encode, ja, jo, js, kv)
+import std/list (filter, flatMap, foldlE, last, length as count, map, range)
+import std/option (Some)
+import std/result (Ok, Err)
+import std/string (contains, endsWith, join, lines, split, trim)
+import pkg/sunholo/harness_test/check as Check
+import pkg/sunholo/harness_test/check (all, has, isTrue, lacks, same)
+import pkg/sunholo/harness_test/program (ailang, sh)
+import ./programs/undo (acts)
+
+func work(d: string) -> string ! {FS} {
+  mkdirAll("${d}/w")
+  "${d}/w"
+}
+
+func do(d: string, what: [string]) -> string ! {FS} = acts({ dir: "${d}/kept/undo", cwd: work(d), by: "1" }, what)
+
+func at(d: string, file: string) -> string ! {FS} {
+  let f = "${work(d)}/${file}"
+  if fileExists(f) then readFile(f) else "(none)"
+}
+
+func asAWhole(d: string) -> string ! {Env, FS, Process} {
+  writeFile("${work(d)}/old", "v0")
+  let _ = do(d, ["say first", "write old v1", "write ./old v2", "write new n1"])
+  let out = do(d, ["undo"])
+  let undone = [at(d, "old"), at(d, "new")]
+  let out2 = do(d, ["redo"])
+  let redone = [at(d, "old"), at(d, "new")]
+  let _ = do(d, ["undo"])
+  all([same("undone", undone, ["v0", "(none)"]), has(out, "took back the changes for \"first\"\nput back old\nremoved new\n"), lacks(out, "since"),
+    same("redone", redone, ["v2", "n1"]), has(out2, "did again"), same("undone again", [at(d, "old"), at(d, "new")], ["v0", "(none)"])])
+}
+
+func furtherBack(d: string) -> string ! {Env, FS, Process} {
+  let _ = do(d, ["say a", "write f 1", "say b", "write f 2", "say c", "nothing f"])
+  let seen = foldlE(\so what. { let out = do(d, [what]); so ++ [(at(d, "f"), contains(out, "error"))] }, [], ["undo", "undo", "undo", "redo", "redo", "redo"])
+  same("f, and if there was an error", seen, [("1", false), ("(none)", false), ("(none)", true), ("1", false), ("2", false), ("2", true)])
+}
+
+func byHand(d: string) -> string ! {Env, FS, Process} {
+  let f = "${work(d)}/f"
+  writeFile(f, "v0")
+  let _ = do(d, ["say a", "write f v1"])
+  writeFile(f, "by hand")
+  let out = do(d, ["undo"])
+  let one = readFile(f)
+  writeFile(f, "by hand again")
+  let out2 = do(d, ["redo"])
+  let two = readFile(f)
+  let _ = do(d, ["undo"])
+  all([has(out, "it had changed since, and /redo brings that back"), same("undone", one, "v0"), has(out2, "and /undo brings that back"), same("redone", two, "by hand"), same("undone again", readFile(f), "by hand again")])
+}
+
+func byteForByte(d: string) -> string ! {Env, FS, Process} {
+  let data = B.fromInts(flatMap(\_. range(0, 256), range(0, 9)))
+  let folder = "${work(d)}/d"
+  mkdirAll(folder)
+  writeFileBytes("${folder}/f", data)
+  let _ = do(d, ["say a", "remove d/f"])
+  removeFile(folder)
+  let _ = do(d, ["undo"])
+  match readFileRaw("${folder}/f") { Ok(b) => isTrue("the same bytes", B.toBase64(b) == B.toBase64(data)), Err(e) => e }
+}
+
+func together(d: string) -> string ! {Env, FS, Process} {
+  let _ = do(d, ["say a"])
+  let one = \n. encode(jo([kv("dir", js("${d}/kept/undo")), kv("cwd", js("${d}/w")), kv("by", js(show(n))), kv("acts", ja(map(\k. js("write f${show(n)}${show(k)} x"), range(0, 5))))]))
+  let here = getEnvOr("CHECK_HERE", ".")
+  let r = sh(d, "here=$1; shift; for a; do ailang run --package-dir \"$here\" --caps IO,FS --no-print --entry main --args-json \"$a\" \"$here/programs/undo.ail\" & done; wait", here :: map(one, range(0, 4)))
+  let made = count(listDir(work(d)))
+  let _ = do(d, ["undo"])
+  all([same("files made ${r.err}", made, 20), same("left", listDir(work(d)), [])])
+}
+
+func notKept(d: string) -> string ! {Env, FS, Process} {
+  let w = work(d)
+  writeFile("${w}/a", "a0")
+  writeFile("${w}/b", "b0")
+  let _ = do(d, ["say x", "write a a1", "write b b1"])
+  let _ = sh(w, "chmod 0 b", [])
+  let out = do(d, ["undo"])
+  let _ = sh(w, "chmod 600 b", [])
+  all([has(out, "nothing was changed"), same("the files", [at(d, "a"), at(d, "b")], ["a1", "b1"])])
+}
+
+func editGoesOn(d: string) -> string ! {Env, FS, Process} {
+  writeFile("${d}/file", "")
+  let w = work(d)
+  let out = acts({ dir: "${d}/file/undo", cwd: w, by: "1" }, ["write f 1"])
+  all([has(out, "wrote but can't undo changes to f: "), same("written", at(d, "f"), "1"), same("without a folder", acts({ dir: "", cwd: w, by: "1" }, ["write g 1"]), "wrote\n")])
+}
+
+func stoppedMidway(d: string) -> string ! {Env, FS, Process} {
+  writeFile("${work(d)}/f", "v0")
+  let _ = do(d, ["say a", "write f v1"])
+  let j = "${d}/kept/undo/journal.jsonl"
+  let kept = filter(\l. not contains(l, "\"mark\""), lines(readFile(j)))
+  let fewer = count(kept) < count(lines(readFile(j)))
+  writeFile(j, "${join("\n", filter(\l. l != "", kept))}\n{\"kee")
+  let out = do(d, ["undo"])
+  all([isTrue("a mark was there to take out", fewer), lacks(out, "since"), same("undone", at(d, "f"), "v0")])
+}
+
+func severalAtOnce(d: string) -> string ! {Env, FS, Process} {
+  let copy = "${d}/copy"
+  writeFile("${work(d)}/f", "v0")
+  let deep = do(d, ["say a", "write f v1", "say b", "nothing f", "say c", "write f v2", "write g x", "depth"])
+  let copied = do(d, ["copy ${copy}"])
+  let twice = do(d, ["copy ${copy}"])
+  let out = do(d, ["back 1", "depth"])
+  let one = [at(d, "f"), at(d, "g")]
+  let again = do(d, ["back 1"])
+  let _ = do(d, ["back 0"])
+  let none = at(d, "f")
+  let _ = do(d, ["redo", "redo"])
+  let redone = [at(d, "f"), at(d, "g")]
+  let _ = acts({ dir: copy, cwd: work(d), by: "1" }, ["undo"])
+  all([same("how deep", last(lines(trim(deep))), Some("2")), same("copied", copied, "copied\n"), has(twice, "already there"), same("back to 1", one, ["v1", "(none)"]),
+    isTrue("it says so: ${out}", endsWith(out, "problem: \n1\n")), has(out, "changes for \"c\""), same("nothing more to do", again, "problem: \n"), same("back to 0", none, "v0"),
+    same("redone", redone, ["v2", "x"]), same("undone from the copy", [at(d, "f"), at(d, "g")], ["v1", "(none)"])])
+}
+
+func stopsWhereItMust(d: string) -> string ! {Env, FS, Process} {
+  let _ = do(d, ["say a", "write f 1", "say b", "write g 1", "say c", "write h 1"])
+  let _ = sh(work(d), "chmod 0 g", [])
+  let out = do(d, ["back 0", "depth"])
+  let _ = sh(work(d), "chmod 600 g", [])
+  all([has(out, "problem: could not keep"), isTrue("two are left: ${out}", endsWith(out, "\n2\n")), same("the files", [at(d, "f"), at(d, "g"), at(d, "h")], ["1", "1", "(none)"])])
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Stream, Clock} = exit(Check.main([
+  ("one message is undone and redone as a whole", asAWhole),
+  ("each undo goes one message further back", furtherBack),
+  ("work done by hand since is not lost", byHand),
+  ("a removed file and its folder come back byte for byte", byteForByte),
+  ("runs that share a folder are undone together", together),
+  ("nothing changes if what is there can't be kept", notKept),
+  ("an edit goes on when it can't be kept", editGoesOn),
+  ("a run stopped in the middle of a change can be undone", stoppedMidway),
+  ("going back several messages at once", severalAtOnce),
+  ("going back stops where it can't go on", stopsWhereItMust)
+], 6, 60))

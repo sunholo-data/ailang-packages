@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- New: `dropFirstCategory` removes the first category of a one-hot encoder, for models with an intercept.
+- Existing functions give the same results as before.
+
 ## 0.2.0
 
 - New: `pcaTransform` projects new rows, such as test rows, onto fitted components.

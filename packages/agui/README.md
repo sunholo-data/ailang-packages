@@ -6,7 +6,7 @@ decoding and sequential run validation. Zero effects — runnable anywhere.
 ## Install
 
 ```sh
-ailang install sunholo/agui@0.2.0
+ailang install sunholo/agui@0.3.0
 ```
 
 ```ailang
@@ -45,7 +45,12 @@ export func main() -> () ! {IO} {
 `threadId`/`runId`, strict role discrimination (user, assistant, system,
 developer, tool; tool messages must carry `toolCallId`), tool names required,
 `state`/`forwardedProps` defaulted to empty objects. Malformed JSON and unknown
-roles are errors; empty message/tool lists are valid.
+roles are errors; empty message/tool lists are valid. Reasoning and activity messages are left out.
+
+## Asking the person
+
+End the run with `RunEnded(threadId, runId, Interrupted([i]), [])`, where `i.reason` is `"input_required"`, `"confirmation"` or
+`"tool_call"`. The client's next request has the answer in `resume`: `{ interruptId, cancelled, payload }`.
 
 Round-trip: `decodeEvent(encodeEvent(e))` reconstructs every supported event;
 unsupported or malformed upstream events decode to `Err` — nothing is silently
@@ -57,7 +62,12 @@ coerced into a supported type.
 `TextStart(messageId)`, `TextContent(messageId, delta)`, `TextEnd(messageId)`,
 `ToolStart(toolCallId, toolName)`, `ToolArgs(toolCallId, delta)`,
 `ToolEnd(toolCallId)`, `ToolResult(messageId, toolCallId, content)`,
-`StateSnapshot(Json)`, `Custom(name, Json)`.
+`StateSnapshot(Json)`, `Custom(name, Json)`,
+`RunEnded(threadId, runId, outcome, usage)`, where `outcome` is `Success`, `Interrupted([Interrupt])` or `Cancelled`,
+`StepStarted(name)`, `StepFinished(name)`, `ReasoningStart(messageId)`, `ReasoningTextStart(messageId)`,
+`ReasoningContent(messageId, delta)`, `ReasoningTextEnd(messageId)`, `ReasoningEnd(messageId)`,
+`SubagentStarted(id, name)`, `SubagentFinished(id)`, `SubagentError(id, message)`, `StateDelta(patch)`,
+`MessagesSnapshot(messages)`, `ActivitySnapshot(messageId, activityType, content)`.
 
 `eventName` returns the canonical AG-UI discriminator string per variant
 ("RUN_STARTED", "TEXT_MESSAGE_CONTENT", …); `eventJson`/`decodeEvent` share that
@@ -86,11 +96,6 @@ upstream AG-UI's A2UI middleware; consumers register a compatible catalog.
 
 ## Validation
 
-- `ailang check --package .` — clean.
-- `ailang test --package .` — 13 native tests, zero skips.
-- `ailang run -caps IO --entry main _smoke.ail` — 10/10 boot checks (run
-  automatically by `ailang publish`).
-- `ailang pkg quality --strict .` — 19/19 tests, smoke ✓, 12 contracts (all Z3-skipped: runtime assertions); open gates: CHANGELOG section, `[release] kind`, `[metadata] repository`.
-- The demo additionally validates every emitted event against pinned
-  `@ag-ui/core` 0.0.59.
-- Specification: https://docs.ag-ui.com/concepts/events
+- `ailang test --package .` and `ailang pkg quality --strict .`
+- Every kind of event was checked against the official [AG-UI 1.0 schema](https://docs.ag-ui.com/spec/1.0/schema.json).
+- `@ag-ui/client` 1.0.9 ran the coding agent [Oh My AILANG](https://github.com/sunholo-data/ohmyailang) through this package, with tool calls and a question.

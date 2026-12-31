@@ -13,15 +13,16 @@ import std/process (ProcessHandle, cancelProcess, closeProcessStdin, execWith, s
 import std/result (Result, Ok, Err)
 import std/stream (StreamSource, StreamEvent, SourceBytes, ProcessExited, asyncExecProcessStream, cancelProcessSource, selectEventsFold, selectEventsWith)
 import std/string (contains, join, split, trim)
-import pkg/sunholo/mcp_client/jsonrpc (McpError, TransportError, encodeInitialized, encodeInitialize, decodeInitResult, describeError, responseResult)
+import pkg/sunholo/mcp_client/jsonrpc (McpError, TransportError, encodeInitialized, encodeInitializeWith, decodeInitResult, describeError, responseResult)
+import pkg/sunholo/worker_rpc/env (baseAnd, cleanCommand)
 import ./config (Pair)
 
 export type Line = { source: StreamSource, writer: ProcessHandle, log: string }
 
-export type Start = { command: string, args: [string], env: [Pair], cwd: string, hidden: [string], pipe: string, log: string }
+export type Start = { command: string, args: [string], env: [Pair], cwd: string, keep: [string], pipe: string, log: string }
 
 -- Variables come in through the pipe before anything else: arguments can be seen by every user of the machine.
-pure func script() -> string = "exec 2>\"$1\" <\"$2\"; cd \"$3\" || exit 1; unset $4; shift 4\nwhile IFS= read -r line && [ -n \"$line\" ]; do export \"$line\"; done\nexec \"$@\""
+pure func script() -> string = "exec 2>\"$1\" <\"$2\"; cd \"$3\" || exit 1; shift 3\nwhile IFS= read -r line && [ -n \"$line\" ]; do export \"$line\"; done\nexec \"$@\""
 
 func sh(script: string, args: [string]) -> Result[(), string] ! {Process} = match execWith({ cmd: "sh", args: ["-c", script, "mcp"] ++ args, env: [], clearEnv: false, cwd: "", timeoutMs: 5000 }) {
   Ok(o) => if o.exitCode == 0 then Ok(()) else Err(trim(toString(o.stderr))),
@@ -30,13 +31,14 @@ func sh(script: string, args: [string]) -> Result[(), string] ! {Process} = matc
 
 func write(w: ProcessHandle, s: string) -> Result[(), string] ! {Process} = writeProcessStdin(w, fromString(s))
 
--- Starts a server and greets it.
-export func start(s: Start, client: string, waitMs: int) -> Result[Line, string] ! {FS, Process, Stream, Clock}
+-- Starts a server and greets it. `capabilities` is an object with what your harness can do beyond the basics.
+export func start(s: Start, client: string, capabilities: Json, waitMs: int) -> Result[Line, string] ! {FS, Process, Stream, Clock}
 requires { waitMs > 0 }
 = if any(\p. contains(p.value, "\n") || contains(p.name, "="), s.env) then Err("a variable in `env` has a line break") else match sh("umask 077; rm -f \"$1\"; mkfifo \"$1\" && : >\"$2\"", [s.pipe, s.log]) {
   Err(e) => Err("could not make a pipe: ${e}"),
   Ok(_) => {
-    let source = asyncExecProcessStream("sh", ["-c", script(), "mcp", s.log, s.pipe, if s.cwd == "" then "." else s.cwd, join(" ", s.hidden), s.command] ++ s.args, "mcp", 1, 65536)
+    let c = cleanCommand(baseAnd(s.keep), "sh", ["-c", script(), "mcp", s.log, s.pipe, if s.cwd == "" then "." else s.cwd, s.command] ++ s.args)
+    let source = asyncExecProcessStream(c.cmd, c.args, "mcp", 1, 65536)
     match spawnProcessResult("sh", ["-c", "exec cat >\"$1\"", "mcp", s.pipe]) {
       Err(_) => {
         let _ = cancelProcessSource(source)
@@ -45,7 +47,7 @@ requires { waitMs > 0 }
       Ok(writer) => {
         let l = { source: source, writer: writer, log: s.log }
         let _ = write(writer, "${join("", map(\p. "${p.name}=${p.value}\n", s.env))}\n")
-        let hello = ask(l, 0, encodeInitialize(0, client, "1"), waitMs)
+        let hello = ask(l, 0, encodeInitializeWith(0, client, "1", capabilities), waitMs)
         let _ = removeFileResult(s.pipe)
         match hello {
           Err(e) => failed(l, describeError(e)),

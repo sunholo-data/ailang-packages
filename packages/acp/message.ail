@@ -1,0 +1,200 @@
+module sunholo/acp/message
+
+-- The Agent Client Protocol, version 1 (agentclientprotocol.com), as an agent sees it: what an editor or another program
+-- asks, and what the agent tells it. One JSON-RPC message to a line. Everything here is pure; serve.ail talks to the client.
+import std/json (Json, JNull, JString, decode, encode, get, getArray, getOr, getString, has, ja, jb, jint, jo, js, kv)
+import std/list (all, filterMap, flatMap, map)
+import std/option (Option, Some, None, getOrElse, isSome)
+import std/result (Result, Ok, Err)
+import std/string (join, length, split, startsWith, substring, trim)
+
+export type Wish = { cwd: string, servers: [Json] }
+
+-- `Reopen` is session/load if the client wants to be told what was said before, and else session/resume.
+export type Request = Initialize | Create(Wish) | Reopen({ id: string, wish: Wish, tell: bool }) | Prompt({ id: string, text: string }) | Close(string) | Cancel(string)
+
+-- What the person chose when they were asked (`Permission`).
+export type Choice = Once | Always | Refused deriving (Eq)
+
+-- `Wrong` needs an answer: the request's id, a code and the reason. `Ignored` doesn't. `Chose` answers a `Permission`; `id` is `asking`'s.
+export type Incoming = Asked({ id: Json, request: Request }) | Chose({ id: string, choice: Choice }) | Wrong({ id: Json, code: int, why: string }) | Ignored
+
+-- JSON-RPC's codes, and the protocol's own.
+export pure func unreadable() -> int = -32700
+export pure func notNow() -> int = -32600
+export pure func noMethod() -> int = -32601
+export pure func badParams() -> int = -32602
+export pure func failed() -> int = -32603
+export pure func noSession() -> int = -32002
+
+pure func text(j: Json, key: string) -> string = getOrElse(getString(j, key), "")
+
+-- What the person sent, as one text. Files come as links, or whole; pictures and sound were not offered, so they are left out.
+export pure func words(blocks: [Json]) -> string = trim(join("\n", flatMap(block, blocks)))
+
+pure func block(b: Json) -> [string] = match text(b, "type") {
+  "text" => [text(b, "text")],
+  "resource_link" => ["[${text(b, "name")}](${pathOf(text(b, "uri"))})"],
+  "resource" => {
+    let r = getOr(b, "resource", jo([]))
+    if isSome(getString(r, "text")) then ["<file path=\"${pathOf(text(r, "uri"))}\">\n${text(r, "text")}\n</file>"] else []
+  },
+  _ => []
+}
+
+pure func pathOf(uri: string) -> string
+tests [("file:///a/b.ail", "/a/b.ail"), ("https://a.example/b", "https://a.example/b"), ("file:", "file:")]
+{ if startsWith(uri, "file:///") then substring(uri, 7, length(uri)) else uri }
+
+pure func wish(p: Json) -> Result[Wish, string] {
+  let cwd = text(p, "cwd")
+  if startsWith(cwd, "/") then Ok({ cwd: cwd, servers: getOrElse(getArray(p, "mcpServers"), []) }) else Err("cwd must be an absolute path")
+}
+
+pure func session(p: Json, make: string -> Result[Request, string]) -> Result[Request, string] = match text(p, "sessionId") { "" => Err("sessionId is missing"), id => make(id) }
+
+-- None: there is no such method here.
+pure func request(method: string, p: Json) -> Option[Result[Request, string]] = match method {
+  "initialize" => Some(Ok(Initialize)),
+  "session/new" => Some(match wish(p) { Ok(w) => Ok(Create(w)), Err(e) => Err(e) }),
+  "session/load" => Some(session(p, \id. reopen(id, p, true))),
+  "session/resume" => Some(session(p, \id. reopen(id, p, false))),
+  "session/prompt" => Some(session(p, \id. match words(getOrElse(getArray(p, "prompt"), [])) { "" => Err("the prompt has no text"), t => Ok(Prompt({ id: id, text: t })) })),
+  "session/close" => Some(session(p, \id. Ok(Close(id)))),
+  "session/cancel" => Some(session(p, \id. Ok(Cancel(id)))),
+  _ => None
+}
+
+pure func reopen(id: string, p: Json, tell: bool) -> Result[Request, string] = match wish(p) { Ok(w) => Ok(Reopen({ id: id, wish: w, tell: tell })), Err(e) => Err(e) }
+
+-- Whatever isn't a clear yes is a no: the turn was stopped, an error, an option that wasn't offered.
+pure func choice(j: Json) -> Choice {
+  let outcome = getOr(getOr(j, "result", jo([])), "outcome", jo([]))
+  match (text(outcome, "outcome"), text(outcome, "optionId")) { ("selected", "once") => Once, ("selected", "always") => Always, _ => Refused }
+}
+
+-- A line from the client. Notifications that aren't known need nothing.
+export pure func read(line: string) -> Incoming = if trim(line) == "" then Ignored else match decode(line) {
+  Err(_) => Wrong({ id: JNull, code: unreadable(), why: "that is not JSON" }),
+  Ok(j) => {
+    let id = getOr(j, "id", JNull)
+    match getString(j, "method") {
+      None => if has(j, "result") || has(j, "error") then Chose({ id: getOrElse(getString(j, "id"), ""), choice: choice(j) }) else Wrong({ id: id, code: notNow(), why: "there is no method" }),
+      Some(method) => match (request(method, getOr(j, "params", jo([]))), has(j, "id")) {
+        (Some(Ok(r)), true) => Asked({ id: id, request: r }),
+        (Some(Ok(Cancel(s))), false) => Asked({ id: JNull, request: Cancel(s) }),
+        (_, false) => Ignored,
+        (Some(Err(why)), _) => Wrong({ id: id, code: badParams(), why: why }),
+        (None, _) => Wrong({ id: id, code: noMethod(), why: "there is no method ${method}" })
+      }
+    }
+  }
+}
+
+-- ---- What the agent says ----
+
+export pure func answer(id: Json, result: Json) -> string = encode(jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("result", result)]))
+
+export pure func refuse(id: Json, code: int, why: string) -> string = encode(jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("error", jo([kv("code", jint(code)), kv("message", js(why))]))]))
+
+-- The answer to `initialize`. The protocol has one stable version, so that is what every client is told.
+export pure func welcome(name: string, title: string, version: string) -> Json = jo([
+  kv("protocolVersion", jint(1)),
+  kv("agentCapabilities", jo([
+    kv("loadSession", jb(true)),
+    kv("promptCapabilities", jo([kv("image", jb(false)), kv("audio", jb(false)), kv("embeddedContext", jb(true))])),
+    kv("mcpCapabilities", jo([kv("http", jb(true)), kv("sse", jb(false))])),
+    kv("sessionCapabilities", jo([kv("resume", jo([])), kv("close", jo([]))]))
+  ])),
+  kv("agentInfo", jo([kv("name", js(name)), kv("title", js(title)), kv("version", js(version))])),
+  kv("authMethods", ja([]))
+])
+
+export type Kind = Reads | Edits | Searches | Runs | Fetches | Thinks | Other deriving (Eq)
+
+-- What a tool call has to show: words, or a file's change. A `path` is absolute.
+export type Shown = Words(string) | Change({ path: string, old: string, new: string }) deriving (Eq)
+
+export type Step = { text: string, state: Progress }
+export type Progress = NotYet | InProgress | Completed deriving (Eq)
+
+-- `Permission` asks the person about a tool call. `id` is your name for the question, `about` all they need to know, and `always` says
+-- what a lasting yes would allow ("" doesn't offer one).
+-- `CallMore` adds a better title or something to show, or only one of them ("" and []). With [] in `CallEnded`, what was shown stays.
+export type Update = Said(string) | Thought(string) | PersonSaid(string)
+  | CallStarted({ id: string, name: string, title: string, kind: Kind, path: string, input: string })
+  | CallMore({ id: string, title: string, shown: [Shown] })
+  | CallEnded({ id: string, ok: bool, shown: [Shown] })
+  | Plan([Step])
+  | Used({ tokens: int, room: int })
+  | Commands([{ name: string, about: string }])
+  | Permission({ id: string, call: string, title: string, about: string, always: string })
+
+pure func kind(k: Kind) -> string = match k { Reads => "read", Edits => "edit", Searches => "search", Runs => "execute", Fetches => "fetch", Thinks => "think", Other => "other" }
+
+pure func shown(s: Shown) -> Json = match s {
+  Words(t) => jo([kv("type", js("content")), kv("content", plain(t))]),
+  Change(c) => jo([kv("type", js("diff")), kv("path", js(c.path)), kv("oldText", if c.old == "" then JNull else js(c.old)), kv("newText", js(c.new))])
+}
+
+pure func plain(t: string) -> Json = jo([kv("type", js("text")), kv("text", js(t))])
+
+pure func content(xs: [Shown]) -> [{ key: string, value: Json }] = match xs { [] => [], _ => [kv("content", ja(map(shown, xs)))] }
+
+pure func state(s: Progress) -> string = match s { NotYet => "pending", InProgress => "in_progress", Completed => "completed" }
+
+pure func body(u: Update) -> (string, [{ key: string, value: Json }]) = match u {
+  Said(t) => ("agent_message_chunk", [kv("content", plain(t))]),
+  Thought(t) => ("agent_thought_chunk", [kv("content", plain(t))]),
+  PersonSaid(t) => ("user_message_chunk", [kv("content", plain(t))]),
+  CallStarted(c) => ("tool_call", [kv("toolCallId", js(c.id)), kv("name", js(c.name)), kv("title", js(c.title)), kv("kind", js(kind(c.kind))), kv("status", js("in_progress"))]
+    ++ (if c.path == "" then [] else [kv("locations", ja([jo([kv("path", js(c.path))])]))]) ++ [kv("rawInput", match decode(c.input) { Ok(j) => j, Err(_) => jo([]) })]),
+  CallMore(c) => ("tool_call_update", [kv("toolCallId", js(c.id))] ++ (if c.title == "" then [] else [kv("title", js(c.title))]) ++ content(c.shown)),
+  CallEnded(c) => ("tool_call_update", [kv("toolCallId", js(c.id)), kv("status", js(if c.ok then "completed" else "failed"))] ++ content(c.shown)),
+  Plan(steps) => ("plan", [kv("entries", ja(map(\s. jo([kv("content", js(s.text)), kv("priority", js("medium")), kv("status", js(state(s.state)))]), steps)))]),
+  Used(n) => ("usage_update", [kv("used", jint(n.tokens)), kv("size", jint(n.room))]),
+  Commands(cs) => ("available_commands_update", [kv("availableCommands", ja(map(\c. jo([kv("name", js(c.name)), kv("description", js(c.about))]), cs)))]),
+  Permission(_) => ("", [])
+}
+
+-- The id of the request that asks a question.
+export pure func asking(session: string, question: string) -> string = "${session}:${question}"
+
+pure func option(id: string, name: string, kind: string) -> Json = jo([kv("optionId", js(id)), kv("name", js(name)), kv("kind", js(kind))])
+
+pure func permission(session: string, p: { id: string, call: string, title: string, about: string, always: string }) -> string = encode(jo([
+  kv("jsonrpc", js("2.0")), kv("id", js(asking(session, p.id))), kv("method", js("session/request_permission")), kv("params", jo([
+    kv("sessionId", js(session)),
+    kv("toolCall", jo([kv("toolCallId", js(p.call)), kv("title", js(p.title)), kv("status", js("pending"))] ++ content([Words(p.about)]))),
+    kv("options", ja([option("once", "Allow", "allow_once")] ++ (if p.always == "" then [] else [option("always", "Always allow ${p.always}", "allow_always")]) ++ [option("no", "Don't allow", "reject_once")]))
+  ]))
+]))
+
+export pure func update(session: string, u: Update) -> string = match u { Permission(p) => permission(session, p), _ => match body(u) {
+  (name, more) => encode(jo([kv("jsonrpc", js("2.0")), kv("method", js("session/update")), kv("params", jo([kv("sessionId", js(session)), kv("update", jo(kv("sessionUpdate", js(name)) :: more))]))]))
+} }
+
+-- How a turn ended. `Broke` is an error for the client, and the others are not.
+export type Ending = Finished | CutOff | StepLimit | Declined | Stopped | Broke(string) deriving (Eq)
+
+export pure func ended(id: Json, e: Ending) -> string {
+  let stop = \why. answer(id, jo([kv("stopReason", js(why))]))
+  match e { Finished => stop("end_turn"), CutOff => stop("max_tokens"), StepLimit => stop("max_turn_requests"), Declined => stop("refusal"), Stopped => stop("cancelled"), Broke(why) => refuse(id, failed(), why) }
+}
+
+-- ---- The client's MCP servers ----
+
+-- They as the usual { "mcpServers": ... } file, for sunholo/mcp_servers. That reads \${NAME} as a variable, and the protocol
+-- doesn't, so one in a value is written as a variable that is never set and has "\${" as its default.
+export pure func mcpFile(servers: [Json]) -> string = encode(jo([kv("mcpServers", jo(filterMap(server, servers)))]))
+
+pure func server(s: Json) -> Option[{ key: string, value: Json }] {
+  let pairs = \key. jo(filterMap(\p. if text(p, "name") == "" then None else Some(kv(text(p, "name"), js(literal(text(p, "value"))))), getOrElse(getArray(s, key), [])))
+  let args = filterMap(\a. match a { JString(t) => Some(js(literal(t))), _ => None }, getOrElse(getArray(s, "args"), []))
+  let whole = if text(s, "url") != "" then [kv("type", js(text(s, "type"))), kv("url", js(literal(text(s, "url")))), kv("headers", pairs("headers"))] else [kv("command", js(literal(text(s, "command")))), kv("args", ja(args)), kv("env", pairs("env"))]
+  if text(s, "name") == "" then None else Some(kv(text(s, "name"), jo(whole)))
+}
+
+export pure func literal(s: string) -> string
+tests [("a", "a"), ("\${A}", "\${ACP_NOT_SET:-\${}A}"), ("", "")]
+{ join("\${ACP_NOT_SET:-\${}", split(s, "\${")) }
