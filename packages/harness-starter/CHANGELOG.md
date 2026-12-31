@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.23.0
+
+- It asks before a command runs, a tool of an MCP server is used, or a file outside the project changes, with [`permissions`](../permissions) 0.4.0. Helpers ask too.
+- **Changed for scripts:** where nobody can answer, the answer is no. `--no-ask` runs it as before.
+
+## 0.22.2
+
+- With `sunholo/sessions` 0.3.0: a saved conversation says when each thing in it happened.
+
+## 0.22.1
+
+- Uses `sunholo/compaction` 0.2.2, `sunholo/sessions` 0.2.2 and `sunholo/model_choice` 0.3.0.
+- With `terminal_ui` 0.6.0.
+
+## 0.22.0
+
+- `write` makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and `edit` changes words in a Word file, with `documents` 0.2.0. `/undo`
+  takes both back.
+- With `web_pages` 0.2.1.
+
+## 0.21.0
+
+- `read` gives PDF, Office and e-book files as Markdown, and the text in scans and pictures, with [`documents`](../documents). PDFs need poppler, and
+  pictures need uv. `HARNESS_OCR` chooses what reads pictures: `small`, `docling` or `off`.
+- `write` and `edit` refuse those files, as text would spoil them.
+- With `web_pages` 0.2.0.
+
+## 0.20.3
+
+- With `coding_tools` 0.2.1, `extensions` 0.3.0 and `skills` 0.1.1: a folder that can't be read no longer ends the harness.
+- With `mcp_servers` 0.7.1.
+
 ## 0.20.2
 
 - Uses `web_pages` 0.1.1, so it no longer needs an override for `a2ui`.

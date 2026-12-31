@@ -1,0 +1,147 @@
+module sunholo/extensions/own
+
+-- Tools the model writes for itself without asking, inside limits the person agreed to beforehand. AILANG holds each run to them
+-- (`ailang run --policy`), so what a tool says about itself is not trusted.
+import std/fs (fileExists, writeFileResult, removeFileResult)
+import std/json (Json, decode, encode, js, get, getArray, getString, asString)
+import std/list (any, filter, filterMap, flatMap, length as listLength, map, mapE)
+import std/option (Option, Some, None, getOrElse, isSome)
+import std/result (Result, Ok, Err)
+import std/string (contains, endsWith, join, length, split, startsWith, stringToInt, substring, trim)
+import pkg/sunholo/coding_tools/text (clip)
+import ./file (Extension, Tool, nameOf)
+import ./load (Host, compilerIn, reload as reloadAll)
+
+-- `dir` is where the model saves its tools. AILANG only runs what is inside `root`, the one folder they may touch, so it is in there.
+-- `policy` is what the person agreed to, as an AILANG policy file without `entry`, `fs_sandbox` and `security_mode`, which are set
+-- here. `taken` are the names of all other tools. `ailang`, `scratch` and `keep` are as in Host; `scratch` must be outside `root`.
+export type Own = { ailang: string, root: string, dir: string, scratch: string, keep: [string], policy: string, taken: [string] }
+
+-- The files in `root`, the time, and chance.
+export pure func onlyFiles() -> string ! {}
+ensures { result != "" }
+{ "allowed_caps = [\"FS\", \"Clock\", \"Rand\"]\n" }
+
+-- Whether a tool is one of these. Then use this module's `call`.
+export pure func isOwn(o: Own, t: Tool) -> bool ! {}
+requires { o.dir != "" }
+{ startsWith(t.file, "${o.dir}/") }
+
+pure func host(o: Own) -> Host = { ailang: o.ailang, files: [], dir: o.dir, scratch: o.scratch, keep: o.keep, hooks: [] }
+
+pure func setting(line: string, key: string) -> Option[string] tests [
+  (("timeout_ms = 500", "timeout_ms"), Some("500")), (("  timeout_ms=5 # half", "timeout_ms"), Some("5")), (("timeout_msx = 1", "timeout_ms"), None), (("# timeout_ms = 1", "timeout_ms"), None)
+] {
+  match split(line, "=") {
+    k :: v :: _ if trim(k) == key => match split(v, "#") { a :: _ => Some(trim(a)), [] => None },
+    _ => None
+  }
+}
+
+pure func agreedMs(policy: string) -> Option[int] = match filterMap(\l. setting(l, "timeout_ms"), split(policy, "\n")) {
+  v :: _ => stringToInt(v),
+  [] => None
+}
+
+-- Ours come first: a key that is there twice is an error, so the agreed part can't change them, and TOML wants tables last.
+pure func whole(o: Own, entry: string, ms: int) -> string {
+  let time = if any(\l. isSome(setting(l, "timeout_ms")), split(o.policy, "\n")) then "" else "timeout_ms = ${show(ms)}\n"
+  "entry = ${encode(js(entry))}\nfs_sandbox = ${encode(js(o.root))}\nsecurity_mode = \"restricted\"\n${time}${o.policy}\n"
+}
+
+pure func strings(j: Json, key: string) -> [string] = filterMap(asString, getOrElse(getArray(j, key), []))
+
+-- What AILANG's decision says, or "" if it allows the tool.
+pure func refusedBecause(report: string) -> string tests [
+  ("{\"decision\":{\"ok\":true}}", ""),
+  ("{\"decision\":{\"ok\":false,\"message\":\"m\",\"allowed_caps\":[\"FS\"],\"missing_from_policy\":[\"Net\"]}}", "it uses Net, which was not agreed to; agreed: FS"),
+  ("{\"decision\":{\"ok\":false,\"message\":\"m\",\"allowed_caps\":[],\"missing_from_policy\":[\"FS\",\"Net\"]}}", "it uses FS, Net, which was not agreed to; agreed: nothing"),
+  ("{\"decision\":{\"ok\":false,\"message\":\"too big\"}}", "too big"),
+  ("what", "AILANG gave no decision: what")
+] {
+  match decode(report) {
+    Ok(j) => match get(j, "decision") {
+      Some(d) => if encode(getOrElse(get(d, "ok"), js(""))) == "true" then "" else match strings(d, "missing_from_policy") {
+        [] => getOrElse(getString(d, "message"), "the policy does not allow it"),
+        es => "it uses ${join(", ", es)}, which was not agreed to; agreed: ${match strings(d, "allowed_caps") { [] => "nothing", cs => join(", ", cs) }}"
+      },
+      None => "AILANG gave no decision: ${report}"
+    },
+    Err(_) => "AILANG gave no decision: ${report}"
+  }
+}
+
+-- AILANG's own lines about the policy, without the ones that say nothing new.
+pure func plainly(text: string) -> string tests [
+  ("policy: {\"ok\":true}\nError: no", "Error: no"), ("policy-result: {\"message\":\"exceeded timeout_ms\"}", "exceeded timeout_ms"), ("policy-result: x", "policy-result: x")
+] {
+  let lines = filter(\l. not startsWith(l, "policy: "), split(text, "\n"))
+  if startsWith(text, "{") && contains(text, "\"decision\"") then refusedBecause(text) else
+  trim(join("\n", map(\l. if not startsWith(l, "policy-result: ") then l else match decode(substring(l, 15, length(l))) {
+    Ok(j) => getOrElse(getString(j, "message"), l),
+    Err(_) => l
+  }, lines)))
+}
+
+func policyAt(o: Own, entry: string, ms: int) -> Result[string, string] ! {FS} {
+  let file = "${o.scratch}.policy.toml"
+  match writeFileResult(file, whole(o, entry, ms)) { Ok(_) => Ok(file), Err(e) => Err(e) }
+}
+
+-- Under a policy a file must be where its module name says, so this starts in its folder. A tool's paths still begin at `root`.
+func here(o: Own, t: Tool, args: [string], ms: int) -> Result[string, string] ! {Process} = compilerIn(host(o), o.dir, args ++ ["${nameOf(t.file)}.ail"], ms)
+
+func judged(o: Own, t: Tool) -> string ! {FS, Process} = if any(\n. n == t.schema.name, o.taken) then "there is a tool ${t.schema.name} already; choose another name" else match policyAt(o, t.schema.name, 1000) {
+  Err(e) => e,
+  Ok(policy) => {
+    let said = match here(o, t, ["policy-check", "--policy", policy], 60000) { Ok(report) => refusedBecause(report), Err(e) => clip(plainly(e), 2000) }
+    let _ = removeFileResult(policy)
+    said
+  }
+}
+
+func firstProblem(o: Own, ts: [Tool]) -> string ! {FS, Process} = match ts {
+  [] => "",
+  t :: rest => match judged(o, t) { "" => firstProblem(o, rest), why => "${t.schema.name}: ${why}" }
+}
+
+func allowed(o: Own, old: [Extension], e: Extension) -> Extension ! {FS, Process} =
+  if e.problem != "" || any(\x. x.file == e.file && x.text == e.text, old) then e else match firstProblem(o, e.tools) {
+    "" => e,
+    why => { e | tools: [], problem: why }
+  }
+
+-- The model's tools, with the `problem` of each file that may not run. Put them after the person's extensions, in one list, and give
+-- that list as `old` the next time. They can't be hooks or commands.
+export func reload(o: Own, old: [Extension]) -> [Extension] ! {FS, Process}
+requires { o.ailang != "", startsWith(o.dir, "${o.root}/"), o.scratch != "" }
+{
+  let now = mapE(\e. allowed(o, old, e), reloadAll(host(o), old))
+  -- Version control should not pick them up.
+  let _ = if listLength(now) == 0 || fileExists("${o.dir}/.gitignore") then Ok(()) else writeFileResult("${o.dir}/.gitignore", "*\n")
+  now
+}
+
+-- `arguments` is the JSON from the model. `ms` is the time limit, unless the policy has a `timeout_ms`.
+export func call(o: Own, t: Tool, arguments: string, ms: int) -> Result[string, string] ! {FS, Process}
+requires { o.ailang != "", isOwn(o, t), o.scratch != "", ms > 0 }
+{
+  let args = "${o.scratch}.args"
+  match (policyAt(o, t.schema.name, ms), writeFileResult(args, if t.takesNothing then "null" else if trim(arguments) == "" then "{}" else arguments)) {
+    (Ok(policy), Ok(_)) => {
+      -- AILANG stops it in time, with all it started. The longer limit here is for when that fails.
+      let out = here(o, t, ["run", "--policy", policy, "--args-file", args], getOrElse(agreedMs(o.policy), ms) + 10000)
+      let _ = removeFileResult(args)
+      let _ = removeFileResult(policy)
+      match out { Ok(s) => Ok(if endsWith(s, "\n") then substring(s, 0, length(s) - 1) else s), Err(e) => Err(plainly(e)) }
+    },
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e)
+  }
+}
+
+-- Tells the model it may. For the system prompt.
+export pure func guide(o: Own) -> string ! {}
+requires { o.dir != "" }
+ensures { length(result) > length(o.dir) }
+{ "\n\n# Your own tools\nWhen a tool would help you with this work, write it, without asking. Save an AILANG file as ${o.dir}/NAME.ail (starting `module NAME`) and it is there for your next step; the result says if it did not load, and why. Every exported function is a tool. The `--` comment directly above it is its description. It takes one record (string, int, float, bool or lists of those), returns string, and declares the effects it uses in its type:\n```\nmodule count\n\nimport std/fs (readFile)\nimport std/list (length)\nimport std/string (split)\n\n-- Count the lines in a file.\nexport func count_lines(a: { path: string }) -> string ! {FS} = show(length(split(readFile(a.path), \"\\n\")))\n```\nThese tools last for this session. They can't replace other tools, and only reach files in ${o.root}. The person agreed to these limits:\n```\n${trim(o.policy)}\n```\nIf a tool needs more, don't work around it: do without, or say what you would need. Run `ailang prompt` to learn the syntax." }

@@ -5,6 +5,7 @@ Pure: it works on a list and does no input or output. It suits any provider, and
 ## How it makes room
 
 1. **Notes.** When the conversation goes over the limit, the model is asked to write down what it still needs.
+   If it writes next to nothing, it is asked once more, for notes only, and after that for a summary (3).
 2. **Leaving out.** After that reply, old tool results are replaced by a one-line note, down to half the limit.
    The `recall` tool brings one back.
 3. **Handoff.** If that would not be enough, the model is asked for a summary instead. The summary then stands in for its

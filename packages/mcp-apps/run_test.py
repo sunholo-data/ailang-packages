@@ -1,18 +1,15 @@
-"""Runs demo.ail for real. The tests with a browser need Playwright and Chrome, and are skipped without them."""
+"""What an app can and can't do in a real Chrome. The other tests are in harness-tests/mcp_apps.ail. Needs Playwright and Chrome."""
 import http.server
 import json
 import os
-import signal
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).parent
+HERE = Path(__file__).parent.parent.parent / "harness-tests"
 AILANG = os.environ.get("AILANG", "ailang")
 URI = "ui://demo/page.html"
 
@@ -44,7 +41,7 @@ class App:
         env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "APPS": str(self.dir), "AILANG": AILANG}
         self.run = subprocess.Popen(
             [AILANG, "run", "--package-dir", str(HERE), "--caps", "IO,FS,Env,Process,Stream,Clock,Net,Rand", "--net-allow-http", "--net-allow-localhost",
-             "--process-allowlist", "sh", "--stream-idle-timeout", "1h", "--no-print", "--entry", "main", str(HERE / "demo.ail"), "--", str(tmp / "facts.json"), str(self.owner.pid)],
+             "--process-allowlist", "sh", "--stream-idle-timeout", "1h", "--no-print", "--entry", "main", str(HERE / "programs/mcp_apps.ail"), "--", str(tmp / "facts.json"), str(self.owner.pid)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         self.events = []
         threading.Thread(target=self.read, daemon=True).start()
@@ -78,59 +75,6 @@ def show(tmp_path):
     yield start
     for a in apps:
         a.close()
-
-
-def get(url, data=None):
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10) as r:
-            return r.status, dict(r.headers), r.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read().decode()
-
-
-def test_it_needs_the_key_and_sends_the_policies(show):
-    url = show(facts(GOOD, csp={"connectDomains": ["https://api.weather.com", "http://127.0.0.1:1"]})).wait("ready")
-    base, key = url.split("/?k=")
-    for path in ["/", "/?k=", "/?k=x", "/facts", "/frame", "/frame?k=" + key, "/up"]:
-        assert get(base + path)[0] == 404, path
-    assert get(base + "/ask?id=a", b"{}")[0] == 404
-    status, headers, _ = get(url)
-    assert status == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"] and headers["Referrer-Policy"] == "no-referrer"
-    said = json.loads(get(f"{base}/facts?k={key}")[2])
-    assert said["refused"] == ["http://127.0.0.1:1"] and key not in json.dumps(said)
-    policy = get(said["frame"])[1]["Content-Security-Policy"]
-    assert "connect-src https://api.weather.com;" in policy and "127.0.0.1:1;" not in policy and "default-src 'none'" in policy
-
-
-def test_it_answers_and_ends_with_its_owner(show):
-    app = show(facts(GOOD))
-    base, key = app.wait("ready").split("/?k=")
-
-    def ask(method, params, id):
-        return json.loads(get(f"{base}/ask?k={key}&id={id}", json.dumps({"method": method, "params": params}).encode())[2])
-    assert ask("tools/call", {"name": "clock", "arguments": {"a": 1}}, "a1")["result"]["content"][0]["text"].startswith("2026")
-    assert ask("tools/call", {"name": "secret"}, "a2")["error"]["message"] == "this app may not call secret"
-    assert ask("tools/call", {"name": "fails"}, "a3")["error"]["message"] == "it broke"
-    assert ask("sampling/createMessage", {}, "a4")["error"]["message"] == "this host doesn't know sampling/createMessage"
-    asked = [e["asked"] for e in app.events if "asked" in e]
-    assert asked == ['tools/call {"name":"clock","arguments":{"a":1}}', 'tools/call {"name":"fails","arguments":{}}']
-    app.close()
-    assert "over" in app.events[-1], app.events
-    time.sleep(0.5)
-    assert list(app.dir.iterdir()) == []
-    with pytest.raises(urllib.error.URLError):
-        get(base + "/up")
-
-
-def test_it_ends_with_the_harness_itself(show):
-    app = show(facts(GOOD))
-    base = app.wait("ready").split("/?k=")[0]
-    app.run.send_signal(signal.SIGKILL)
-    app.run.wait()
-    time.sleep(2.5)
-    assert list(app.dir.iterdir()) == []
-    with pytest.raises(urllib.error.URLError):
-        get(base + "/up")
 
 
 # ---- In Chrome ----

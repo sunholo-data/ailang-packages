@@ -102,6 +102,7 @@ pure func afterLastNewline(b: bytes, i: int) -> int =
   if i <= 0 then 0
   else match byteAt(b, i - 1) {
     Some(10) => i,
+    Some(13) => if i == byteLen(b) then afterLastNewline(b, i - 1) else i,
     _ => afterLastNewline(b, i - 1)
   }
 
@@ -112,22 +113,22 @@ pure func quoteCountIsOdd(opts: CsvOptions, line: string) -> bool =
   listLength(split(line, opts.quote)) % 2 == 0
 
 -- One line of the file. A line that leaves a quoted field open waits for the lines after it.
-func readLine[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], line: string) -> Reader[a] =
+func readLine[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], line: string, ending: string) -> Reader[a] =
   match st.open {
     [] =>
       if isBlankLine(opts, line) && opts.skipEmptyLines then { st | acc: onBlank(st.acc) }
       else match parseCsvLine(opts, line) {
-        Err(CsvParseError(UnclosedQuote(_, _))) => { st | open: [line] },
+        Err(CsvParseError(UnclosedQuote(_, _))) => { st | open: [join("", [line, ending])] },
         Err(e) => { st | err: Some(e), stopped: true },
         Ok(row) => pushRow(onRow, st, row)
       },
     _ =>
       if quoteCountIsOdd(opts, line) then
-        match parseCsvLine(opts, join("\n", reverse(line :: st.open))) {
+        match parseCsvLine(opts, join("", reverse(line :: st.open))) {
           Err(e) => { st | err: Some(e), stopped: true },
           Ok(row) => pushRow(onRow, { st | open: [] }, row)
         }
-      else { st | open: line :: st.open }
+      else { st | open: (join("", [line, ending])) :: st.open }
   }
 
 func pushRow[a](onRow: (a, [string]) -> FoldStep[a], st: Reader[a], row: [string]) -> Reader[a] =
@@ -136,12 +137,23 @@ func pushRow[a](onRow: (a, [string]) -> FoldStep[a], st: Reader[a], row: [string
     Stop(final) => { st | acc: final, stopped: true }
   }
 
-func readLines[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], lines: [string]) -> Reader[a] =
-  match lines {
+-- LF splitting leaves the CR of CRLF on the last segment. A bare CR
+-- terminates a segment itself, including when it ends a chunk prefix.
+func readSegments[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], parts: [string], ending: string) -> Reader[a] =
+  if st.stopped then st else match parts {
     [] => st,
+    [last] => readLine(opts, onRow, onBlank, st, last, ending),
+    [last, ""] => readLine(opts, onRow, onBlank, st, last, join("", ["\r", ending])),
+    part :: rest => readSegments(opts, onRow, onBlank, readLine(opts, onRow, onBlank, st, part, "\r"), rest, ending)
+  }
+
+func readLines[a](opts: CsvOptions, onRow: (a, [string]) -> FoldStep[a], onBlank: a -> a, st: Reader[a], lines: [string], ending: string) -> Reader[a] =
+  if st.stopped then st else match lines {
+    [] => st,
+    [last] => readSegments(opts, onRow, onBlank, st, split(last, "\r"), ending),
     line :: rest =>
-      if st.stopped then st
-      else readLines(opts, onRow, onBlank, readLine(opts, onRow, onBlank, st, line), rest)
+      let next = readSegments(opts, onRow, onBlank, st, split(line, "\r"), "\n") in
+      readLines(opts, onRow, onBlank, next, rest, ending)
   }
 
 -- Fold over the records of a file. It reads chunks, not lines, because std/fs.foldLinesStep
@@ -152,19 +164,21 @@ func foldRecords[a](path: string, opts: CsvOptions, init: a, onRow: (a, [string]
     let cut = afterLastNewline(chunk, byteLen(chunk))
     if cut == 0 then Continue({ st | tail: concat(st.tail, chunk) })
     else {
-      let text = toString(concat(st.tail, bytesFrom(chunk, 0, cut - 1)))
-      let next = readLines(opts, onRow, onBlank, { st | tail: bytesFrom(chunk, cut, byteLen(chunk) - cut) }, split(text, "\n"))
+      let endsLF = byteAt(chunk, cut - 1) == Some(10)
+      let prefixLen = if endsLF then cut - 1 else cut
+      let text = toString(concat(st.tail, bytesFrom(chunk, 0, prefixLen)))
+      let next = readLines(opts, onRow, onBlank, { st | tail: bytesFrom(chunk, cut, byteLen(chunk) - cut) }, split(text, "\n"), if endsLF then "\n" else "")
       if next.stopped then Stop(next) else Continue(next)
     }
   } in
   match foldChunksStep(path, chunkSize(), start, onChunk) {
     Err(ioMsg) => Err(IoError(ioMsg)),
     Ok(st) => {
-      let last = if st.stopped || byteLen(st.tail) == 0 then st else readLine(opts, onRow, onBlank, st, toString(st.tail))
+      let last = if st.stopped || byteLen(st.tail) == 0 then st else readSegments(opts, onRow, onBlank, st, split(toString(st.tail), "\r"), "")
       match (last.err, last.open) {
         (Some(e), _) => Err(e),
         (None, []) => Ok(last.acc),
-        (None, open) => if last.stopped then Ok(last.acc) else match parseCsvLine(opts, join("\n", reverse(open))) {
+        (None, open) => if last.stopped then Ok(last.acc) else match parseCsvLine(opts, join("", reverse(open))) {
           Err(e) => Err(e),
           Ok(_) => Ok(last.acc)
         }
