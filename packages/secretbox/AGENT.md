@@ -4,7 +4,9 @@ Layer 1 pure authenticated encryption & KDF envelope (`[effects] max = []`, zero
 
 This is **not** the NaCl/libsodium `secretbox` construction and cannot exchange boxes with it: it uses AES-256-GCM with a 12-byte nonce and its own `sbx1.` text format. Never reuse a nonce with the same key.
 
-**Requires AILANG >=1.7.0 (`std/crypto`)** — uses `aesGcmEncrypt`, `aesGcmDecrypt`, `hkdfSha256`, and `pbkdf2Sha256` with explicit nonces, salts, and AAD (zero hidden `Rand` or `Clock` effects).
+**Requires AILANG >=1.9.0 (`std/crypto`, `std/bytes.toStringChecked`)** — uses `aesGcmEncrypt`, `aesGcmDecrypt`, `hkdfSha256`, and `pbkdf2Sha256` with explicit nonces, salts, and AAD (zero hidden `Rand` or `Clock` effects).
+
+`openString` returns `Err(InvalidFormat(_))` when the decrypted bytes are not valid UTF-8. Use `open` for binary data.
 
 ## Import Paths
 
