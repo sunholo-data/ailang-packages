@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+DOCX output now honors whole percentage image widths from 1% to 100% of the template column. A width alone preserves the image aspect ratio.
+
 ## 0.2.0
 
 `written` makes docx, pptx, xlsx, odt, ods and odp files from Markdown, with pictures, in one of six looks or that of your own template. `edited` changes words in a docx and

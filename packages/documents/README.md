@@ -40,6 +40,7 @@ template: modern
 
 - **`template`** is one of the looks that come with this, `minimal`, `modern` or `classic` for Word and `paper`, `bold` or `midnight` for slides, or a
   file of your own (`docx`, `pptx` or `odt`), such as a letterhead. The first of each is used if you name none.
+- **Word image widths** can use a percentage of the template column. Put `![Prices](chart.png){width=50%}` in its own paragraph. Use a whole number from 1 to 100. Omit the height to keep the aspect ratio.
 - **A document that is there already is left alone**, unless the top says `replace: true`. It may have a layout and comments that the Markdown doesn't.
 - **In slides, `---` starts the next one.**
 - **In sheets, each table is one**, and columns of numbers and dates are stored as such. Formulas are stored as text.
