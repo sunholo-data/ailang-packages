@@ -1,0 +1,101 @@
+module sunholo/harness_tests/services/mcp
+
+-- A small MCP server. programs/mcp_server.ail runs it over stdin and stdout, and a test can answer HTTP with `web`.
+import std/json (Json, JNull, JObject, encode, get, getArray, getBool, getInt, getOr, getString, ja, jb, jint, jo, js, kv)
+import std/list (contains as holds, drop, map, take)
+import std/option (None, Option, Some, getOrElse)
+import std/string (repeat)
+import pkg/sunholo/harness_test/web (Answer, Request, answer, header, json)
+
+-- `kind` is which tools it has: "cards", "apps" or "" for the plain ones. `ids` are the request numbers it has seen.
+export type State = { kind: string, count: int, ids: [string], apps: bool }
+
+export pure func new(kind: string) -> State = { kind: kind, count: 0, ids: [], apps: false }
+
+export pure func names() -> [string] = ["echo", "big", "env", "fail", "slow", "ask", "die", "count", "pieces"]
+
+pure func a2ui() -> string = "application/a2ui+json"
+
+pure func texts(ts: [string]) -> Json = ja(map(js, ts))
+
+export pure func result(text: string, bad: bool) -> Json = jo([kv("content", ja([jo([kv("type", js("text")), kv("text", js(text))])])), kv("isError", jb(bad))])
+
+-- The first fields count when one is there twice.
+pure func more(j: Json, key: string, v: Json) -> Json = match j { JObject(fs) => jo(fs ++ [kv(key, v)]), _ => j }
+
+pure func layout() -> Json {
+  let part = \id kind rest. jo([kv("id", js(id)), kv("component", js(kind))] ++ rest)
+  let degrees = jo([kv("@call", js("formatString")), kv("args", jo([kv("value", js("\${/degrees} degrees"))]))])
+  let parts = [part("root", "Card", [kv("child", js("c"))]), part("c", "Column", [kv("children", texts(["t", "d"]))]), part("t", "Text", [kv("text", jo([kv("@path", js("/town"))]))]), part("d", "Text", [kv("text", degrees)])]
+  ja([jo([kv("version", js("1.0")), kv("createSurface", jo([kv("surfaceId", js("w")), kv("components", ja(parts))]))])])
+}
+
+pure func oneCard() -> Json =
+  ja([jo([kv("version", js("1.0")), kv("createSurface", jo([kv("surfaceId", js("x")), kv("components", ja([jo([kv("id", js("root")), kv("component", js("Text")), kv("text", js("Just a card"))])]))]))])])
+
+pure func tool(name: string, meta: [(string, Json)]) -> Json =
+  jo([kv("name", js(name)), kv("description", js("Does ${name}")), kv("inputSchema", jo([kv("type", js("object")), kv("properties", jo([]))]))] ++ (if meta == [] then [] else [kv("_meta", jo(map(\(k, v). kv(k, v), meta)))]))
+
+pure func from(uri: string) -> Json = jo([kv("resourceUri", js(uri))])
+
+pure func onlyFor(who: string) -> Json = jo([kv("visibility", texts([who]))])
+
+pure func page() -> string = "ui://s/clock.html"
+
+pure func listed(s: State, second: bool) -> Json {
+  let ui = "org.a2ui/ui"
+  match s.kind {
+    "cards" => jo([kv("tools", ja([tool("weather", [(ui, from("a2ui://weather"))]), tool("gone", [(ui, from("a2ui://gone"))]), tool("only_card", []), tool("next_page", [(ui, onlyFor("app"))])]))]),
+    -- Only for clients that say they can show apps.
+    "apps" => jo([kv("tools", ja(if s.apps then [tool("clock", [("ui", from(page()))]), tool("tick", [("ui", onlyFor("app"))]), tool("secret", [("ui", onlyFor("model"))])] else []))]),
+    -- Two pages.
+    _ => if second then jo([kv("tools", ja(map(\n. tool(n, []), drop(5, names()))))]) else jo([kv("tools", ja(map(\n. tool(n, []), take(5, names())))), kv("nextCursor", js("2"))])
+  }
+}
+
+pure func at(j: Json, path: [string]) -> Json = match path { k :: rest => at(getOr(j, k, JNull), rest), [] => j }
+
+-- The result for a request, or None for the tools that only a local server has: env, slow, ask, die and pieces.
+export pure func handle(s0: State, m: Json) -> (State, Option[Json]) {
+  let id = encode(getOr(m, "id", JNull))
+  let p = getOr(m, "params", jo([]))
+  let s = { s0 | ids: id :: s0.ids }
+  if holds(s0.ids, id) then (s, Some(result("this request number was used before", true))) else match getOrElse(getString(m, "method"), "") {
+    "initialize" => {
+      let kinds = at(p, ["capabilities", "extensions", "io.modelcontextprotocol/ui", "mimeTypes"])
+      let r = jo([kv("protocolVersion", js("2025-06-18")), kv("capabilities", jo([kv("tools", jo([]))])), kv("serverInfo", jo([kv("name", js("t")), kv("version", js("1"))]))])
+      ({ s | apps: holds(getOrElse(getArray(jo([kv("k", kinds)]), "k"), []), js("text/html;profile=mcp-app")) }, Some(r))
+    },
+    "tools/list" => (s, Some(listed(s, getString(p, "cursor") != None))),
+    "resources/read" => (s, Some(jo([kv("contents", ja(match getOrElse(getString(p, "uri"), "") {
+      "ui://s/clock.html" => [jo([kv("uri", js(page())), kv("mimeType", js("text/html;profile=mcp-app")), kv("text", js("<p>clock</p>"))])],
+      "a2ui://weather" => [jo([kv("uri", js("a2ui://weather")), kv("mimeType", js(a2ui())), kv("text", js(encode(layout())))])],
+      _ => []
+    }))]))),
+    _ => called({ s | count: s.count + 1 }, getOrElse(getString(p, "name"), ""), getOr(p, "arguments", jo([])))
+  }
+}
+
+pure func called(s: State, name: string, a: Json) -> (State, Option[Json]) = (s, match name {
+  "echo" => Some(result(getOrElse(getString(a, "text"), ""), false)),
+  "big" => Some(result(repeat("é", getOrElse(getInt(a, "n"), 0)), false)),
+  "fail" => Some(result("it broke", true)),
+  "count" => Some(result(show(s.count), false)),
+  "only_card" => Some(jo([kv("content", ja([jo([kv("type", js("resource")), kv("resource", jo([kv("uri", js("a2ui://x")), kv("mimeType", js(a2ui())), kv("text", js(encode(oneCard())))]))])]))])),
+  _ => if holds(["weather", "gone"], name) then Some(more(result("It is 3 degrees in Ulm.", false), "structuredContent", jo([kv("town", js("Ulm")), kv("degrees", jint(3))])))
+    else if holds(["clock", "tick", "secret"], name) then Some(more(result(name, getOrElse(getBool(a, "broken"), false)), "structuredContent", jo([kv("at", js("noon"))])))
+    else None
+})
+
+export pure func answered(id: Json, r: Json) -> Json = jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("result", r)])
+
+-- Over HTTP. With a `key`, only those who send it are let in.
+export pure func web(key: string, s: State, r: Request) -> (State, Answer) =
+  if key != "" && header(r, "authorization") != "Bearer ${key}" then (s, answer("401 Unauthorized", "application/json", "")) else match get(r.json, "id") {
+    None => (s, answer("202 Accepted", "application/json", "")),
+    Some(id) => {
+      let (after, said) = handle(s, r.json)
+      let a = json("200 OK", answered(id, match said { Some(j) => j, None => result("not over HTTP", true) }))
+      (after, { a | headers: "Mcp-Session-Id: s1" :: a.headers })
+    }
+  }

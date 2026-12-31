@@ -1,0 +1,92 @@
+module sunholo/harness_tests/programs/mcp_server
+
+-- A local MCP server for ../mcp_servers.ail, on stdin and stdout: KIND, and then arguments that it only tells about.
+import std/bytes (toString)
+import std/clock (sleep)
+import std/env (getArgs, getEnvOr, hasEnv)
+import std/fs (appendFile, fileExists)
+import std/io (eprintln, exit, flush, print, println, readLineOpt)
+import std/json (Json, JNull, decode, encode, getInt, getOr, getString, has, ja, jb, jint, jo, js, keys, kv)
+import std/list (drop, filterE, forEachE, map, range, reverse, sortBy)
+import std/option (None, Some, getOrElse)
+import std/process (exec)
+import std/result (Err, Ok)
+import std/string (compare, length, split, substring, trim)
+import sunholo/harness_tests/services/mcp (State, answered, handle, new, result)
+
+func out(j: Json) -> () ! {IO} {
+  println(encode(j))
+  flush()
+}
+
+pure func about(method: string, id: Json) -> Json = jo([kv("jsonrpc", js("2.0")), kv("id", id), kv("method", js(method))])
+
+func heardKeys() -> Json ! {IO} = match readLineOpt() {
+  Some(l) => match decode(l) { Ok(j) => ja(map(js, sortBy(compare, keys(j)))), Err(e) => js(e) },
+  None => js("nothing")
+}
+
+func folder() -> string ! {Process} = match exec("pwd", []) {
+  Ok(o) => match reverse(split(trim(toString(o.stdout)), "/")) { n :: _ => n, [] => "" },
+  Err(_) => ""
+}
+
+-- The tools that need more than the message.
+func own(name: string, m: Json) -> () ! {IO, Env, Process, Clock} {
+  let id = getOr(m, "id", JNull)
+  let say = \t. out(answered(id, result(t, false)))
+  match name {
+    -- Never the values.
+    "env" => say(encode(jo([kv("kept", jb(hasEnv("MCP_KEPT"))), kv("keys", ja(map(js, filterE(hasEnv, ["OPENAI_API_KEY", "SECRET", "MCP_TOKEN"])))), kv("token", jb(getEnvOr("TOKEN", "") == "it's $a secret")),
+      kv("args", ja(map(js, drop(1, getArgs())))), kv("cwd", js(folder()))]))),
+    "slow" => {
+      sleep(getOrElse(getInt(getOr(getOr(m, "params", jo([])), "arguments", jo([])), "s"), 0) * 1000)
+      say("slow done")
+    },
+    "die" => {
+      eprintln("I am dying")
+      exit(3)
+    },
+    -- Asks the client first, and waits for both answers.
+    "ask" => {
+      out(about("ping", jint(1)))
+      out(about("roots/list", js("r")))
+      let one = heardKeys()
+      let two = heardKeys()
+      say(encode(ja([one, two])))
+    },
+    _ => {
+      let l = "${encode(answered(id, result("in pieces", false)))}\n"
+      forEachE(\i. {
+        print(substring(l, i * 20, if (i + 1) * 20 < length(l) then (i + 1) * 20 else length(l)))
+        flush()
+        sleep(10)
+      }, range(0, (length(l) + 19) / 20))
+    }
+  }
+}
+
+func serve(s: State) -> () ! {IO, Env, Process, Clock} = match readLineOpt() {
+  None => (),
+  Some(l) => match decode(l) {
+    Ok(m) if has(m, "id") && has(m, "method") => {
+      let (after, r) = handle(s, m)
+      match r {
+        Some(j) => {
+          out(jo([kv("jsonrpc", js("2.0")), kv("method", js("notifications/progress")), kv("params", jo([]))]))
+          out(answered(getOr(m, "id", JNull), j))
+        },
+        None => own(getOrElse(getString(getOr(m, "params", jo([])), "name"), ""), m)
+      }
+      serve(after)
+    },
+    _ => serve(s)
+  }
+}
+
+export func main() -> () ! {IO, Env, FS, Process, Clock} {
+  if fileExists("starts") then appendFile("starts", "x") else ()
+  println("this is not JSON")
+  flush()
+  serve(new(match getArgs() { k :: _ => k, [] => "" }))
+}

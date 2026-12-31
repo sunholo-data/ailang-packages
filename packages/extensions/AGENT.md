@@ -7,6 +7,7 @@
 - `sunholo/extensions/file` (pure): `changes`, `findTool`, `withBuiltIns`, `hooked`, `commandOf`, `findCommand`, `commandList`; types `Extension`, `Tool`.
 - `sunholo/extensions/hook` (pure): `onCall`, `onResult`, `onStream`, `onCompact`, `onHandoff`, `command`, `all`; type `Hook`.
 - `sunholo/extensions/guide` (pure): `guide`.
+- `sunholo/extensions/own` (`FS`, `Process`): `reload`, `call`, `isOwn`, `guide`, `onlyFiles`; type `Own`.
 
 ## Use
 
@@ -24,6 +25,28 @@ let out = if no != "" then "error: ${no}" else rewrite(host, exts, c.name, c.arg
 let exts2 = reload(host, exts)              -- so that a tool just written is there for the next step
 let news = changes(exts, exts2)             -- tell the person, and add it to the result for the model
 ```
+
+## Tools the model writes without asking
+
+```ailang
+import pkg/sunholo/extensions/own as Own (Own, onlyFiles)
+
+let own = { ailang: "ailang", root: cwd, dir: "${cwd}/.my-agent/${session}", scratch: "${home}/.my-agent/run-${show(getPid())}", keep: buildNames(), policy: onlyFiles(), taken: [] }
+
+-- At the start: add Own.guide(own) to the system prompt.
+-- Wherever you reload: one list, the person's extensions first.
+let theirs = reload(host, exts)
+let exts2 = theirs ++ Own.reload({ own | taken: namesOfAllOtherTools }, exts)
+-- For each call that findTool(exts, c.name) finds:
+if Own.isOwn(own, t) then Own.call(own, t, c.arguments, 120000) else call(host, t, c.arguments, 120000)
+```
+
+- `policy` is what the person agreed to: an AILANG policy file without `entry`, `fs_sandbox` and `security_mode`, which are set for each
+  run. Naming one of them again is an error, so a policy can't loosen them. `onlyFiles()` allows `FS` in `root`, `Clock` and `Rand`.
+- `dir` must be inside `root`, because AILANG runs nothing from outside it. It gets a `.gitignore`. `scratch` must be outside `root`.
+- A tool that needs more is not loaded, and `changes` says what is missing.
+- `security_mode` is always `restricted`, which leaves out `Env`, `Secret` and nearly all commands.
+- Own tools are no way around a limit, and no limit for the rest: what your other tools may do is up to you.
 
 ## Hooks
 

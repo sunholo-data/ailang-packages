@@ -4,6 +4,9 @@
 
 Local only; never published.
 
+- **social_dynamics 0.5.0 (2026-12-29).** The lab required 0.4.1 while crew_core
+  0.8.0 needs 0.5.0, so `ailang lock` found no common version and `make deps`
+  failed. Both now name 0.5.0.
 - **AILANG v1.0 (2026-12-07).**
   - `crew-watch` now grants `AI`. `native_watch.main` declares it, and AILANG v1.0
     refuses to start a `[bin]` shim whose grant is narrower than its entry's effect

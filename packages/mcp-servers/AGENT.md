@@ -1,5 +1,7 @@
 # sunholo/mcp_servers
 
+- `pool.callWithCards` is `call` with the cards a tool sent for the person (A2UI 1.0): `text` is Markdown, `messages` is for a program that draws A2UI. Clean the text before it goes to a terminal.
+- With `apps: true` in `Place`, `callWithCards` also gives the `app` a tool answered with, for `sunholo/mcp_apps`. `pool.request` sends what the app asks to its server.
 - `config.ailang()` is AILANG's own server: documentation, examples, feedback. `pool.extra(files, [ailang()])` gives it unless the person's files name `ailang`.
 - `pool`: `read`, `find`, `call`, `refresh`, `stop`. This is all a harness needs, with `schemas` below.
 - `offer` (pure): `schemas` for the model, `meant` for what a call means, `answer` for a result as text.
@@ -11,7 +13,7 @@
 import pkg/sunholo/mcp_servers/offer (schemas)
 import pkg/sunholo/mcp_servers/pool (call, find, read, stop)
 
-let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), keep: [], client: "My agent", page: "" }
+let place = { dir: "${home}/.my-agent/mcp", id: show(getPid()), keep: [], client: "My agent", page: "", apps: false }
 let (servers, wrong) = read(["${home}/.my-agent/mcp.json"])
 let (found, bad) = find(place, servers)      -- once for each session; show `wrong ++ bad` to the person
 -- Offer schemas(found, 12). For a tool call: call(place, found, 12, name, arguments) is Some(answer), or None if it isn't theirs.

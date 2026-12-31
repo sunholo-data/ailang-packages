@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  AILANG_VERSION: v1.10.0
+
+jobs:
+  packages-ci:
+    name: Package manifest & changed-package check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate all package manifests (ailang.toml)
+        run: |
+          python3 - <<'PY'
+          import glob, sys, tomllib
+
+          manifests = sorted(glob.glob("packages/*/ailang.toml"))
+          errors = []
+          for path in manifests:
+              try:
+                  with open(path, "rb") as f:
+                      data = tomllib.load(f)
+                  pkg = data.get("package", {})
+                  if not pkg.get("name") or not pkg.get("version"):
+                      errors.append(f"{path}: missing [package].name or [package].version")
+              except Exception as exc:
+                  errors.append(f"{path}: {exc}")
+
+          print(f"Validated {len(manifests)} package manifests.")
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          PY
+
+      - name: Detect changed packages
+        id: changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FILES=$(git diff --name-only "$PR_BASE" "$PR_HEAD")
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            FILES=$(git diff --name-only "$PUSH_BEFORE" "$PUSH_SHA")
+          else
+            FILES=""
+          fi
+
+          PKGS=""
+          for pkg in $(printf '%s\n' "$FILES" | awk -F/ '$1 == "packages" && NF >= 3 { print $2 }' | sort -u); do
+            if [ -f "packages/$pkg/ailang.toml" ]; then
+              PKGS="$PKGS $pkg"
+            fi
+          done
+          PKGS=$(echo "$PKGS" | xargs || true)
+          echo "packages=$PKGS" >> "$GITHUB_OUTPUT"
+          if [ -z "$PKGS" ]; then
+            echo "No packages/ changes detected — manifest check only."
+          else
+            echo "Changed packages: $PKGS"
+          fi
+
+      - name: Install AILANG and Z3
+        if: steps.changed.outputs.packages != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q z3
+          mkdir -p "$RUNNER_TEMP/ailang"
+          gh release download "$AILANG_VERSION" --repo sunholo-data/ailang \
+            -p linux.x64.ailang.tar.gz -p SHA256SUMS -D "$RUNNER_TEMP/ailang"
+          (cd "$RUNNER_TEMP/ailang" && sha256sum --ignore-missing -c SHA256SUMS && tar xzf linux.x64.ailang.tar.gz)
+          echo "$RUNNER_TEMP/ailang" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ailang/ailang" --version
+
+      - name: Check and test changed packages
+        if: steps.changed.outputs.packages != ''
+        env:
+          CHANGED_PKGS: ${{ steps.changed.outputs.packages }}
+        run: |
+          fail=0
+          for pkg in $CHANGED_PKGS; do
+            echo "::group::ailang check packages/$pkg"
+            if ! ailang check --package "packages/$pkg"; then
+              echo "::error::ailang check failed for packages/$pkg"
+              fail=1
+            fi
+            echo "::endgroup::"
+
+            echo "::group::ailang test packages/$pkg"
+            if ! ailang test --package --allow-skips "packages/$pkg"; then
+              echo "::error::ailang test failed for packages/$pkg"
+              fail=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $fail
