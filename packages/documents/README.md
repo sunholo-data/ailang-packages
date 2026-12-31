@@ -40,6 +40,7 @@ template: modern
 
 - **`template`** is one of the looks that come with this, `minimal`, `modern` or `classic` for Word and `paper`, `bold` or `midnight` for slides, or a
   file of your own (`docx`, `pptx` or `odt`), such as a letterhead. The first of each is used if you name none.
+- **Word letterheads** support `header-sub`, `page-fields` and `heading-map` in the same block. See the [letterhead example](AGENT.md#word-letterheads).
 - **A document that is there already is left alone**, unless the top says `replace: true`. It may have a layout and comments that the Markdown doesn't.
 - **In slides, `---` starts the next one.**
 - **In sheets, each table is one**, and columns of numbers and dates are stored as such. Formulas are stored as text.

@@ -2,13 +2,15 @@ module sunholo/documents/write
 
 -- Makes Word, PowerPoint, Excel and OpenDocument files from Markdown, and changes words in a Word file.
 import std/fs (fileExists, mkdirAllResult, readFileBase64, removeFileResult, renameFileResult)
-import std/list (any, filter, flatMapE, length as count, map, nthOr, take)
+import std/list (any, filter, flatMap, flatMapE, length as count, map, nthOr, take)
 import std/option (None, Option, Some)
 import std/package (assetPath)
+import std/regex (compile, isMatch)
 import std/result (Err, Ok, Result)
-import std/string (find, join, length, split, startsWith, substring, toLower, trim)
+import std/string (find, join, length, split, startsWith, substring, stringToInt, toLower, trim)
 import pkg/sunholo/ailang_parse/services/docx_edit (docxEditApply, docxEditEmptyOps)
-import pkg/sunholo/ailang_parse/services/docx_generator (generateDocxWithReferenceResult)
+import pkg/sunholo/ailang_parse/services/docx_generator (generateDocxWithOptionsResult)
+import pkg/sunholo/ailang_parse/services/docx_template (DocxRefOptions, docxRefOptionsNone)
 import pkg/sunholo/ailang_parse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
 import pkg/sunholo/ailang_parse/services/odp_generator (generateOdpResult)
 import pkg/sunholo/ailang_parse/services/ods_generator (generateOdsResult)
@@ -44,13 +46,51 @@ func templateFor(kind: string, named: string) -> Result[string, string] ! {FS} {
 -- The value of `key:` in the lines between the first two `---`, or "".
 export pure func setting(markdown: string, key: string) -> string ! {}
 tests [(("---\ntitle: Tea\nTemplate: \"a b.docx\"\n---\nx", "template"), "a b.docx"), (("---\na: 1\n---\nreplace: true", "replace"), ""), (("replace: true", "replace"), ""), (("---\nreplace: true", "replace"), "")] {
+  nthOr(settings(markdown, key), 0, "")
+}
+
+pure func settings(markdown: string, key: string) -> [string] {
   let rest = if startsWith(markdown, "---\n") then substring(markdown, 4, length(markdown)) else ""
   let end = find(rest, "\n---")
   let rows = if end < 0 then [] else filter(\l. startsWith(toLower(trim(l)), "${key}:"), split(substring(rest, 0, end), "\n"))
-  let row = trim(nthOr(rows, 0, ""))
+  map(\line. settingValue(trim(line), key), rows)
+}
+
+pure func settingValue(row: string, key: string) -> string {
   let value = if row == "" then "" else trim(substring(row, length(key) + 1, length(row)))
   let n = length(value)
   if n > 1 && startsWith(value, "\"") && substring(value, n - 1, n) == "\"" then substring(value, 1, n - 1) else value
+}
+
+-- Only the first equals sign separates the two sides. A blank replacement deletes text.
+pure func assignment(value: string) -> (string, string)
+ensures { match result { (key, val) => length(key) + length(val) <= length(value) } }
+tests [("a=b=c", ("a", "b=c")), ("old=", ("old", "")), ("bad", ("", ""))] {
+  let at = find(value, "=")
+  if at < 0 then ("", "") else (trim(substring(value, 0, at)), trim(substring(value, at + 1, length(value))))
+}
+
+pure func heading(value: string) -> (int, string) = match assignment(value) {
+  (level, style) => match stringToInt(level) { Some(n) => (n, style), None => (0, style) }
+}
+
+pure func validHeading(entry: (int, string)) -> bool = match entry {
+  (level, style) => level >= 1 && level <= 6 && match compile("^[a-zA-Z0-9_.-]+$") {
+    Ok(pattern) => isMatch(pattern, style), Err(_) => false
+  }
+}
+
+-- Read only the Markdown front matter. Refuse invalid options before writing a file.
+export pure func docxOptions(markdown: string) -> Result[DocxRefOptions, string] ! {}
+ensures { match result { Err(e) => e != "", Ok(opts) => not any(\p. match p { (old, _) => old == "" }, opts.headerSubs) } }
+{
+  let subs = map(assignment, settings(markdown, "header-sub"))
+  let headings = map(heading, flatMap(\value. split(value, ","), settings(markdown, "heading-map")))
+  let fields = settings(markdown, "page-fields")
+  if any(\p. match p { (old, _) => old == "" }, subs) then Err("header-sub needs OLD=NEW")
+  else if any(\h. not validHeading(h), headings) then Err("heading-map needs levels 1 to 6 and style IDs, e.g. 1=Title,2=Heading1")
+  else if fields != [] && fields != ["true"] && fields != ["false"] then Err("page-fields needs one true or false value")
+  else Ok({ headerSubs: subs, headingMap: headings, pageFields: fields == ["true"] })
 }
 
 pure func folderOf(path: string) -> string tests [("a/b.docx", "a"), ("b.docx", "."), ("/b.docx", "/")] {
@@ -101,23 +141,27 @@ ensures { match result { Ok(s) => s != "", Err(e) => e != "" } }
 = match kindOf(path) {
   Some(kind) if canMake(kind) => {
     let named = setting(markdown, "template")
+    let options = if kind == "docx" then docxOptions(markdown) else Ok(docxRefOptionsNone())
     if fileExists(path) && setting(markdown, "replace") != "true" then Err("it is there already, and making it anew would lose its layout, comments and all else that is not in your Markdown. Use another name, or put `replace: true` between `---` lines at the top")
-    else match (templateFor(kind, named), mkdirAllResult(folderOf(path))) {
-      (Err(e), _) => Err(e),
-      (_, Err(e)) => Err(e),
-      (Ok(template), Ok(_)) => {
-        let body = withPictures(folderOf(path), parseMarkdown(markdown))
-        let doc = { format: "markdown", filename: path, metadata: parseMarkdownMeta(markdown), blocks: body.blocks }
-        match swapIn(path, \out. match kind {
-          "docx" => generateDocxWithReferenceResult(doc, out, template, 0, ""),
-          "pptx" => generatePptxWithReferenceResult(doc, out, "", template),
-          "xlsx" => generateXlsxResult(doc, out),
-          "odt" => generateOdtWithReferenceResult(doc, out, template),
-          "ods" => generateOdsResult(doc, out),
-          _ => generateOdpResult(doc, out)
-        }) {
-          Err(e) => Err(if e == "" then "it could not be made" else e),
-          Ok(_) => Ok("made ${path} from the Markdown${if named == "" then "" else ", with the look of ${named}"}${if count(body.missing) == 0 then "" else ". These pictures could not be put in: ${join(", ", body.missing)}"}")
+    else match options {
+      Err(e) => Err(e),
+      Ok(opts) => match (templateFor(kind, named), mkdirAllResult(folderOf(path))) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(template), Ok(_)) => {
+          let body = withPictures(folderOf(path), parseMarkdown(markdown))
+          let doc = { format: "markdown", filename: path, metadata: parseMarkdownMeta(markdown), blocks: body.blocks }
+          match swapIn(path, \out. match kind {
+            "docx" => generateDocxWithOptionsResult(doc, out, template, 0, "", opts),
+            "pptx" => generatePptxWithReferenceResult(doc, out, "", template),
+            "xlsx" => generateXlsxResult(doc, out),
+            "odt" => generateOdtWithReferenceResult(doc, out, template),
+            "ods" => generateOdsResult(doc, out),
+            _ => generateOdpResult(doc, out)
+          }) {
+            Err(e) => Err(if e == "" then "it could not be made" else e),
+            Ok(_) => Ok("made ${path} from the Markdown${if named == "" then "" else ", with the look of ${named}"}${if count(body.missing) == 0 then "" else ". These pictures could not be put in: ${join(", ", body.missing)}"}")
+          }
         }
       }
     }
