@@ -1,6 +1,6 @@
 # sunholo/billing_service_api
 
-Serve billing routes for checkout, the customer portal, proposals, Stripe webhooks and entitlements. The package allows `Net`, `FS`, `Env` and `IO`.
+Serve billing routes for checkout, the customer portal, proposals, Stripe webhooks and entitlements. The package allows `Net`, `FS`, `Env`, `IO` and `Clock`. Account routes need a Firebase ID token in `Authorization: Bearer`.
 
 From an AILANG project beside the `ailang-packages` checkout, run
 

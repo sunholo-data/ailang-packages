@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+Checkout, portal and customer requests are built with `urlEncodeForm`, so URLs with a query string and emails with `+` reach Stripe unchanged. Signatures are the same.
+
 ## 0.1.7
 
 `stripe_event_mapper.ail` imports `length` from `std/string` for the contract of `jsonStr`. The adapter code is unchanged.
