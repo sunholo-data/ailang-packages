@@ -62,7 +62,7 @@ let pairs = parseDotenv("PORT=8080 # server\nDEBUG=true\n")
 - `optionalInt`, `optionalFloat`, and `optionalBool` return `Ok(defaultValue)` only when the variable is unset or empty; malformed values return `Err(...)` instead of silently falling back.
 - Boolean parsing accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` (case-insensitive after trimming).
 - `parseDotenv` handles blank lines, `#` comments, optional `export ` prefix, single- and double-quoted values (`\n`, `\r`, `\t`, `\"`, `\\` escapes inside double quotes), inline ` #` comments on unquoted values, and CRLF/LF endings.
-- `.env` keys are `[A-Za-z0-9_]+` and **may start with a digit** (`1A=2` parses with key `1A`). This is agreed with `sunholo/dotenv` 0.1.1 and matches python-dotenv; POSIX shells cannot `export` such names, so prefer a leading letter or `_` if the value must reach a shell.
+- `.env` keys are `[A-Za-z0-9_.-]+` and **may start with a digit** (`1A=2` parses with key `1A`). This is agreed with `sunholo/dotenv` 0.1.1 and matches python-dotenv; POSIX shells cannot `export` such names, so prefer a leading letter or `_` if the value must reach a shell.
 
 ## When to use `sunholo/dotenv` instead
 
