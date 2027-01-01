@@ -3,7 +3,8 @@
 -- GET /billing/me/entitlements?period=2026_12
 -- Authorization: Bearer <Firebase ID token>
 --
--- Returns the caller's current effective entitlements.
+-- Returns the caller's current effective entitlements, or 502 when they
+-- cannot be read.
 
 module sunholo/billing_service_api/entitlements_handler
 
@@ -13,11 +14,13 @@ import std/option (Some, None, getOrElse)
 import std/string (intToStr)
 import pkg/sunholo/billing_store/entitlements_repo (getEntitlements)
 import pkg/sunholo/billing_store/usage_repo (getUsage)
-import pkg/sunholo/billing_entitlements/entitlement (freeEntitlements)
+import pkg/sunholo/billing_store/lookup (isMissing)
+import pkg/sunholo/billing_entitlements/entitlement (Entitlements, freeEntitlements)
 import pkg/sunholo/billing_entitlements/plan (Plan, parseCatalog)
+import pkg/sunholo/billing_entitlements/usage_policy (Usage)
 import pkg/sunholo/config/loader (optionalEnv)
 import pkg/sunholo/billing_entitlements/quota_policy (remainingRequests, remainingUnits, requestUsagePercent)
-import ./caller (Caller, HttpRequest, HttpResponse, callerId, failure, requireCaller, success, usagePeriod)
+import ./caller (Caller, HttpRequest, HttpResponse, callerId, failure, requireCaller, success, upstreamFailure, usagePeriod)
 
 @raw
 @route("GET", "/billing/me/entitlements")
@@ -31,21 +34,27 @@ export func handleGetEntitlements(request: HttpRequest) -> HttpResponse ! {Net, 
       }
   }
 
-func entitlementsFor(caller: Caller, currentPeriod: string) -> HttpResponse ! {Net, FS, Env} =
+func entitlementsFor(caller: Caller, currentPeriod: string) -> HttpResponse ! {Net, FS, Env, IO} =
   let principalId = callerId(caller)
-  in
-  -- Load entitlements (fall back to free tier from config if not found)
-  let catalog = parseCatalog(optionalEnv("BILLING_PLAN_CATALOG", "[]"))
-  in let ent = match getEntitlements(principalId) {
-    Ok(e) => e,
-    Err(_) => freeEntitlements(principalId, catalog)
+  in match planFor(principalId) {
+    Err(e) => upstreamFailure("Could not read your plan", e),
+    Ok(ent) => match getUsage(principalId, currentPeriod) {
+      Err(e) => upstreamFailure("Could not read your usage", e),
+      Ok(usage) => planAndUsage(ent, usage)
+    }
   }
-  in -- Load current usage
-  let usage = match getUsage(principalId, currentPeriod) {
-    Ok(u) => u,
-    Err(_) => { unitsCompleted: 0, requests: 0, bytesProcessed: 0, subUnits: 0 }
+
+-- No record means the free plan from the catalog.
+func planFor(principalId: string) -> Result[Entitlements, string] ! {Net, FS, Env} =
+  match getEntitlements(principalId) {
+    Ok(ent) => Ok(ent),
+    Err(e) =>
+      if isMissing(e) then Ok(freeEntitlements(principalId, parseCatalog(optionalEnv("BILLING_PLAN_CATALOG", "[]"))))
+      else Err(e)
   }
-  in let requestsLeft = remainingRequests(ent, usage.requests)
+
+pure func planAndUsage(ent: Entitlements, usage: Usage) -> HttpResponse =
+  let requestsLeft = remainingRequests(ent, usage.requests)
   in let unitsLeft = remainingUnits(ent, usage.unitsCompleted)
   in let usagePct = requestUsagePercent(ent, usage.requests)
   in success(jo([

@@ -19,6 +19,7 @@ CATALOG = [{"key": k, "name": k, "monthlyRequestLimit": n, "monthlyUnitLimit": n
            for k, n in [("free", 1), ("pro_monthly", 2), ("business_monthly", 3)]]
 docs, stripe_calls, certs = {}, [], {}
 broken = set()  # collections whose writes fail
+unreadable = {}  # collection: status its reads fail with
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -37,6 +38,7 @@ class Upstream(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/keys": return self.reply(200, certs)
         name = self.path.split("/documents/")[-1]
+        if name.split("/")[0] in unreadable: return self.reply(unreadable[name.split("/")[0]], {"error": "Document not found: no access"})
         if name in docs: return self.reply(200, {"fields": docs[name]})
         self.reply(404, {"error": "missing"})
 
@@ -286,6 +288,38 @@ def main():
         gone["data"]["object"]["status"] = "canceled"
         hook(gone)
         check("cancelling ends the plan", plan("erin") == "free", plan("erin"))
+
+        print("a record that cannot be read is not a missing one")
+        mine = json.loads(call("POST", "/billing/proposals", bob, {"targetPlan": "pro_monthly", "requestId": "r1"})[1])["proposalId"]
+        reads = [("entitlements", "GET", "/billing/me/entitlements?period=2026_12", None), ("usage", "GET", "/billing/me/entitlements?period=2026_12", None),
+                 ("billing_customers", "POST", "/billing/checkout-session", {"priceId": "price_1", **urls}),
+                 ("billing_customers", "POST", "/billing/portal-session", {"returnUrl": "https://site.test/"}),
+                 ("billing_customers", "POST", f"/billing/proposals/{mine}/approval-link", urls),
+                 ("payment_proposals", "GET", f"/billing/proposals/{mine}", None), ("payment_proposals", "POST", f"/billing/proposals/{mine}/approval-link", urls)]
+        before = dict(docs)
+        stripe_calls.clear()
+        for name, method, path, body in reads:
+            got = []
+            for status in [403, 500]:
+                unreadable[name] = status
+                got.append(call(method, path, bob, body))
+                unreadable.clear()
+            check(f"{name}: {path.split('?')[0].replace(mine, 'id')} answers 502", all(s == 502 and "no access" not in r for s, r in got), got)
+        check("no second customer, and nothing changed", not stripe_calls and docs == before, stripe_calls)
+        got = [call(m, p, bob, b)[0] for _, m, p, b in reads]
+        check("they work again afterwards", got == [200] * 6 + [409], got)  # 409: approved two calls earlier
+        again = sub("s1", "customer.subscription.created", who="erin")
+        unreadable["billing_events"] = 500
+        s, r = hook(again)
+        check("a repeat webhook is not applied while past events are unreadable", s >= 400 and plan("erin") == "free", (s, r, plan("erin")))
+        unreadable.clear()
+        s, r = hook(again)
+        check("and is recognised as a repeat afterwards", s == 200 and "already_processed" in r and plan("erin") == "free", (s, r))
+        broken.add("billing_customers")
+        stripe_calls.clear()
+        s, r = call("POST", "/billing/checkout-session", token(good, "frank"), {"priceId": "price_1", **urls})
+        check("checkout stops if the new customer cannot be saved", s == 502 and len(stripe_calls) == 1, (s, r, stripe_calls))
+        broken.clear()
         check("the log holds no token", alice not in (folder / "server.log").read_text())
         if failed: print((folder / "server.log").read_text()[-2500:])
     finally:

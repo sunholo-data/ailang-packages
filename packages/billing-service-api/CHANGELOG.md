@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.3
+
+When billing records cannot be read, requests fail with 502 and the webhook asks Stripe to send the event again. Before:
+
+- `GET /billing/me/entitlements` answered a free plan with no usage.
+- Checkout created a second Stripe customer.
+- The portal and proposal routes answered 404.
+
+Checkout also fails if a new customer cannot be saved.
+
 ## 0.6.2
 
 Built with billing_stripe 0.1.10, so a saved subscription has its period dates and shows a pending cancellation.

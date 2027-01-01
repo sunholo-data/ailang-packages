@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0
+
+A failed read no longer looks like a missing record.
+
+- `lookup.isMissing(error)` tells whether a `get*` error means the record does not exist.
+- `getUsage` and `isEventProcessed` return `Err` when Firestore cannot be read. Before, they answered zero usage and "not processed". A record that does not exist still gives those answers.
+
 ## 0.10.1
 
 `isEventProcessed` and `getSubscription` read their stored booleans correctly. Before, both always read `false`.
