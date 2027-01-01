@@ -1,6 +1,9 @@
 module sunholo/documents/read
 
 -- Reads a document as Markdown. sunholo/ailang_parse does the work, on this machine and without a model.
+import ./row_context (Context, contexts, contextFor)
+import docparse/types/document (Block, CommentBlock, SectionBlock)
+import std/zip (readEntry)
 import std/bytes (toString)
 import std/crypto (sha256Bytes)
 import std/fs (fileExists, mkdirAllResult, readFileRaw, readFileResult, writeFileResult)
@@ -83,13 +86,42 @@ func pdf(ocr: Ocr, path: string) -> Result[Said, string] ! {FS, Process} = match
   } else Err("${f.message} (PDFs need pdftotext and pdftohtml, from poppler)")
 }
 
+pure func needsContext(block: Block) -> bool = match block {
+  SectionBlock(s) => s.kind == "comment" && any(needsContext, s.blocks),
+  CommentBlock(c) => not c.anchored && c.id != "",
+  _ => false
+}
+
+-- Preserve the unanchored label. A nearby row is context, not a quotation.
+pure func withContext(rows: [Context], block: Block) -> Block = match block {
+  SectionBlock(s) if s.kind == "comment" => SectionBlock({ s | blocks: map(\b. withContext(rows, b), s.blocks) }),
+  CommentBlock(c) if not c.anchored => {
+    let row = contextFor(rows, c.id)
+    if row == "" then block else CommentBlock({ c | text: "${c.text}\nPrevious row (empty range): ${row}" })
+  },
+  _ => block
+}
+
+func reviewRows(path: string, blocks: [Block]) -> [Block] ! {FS @limit=1}
+= if not any(needsContext, blocks) then blocks else match readEntry(path, "word/document.xml") {
+  Err(_) => blocks,
+  Ok(xml) => {
+    let rows = contexts(xml)
+    map(\b. withContext(rows, b), blocks)
+  }
+}
+
 func fresh(ocr: Ocr, kind: string, path: string) -> Result[Said, string] ! {FS, Process} {
   let said = if kind == "pdf" then pdf(ocr, path)
     else if isPicture(kind) then (match picture(ocr, path) {
       Ok(t) => if t == "" then Err("no text was found in it") else Ok({ text: "[This was read from a picture and may have mistakes.]\n\n${t}", whole: true }),
       Err(e) => Err(e)
     })
-    else match parseDocumentPure(path, { defaultParseOptions() | extractImages: false }) { Ok(r) => Ok({ text: trim(renderMarkdown(r.document)), whole: true }), Err(e) => Err(e) }
+    else match parseDocumentPure(path, { defaultParseOptions() | extractImages: false }) { Ok(r) => {
+      let doc = r.document
+      let reviewed = if kind == "docx" then { doc | blocks: reviewRows(path, doc.blocks) } else doc
+      Ok({ text: trim(renderMarkdown(reviewed)), whole: true })
+    }, Err(e) => Err(e) }
   match said { Ok(t) => if t.text == "" then Err("there is no text in it") else Ok(t), Err(e) => Err(replace(e, path, "the file")) }
 }
 
@@ -101,7 +133,8 @@ ensures { match result { Ok(t) => t != "", Err(e) => e != "" } }
   Some(kind) => match readFileRaw(path) {
     Err(e) => Err(e),
     Ok(content) => {
-      let kept = "${r.keep}/${sha256Bytes(content)}.${nameOf(r.ocr)}.${kind}.md"
+      let cacheKind = if kind == "docx" then "docx.rows" else kind
+      let kept = "${r.keep}/${sha256Bytes(content)}.${nameOf(r.ocr)}.${cacheKind}.md"
       let before = if r.keep == "" || not fileExists(kept) then Err("") else readFileResult(kept)
       match before {
         Ok(t) if t != "" => Ok(t),

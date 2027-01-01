@@ -48,6 +48,32 @@ pure func swapIntArr(a: Array[int], i: int, j: int) -> Array[int] =
   if i == j then a
   else updateMany(a, [(i, arrGet(a, j)), (j, arrGet(a, i))])
 
+pure func swapFloatArr(a: Array[float], i: int, j: int) -> Array[float] =
+  if i == j then a
+  else updateMany(a, [(i, arrGet(a, j)), (j, arrGet(a, i))])
+
+pure func rowMaxLoop(data: Array[float], n: int, r: int, c: int, best: float) -> float =
+  if c >= n then best
+  else {
+    let v = absFloat(arrGet(data, r * n + c))
+    rowMaxLoop(data, n, r, c + 1, if v > best then v else best)
+  }
+
+pure func allRowMaxLoop(data: Array[float], n: int, r: int, acc: [float]) -> [float] =
+  if r < 0 then acc
+  else allRowMaxLoop(data, n, r - 1, rowMaxLoop(data, n, r, 0, 0.0) :: acc)
+
+pure func colMaxLoop(data: Array[float], n: int, c: int, r: int, best: float) -> float =
+  if r >= n then best
+  else {
+    let v = absFloat(arrGet(data, r * n + c))
+    colMaxLoop(data, n, c, r + 1, if v > best then v else best)
+  }
+
+pure func allColMaxLoop(data: Array[float], n: int, c: int, acc: [float]) -> [float] =
+  if c < 0 then acc
+  else allColMaxLoop(data, n, c - 1, colMaxLoop(data, n, c, 0, 0.0) :: acc)
+
 -- ---------------------------------------------------------------------------
 -- Partial-pivoted LU decomposition (packed in-place style over immutable Array[float])
 -- ---------------------------------------------------------------------------
@@ -68,36 +94,57 @@ pure func elimRowWrites(work: Array[float], n: int, k: int, i: int, mult: float,
     elimRowWrites(work, n, k, i, mult, j + 1, (idx, updated) :: acc)
   }
 
-pure func elimColWrites(work: Array[float], n: int, k: int, pivVal: float, i: int, acc: [(int, float)]) -> [(int, float)] =
-  if i >= n then acc
+pure func elimColWrites(
+  work: Array[float],
+  rowScale: Array[float],
+  n: int,
+  k: int,
+  pivVal: float,
+  pivRowScale: float,
+  i: int,
+  acc: [(int, float)],
+  sAcc: [(int, float)]
+) -> ([(int, float)], [(int, float)]) =
+  if i >= n then (acc, sAcc)
   else {
     let mult = arrGet(work, i * n + k) / pivVal
     let acc1 = (i * n + k, mult) :: acc
     let acc2 = elimRowWrites(work, n, k, i, mult, k + 1, acc1)
-    elimColWrites(work, n, k, pivVal, i + 1, acc2)
+    let curScale = arrGet(rowScale, i)
+    let addedScale = absFloat(mult) * pivRowScale
+    let sAcc1 = if addedScale > curScale then (i, addedScale) :: sAcc else sAcc
+    elimColWrites(work, rowScale, n, k, pivVal, pivRowScale, i + 1, acc2, sAcc1)
   }
 
 pure func luFactorLoop(
   work: Array[float],
   piv: Array[int],
+  rowScale: Array[float],
+  colScale: Array[float],
   sign: float,
   n: int,
-  k: int,
-  tol: float
+  k: int
 ) -> Result[(Array[float], Array[int], float), LinalgError] =
   if k >= n then Ok((work, piv, sign))
   else {
     let (pivRow, pivAbs) = findPivotLoop(work, n, k, k + 1, k, absFloat(arrGet(work, k * n + k)))
+    let rScale = arrGet(rowScale, pivRow)
+    let cScale = arrGet(colScale, k)
+    let refScale = if rScale < cScale then rScale else cScale
+    let tol = 1.0e-14 * refScale
     if !isFinite(pivAbs) || pivAbs <= tol then
       Err(SingularMatrix("matrix is singular or nearly singular"))
     else {
       let work1 = swapRows(work, n, k, pivRow)
       let piv1 = swapIntArr(piv, k, pivRow)
+      let rowScale1 = swapFloatArr(rowScale, k, pivRow)
       let sign1 = if pivRow != k then 0.0 - sign else sign
       let pivVal = arrGet(work1, k * n + k)
-      let writes = elimColWrites(work1, n, k, pivVal, k + 1, [])
+      let pivRowScale = arrGet(rowScale1, k)
+      let (writes, scaleWrites) = elimColWrites(work1, rowScale1, n, k, pivVal, pivRowScale, k + 1, [], [])
       let work2 = updateMany(work1, writes)
-      luFactorLoop(work2, piv1, sign1, n, k + 1, tol)
+      let rowScale2 = updateMany(rowScale1, scaleWrites)
+      luFactorLoop(work2, piv1, rowScale2, colScale, sign1, n, k + 1)
     }
   }
 
@@ -134,10 +181,10 @@ export pure func lu(a: Matrix) -> Result[LuResult, LinalgError]
     Err(SingularMatrix("matrix contains non-finite entries"))
   else {
     let n = a.rows
-    let mx = maxAbsArrLoop(a.data, 0, arrLen(a.data), 0.0)
-    let tol = 1.0e-14 * (if mx > 0.0 then mx else 1.0)
+    let rowScale0 = fromList(allRowMaxLoop(a.data, n, n - 1, []))
+    let colScale0 = fromList(allColMaxLoop(a.data, n, n - 1, []))
     let piv0 = fromList(iotaLoop(n - 1, []))
-    match luFactorLoop(a.data, piv0, 1.0, n, 0, tol) {
+    match luFactorLoop(a.data, piv0, rowScale0, colScale0, 1.0, n, 0) {
       Err(e) => Err(e),
       Ok((packed, piv, sign)) =>
         Ok({
@@ -165,6 +212,8 @@ export pure func det(a: Matrix) -> Result[float, LinalgError]
 {
   if !isValidMatrix(a) || !isSquareDims(a.rows, a.cols) then
     Err(DimensionMismatch("det requires a non-empty square matrix"))
+  else if !allFiniteLoop(a.data, 0, arrLen(a.data)) then
+    Err(SingularMatrix("matrix contains non-finite entries"))
   else {
     match lu(a) {
       Err(SingularMatrix(_)) => Ok(0.0),
