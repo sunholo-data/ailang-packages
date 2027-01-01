@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.2
+
+Built with billing_stripe 0.1.10, so a saved subscription has its period dates and shows a pending cancellation.
+
+## 0.6.1
+
+Two settings now matter to every deployment:
+
+- `BILLING_CORS_ORIGINS` lists the sites that `successUrl`, `cancelUrl` and `returnUrl` may use, separated by spaces.
+- `STRIPE_PRICE_MAP` sells the first price listed for each plan, the one `GET /billing/config` returns. Keep older prices after it, so existing subscribers keep their plan.
+
+The Stripe webhook checks the event's age, accepts its signature header in any case, and fails when an event cannot be recorded, so Stripe sends it again. `checkout.session.completed` no longer resets the plan that the subscription events set.
+
 ## 0.6.0
 
 Requests and replies have a new shape. Update clients together with the service.

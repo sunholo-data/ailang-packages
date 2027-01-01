@@ -27,6 +27,7 @@ import pkg/sunholo/billing_store/proposals_repo (getProposal, putProposal)
 import pkg/sunholo/billing_store/customers_repo (getCustomer)
 import pkg/sunholo/billing_stripe/stripe_checkout (createCheckoutSession)
 import ./caller (Caller, HttpRequest, HttpResponse, callerId, failure, field, ownedId, requireCaller, safeId, success, upstreamFailure)
+import ./sales_policy (priceForPlan, returnAllowed)
 
 -- Body: { "targetPlan": "pro_monthly", "reason": "...", "requestedBy": "agent",
 --         "requestedByAgent": "...", "requestId": "..." }
@@ -74,6 +75,7 @@ export func handleApprovalLink(request: HttpRequest) -> HttpResponse ! {Net, FS,
           let successUrl = field(json, "successUrl")
           in let cancelUrl = field(json, "cancelUrl")
           in if successUrl == "" || cancelUrl == "" then failure(400, "Missing successUrl or cancelUrl")
+          else if not(returnAllowed(successUrl)) || not(returnAllowed(cancelUrl)) then failure(400, "successUrl or cancelUrl is not an allowed address")
           else
             match ownProposal(caller, request.path) {
               Err(refused) => refused,
@@ -89,8 +91,9 @@ func approvalLinkFor(caller: Caller, proposal: Proposal, successUrl: string, can
   match getCustomer(callerId(caller)) {
     Err(_) => failure(404, "No billing account found"),
     Ok(customer) =>
-      let priceId = proposalReverseLookupPriceId(proposal.targetPlan)
-      in match createCheckoutSession(customer.stripeCustomerId, priceId, successUrl, cancelUrl, callerId(caller)) {
+      match priceForPlan(proposal.targetPlan) {
+      None => failure(400, "This plan is not on sale"),
+      Some(priceId) => match createCheckoutSession(customer.stripeCustomerId, priceId, successUrl, cancelUrl, callerId(caller)) {
         Err(e) => upstreamFailure("Could not start checkout", e),
         Ok(session) =>
           match putProposal(markAwaitingPayment(proposal, session.url, session.expiresAt)) {
@@ -101,6 +104,7 @@ func approvalLinkFor(caller: Caller, proposal: Proposal, successUrl: string, can
               kv("expiresAt", js(session.expiresAt))
             ]))
           }
+      }
       }
   }
 
@@ -133,24 +137,4 @@ func ownProposal(caller: Caller, path: string) -> Result[Proposal, HttpResponse]
     Ok(proposal) =>
       if proposal.principalId == callerId(caller) then Ok(proposal)
       else Err(failure(404, "Proposal not found"))
-  }
-
--- Reverse-lookup: given a planKey (e.g. "pro_monthly"), find the Stripe priceId
--- from STRIPE_PRICE_MAP (format: "price_xxx=pro_monthly,price_yyy=business_monthly")
-func proposalReverseLookupPriceId(planKey: string) -> string ! {Env} =
-  let mapStr = optionalEnv("STRIPE_PRICE_MAP", "")
-  in if mapStr == "" then planKey
-  else proposalReverseFindInMap(split(mapStr, ","), planKey)
-
-func proposalReverseFindInMap(entries: [string], planKey: string) -> string =
-  match entries {
-    [] => planKey,
-    entry :: rest =>
-      let idx = find(entry, "=")
-      in if idx < 0 then proposalReverseFindInMap(rest, planKey)
-      else
-        let priceId = substring(entry, 0, idx)
-        in let key = substring(entry, idx + 1, strLength(entry))
-        in if key == planKey then priceId
-        else proposalReverseFindInMap(rest, planKey)
   }
