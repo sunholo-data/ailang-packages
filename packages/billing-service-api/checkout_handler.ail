@@ -3,64 +3,48 @@
 -- Creates Stripe Checkout sessions for direct plan purchases (human UI flow).
 --
 -- POST /billing/checkout-session
+-- Authorization: Bearer <Firebase ID token>
 -- Body: { "priceId": "price_...", "successUrl": "...", "cancelUrl": "..." }
---
--- Requires: Firebase Auth bearer token
 
 module sunholo/billing_service_api/checkout_handler
 
-import std/json (decode, get, asString, encode, jo, js, kv)
+import std/json (decode, jo, js, kv)
 import std/result (Ok, Err)
-import std/option (getOrElse)
-import std/string (length)
 import pkg/sunholo/billing_store/customers_repo (getCustomer, putCustomer)
 import pkg/sunholo/billing_stripe/stripe_customer (createStripeCustomer)
 import pkg/sunholo/billing_stripe/stripe_checkout (createCheckoutSession)
+import ./caller (Caller, HttpRequest, HttpResponse, callerEmail, callerId, failure, field, requireCaller, success, upstreamFailure)
 
--- Handler for POST /billing/checkout-session
---
--- The principalId and email come from Firebase Auth (validated by middleware).
--- Request body contains priceId, successUrl, cancelUrl.
+@raw
 @route("POST", "/billing/checkout-session")
-export func handleCreateCheckout(
-  principalId: string,
-  email: string,
-  body: string
-) -> Result[string, string] ! {Net, FS, Env}
-  requires { length(principalId) > 0 && length(email) > 0 && length(body) > 0 }
-=
-  match decode(body) {
-    Err(e) => Err("Invalid JSON: ${e}"),
-    Ok(json) =>
-      let priceId = match get(json, "priceId") {
-        Some(v) => getOrElse(asString(v), ""),
-        None => ""
+export func handleCreateCheckout(request: HttpRequest) -> HttpResponse ! {Net, FS, Env, Clock, IO} =
+  match requireCaller(request) {
+    Err(refused) => refused,
+    Ok(caller) =>
+      match decode(request.body) {
+        Err(_) => failure(400, "Invalid JSON"),
+        Ok(json) =>
+          let priceId = field(json, "priceId")
+          in let successUrl = field(json, "successUrl")
+          in if priceId == "" then failure(400, "Missing priceId")
+          else if successUrl == "" then failure(400, "Missing successUrl")
+          else checkoutFor(caller, priceId, successUrl, field(json, "cancelUrl"))
       }
-      in let successUrl = match get(json, "successUrl") {
-        Some(v) => getOrElse(asString(v), ""),
-        None => ""
+  }
+
+func checkoutFor(caller: Caller, priceId: string, successUrl: string, cancelUrl: string)
+  -> HttpResponse ! {Net, FS, Env, IO} =
+  match ensureCustomer(callerId(caller), callerEmail(caller)) {
+    Err(e) => upstreamFailure("Could not create the billing account", e),
+    Ok(customerId) =>
+      match createCheckoutSession(customerId, priceId, successUrl, cancelUrl, callerId(caller)) {
+        Err(e) => upstreamFailure("Could not start checkout", e),
+        Ok(session) => success(jo([
+          kv("sessionId", js(session.sessionId)),
+          kv("url", js(session.url)),
+          kv("expiresAt", js(session.expiresAt))
+        ]))
       }
-      in let cancelUrl = match get(json, "cancelUrl") {
-        Some(v) => getOrElse(asString(v), ""),
-        None => ""
-      }
-      in if priceId == "" then Err("Missing priceId")
-      else if successUrl == "" then Err("Missing successUrl")
-      else
-        -- Ensure Stripe customer exists
-        match ensureCustomer(principalId, email) {
-          Err(e) => Err(e),
-          Ok(customerId) =>
-            match createCheckoutSession(customerId, priceId, successUrl, cancelUrl, principalId) {
-              Err(e) => Err(e),
-              Ok(session) =>
-                Ok(encode(jo([
-                  kv("sessionId", js(session.sessionId)),
-                  kv("url", js(session.url)),
-                  kv("expiresAt", js(session.expiresAt))
-                ])))
-            }
-        }
   }
 
 -- Ensure a Stripe customer exists, creating one if needed

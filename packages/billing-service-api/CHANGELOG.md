@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0
+
+Requests and replies have a new shape. Update clients together with the service.
+
+- The account and email come from the Firebase ID token in `Authorization: Bearer`. Handlers take no account ID parameter.
+- Request bodies are plain JSON objects, not `args` lists. `GET /billing/me/entitlements` takes `?period=2026_12`.
+- Replies are plain JSON. Errors are `{"error": "..."}` with status 400, 401, 404, 409, 502 or 503.
+- The service chooses `proposalId` and `createdAt`. Send `requestId` to make a repeat return the same proposal.
+- `/billing/proposals/{id}` and `/billing/proposals/{id}/approval-link` now match. The earlier `:id` spelling did not.
+- Serve with `--routes-only` and `--caps Net,FS,Env,IO,Clock`.
+
+The Stripe webhook is unchanged.
+
 ## 0.5.13
 
 `webhook_handler.handleStripeWebhook` no longer carries a `requires { strLength(request.body) > 0 }`
