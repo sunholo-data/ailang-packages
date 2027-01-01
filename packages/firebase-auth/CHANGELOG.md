@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+Expose `emailVerified: bool` on `FirebaseUser` in both `firebase_token.ail` (`verifyIdToken`) and `firebase_jwt.ail` (`verifyFirebaseJWT` / `verifyFirebaseJWTFull`).
+
 ## 0.1.3
 
 `firebase_jwt.ail` imports `length` from `std/string`. The `requires` clauses of `verifyFirebaseJWT` and `verifyFirebaseJWTFull` called `length` without the import. The verification code is unchanged.

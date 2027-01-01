@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- `tui` now handles unknown terminal events (such as `Reply`, added to `std/terminal` after AILANG 1.9.0) without advancing a generation, fixing compilation on AILANG 1.10+ while keeping compatibility with `>=1.3.0`.
+
 ## 0.1.0
 
 First release: Conway's Game of Life on a torus.

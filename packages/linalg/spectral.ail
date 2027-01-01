@@ -4,7 +4,7 @@ module sunholo/linalg/spectral
 
 import std/array (fromList, get as arrGet, length as arrLen, updateMany)
 import std/list (sortBy)
-import std/math (absFloat, hypot, intToFloat, isFinite, sqrt)
+import std/math (absFloat, hypot, intToFloat, isFinite)
 import std/result (Err, Ok, Result)
 import pkg/sunholo/ndarray/matrix (Matrix, isValidMatrix, transpose)
 import ./types (
@@ -108,9 +108,9 @@ pure func jacobiPairLoop(
       let aqq = arrGet(a, q * n + q)
       let tau = (aqq - app) / (2.0 * apq)
       let t =
-        if tau >= 0.0 then 1.0 / (tau + sqrt(1.0 + tau * tau))
-        else -1.0 / ((0.0 - tau) + sqrt(1.0 + tau * tau))
-      let c = 1.0 / sqrt(1.0 + t * t)
+        if tau >= 0.0 then 1.0 / (tau + hypot(1.0, tau))
+        else -1.0 / ((0.0 - tau) + hypot(1.0, tau))
+      let c = 1.0 / hypot(1.0, t)
       let s = t * c
       let npp = app - t * apq
       let nqq = aqq + t * apq
@@ -210,9 +210,29 @@ export pure func eigenSymmetric(a: Matrix, maxSweeps: int, tol: float) -> Result
 -- One-sided Jacobi thin SVD (avoids squaring condition number of A^T * A)
 -- ---------------------------------------------------------------------------
 
-pure func colDotLoop(w: Array[float], cols: int, p: int, q: int, r: int, rows: int, acc: float) -> float =
+pure func colNormLoop(w: Array[float], cols: int, c: int, r: int, rows: int, acc: float) -> float =
   if r >= rows then acc
-  else colDotLoop(w, cols, p, q, r + 1, rows, acc + arrGet(w, r * cols + p) * arrGet(w, r * cols + q))
+  else colNormLoop(w, cols, c, r + 1, rows, hypot(acc, arrGet(w, r * cols + c)))
+
+-- Cosine of the angle between columns p and q, computed from unit-scaled entries
+-- so extreme column norms (e.g. 1e200 or 1e-200) neither overflow nor underflow.
+pure func colCosLoop(
+  w: Array[float],
+  cols: int,
+  p: int,
+  q: int,
+  normP: float,
+  normQ: float,
+  r: int,
+  rows: int,
+  acc: float
+) -> float =
+  if r >= rows then acc
+  else {
+    let vp = arrGet(w, r * cols + p) / normP
+    let vq = arrGet(w, r * cols + q) / normQ
+    colCosLoop(w, cols, p, q, normP, normQ, r + 1, rows, acc + vp * vq)
+  }
 
 pure func rotateTwoColsWrites(
   m: Array[float],
@@ -247,22 +267,39 @@ pure func svdPairLoop(
   if p >= n - 1 then (w, v, rotated)
   else if q >= n then svdPairLoop(w, v, m, n, p + 1, p + 2, tol, rotated)
   else {
-    let alpha = colDotLoop(w, n, p, p, 0, m, 0.0)
-    let beta = colDotLoop(w, n, q, q, 0, m, 0.0)
-    let gamma = colDotLoop(w, n, p, q, 0, m, 0.0)
-    let denom = sqrt(alpha * beta)
-    if denom == 0.0 || absFloat(gamma) <= tol * denom then
+    let normP = colNormLoop(w, n, p, 0, m, 0.0)
+    let normQ = colNormLoop(w, n, q, 0, m, 0.0)
+    if normP == 0.0 || normQ == 0.0 then
       svdPairLoop(w, v, m, n, p, q + 1, tol, rotated)
     else {
-      let zeta = (beta - alpha) / (2.0 * gamma)
-      let t =
-        if zeta >= 0.0 then 1.0 / (zeta + sqrt(1.0 + zeta * zeta))
-        else -1.0 / ((0.0 - zeta) + sqrt(1.0 + zeta * zeta))
-      let c = 1.0 / sqrt(1.0 + t * t)
-      let s = c * t
-      let w1 = updateMany(w, rotateTwoColsWrites(w, m, n, p, q, c, s, 0, []))
-      let v1 = updateMany(v, rotateTwoColsWrites(v, n, n, p, q, c, s, 0, []))
-      svdPairLoop(w1, v1, m, n, p, q + 1, tol, true)
+      let cosPQ = colCosLoop(w, n, p, q, normP, normQ, 0, m, 0.0)
+      if !isFinite(cosPQ) || absFloat(cosPQ) <= tol then
+        svdPairLoop(w, v, m, n, p, q + 1, tol, rotated)
+      else {
+        -- Solve t^2 + 2 * zeta * t - 1 = 0 using ratio r <= 1 so squaring never
+        -- overflows or underflows even at 1e200, 1e-200, or mixed column scales.
+        let t =
+          if normQ >= normP then {
+            let r = normP / normQ
+            let a = 1.0 - r * r
+            let b = 2.0 * cosPQ * r
+            b / (a + hypot(a, b))
+          } else {
+            let r = normQ / normP
+            let a = 1.0 - r * r
+            let b = 2.0 * cosPQ * r
+            (0.0 - b) / (a + hypot(a, b))
+          }
+        let c = 1.0 / hypot(1.0, t)
+        let s = c * t
+        if s == 0.0 then
+          svdPairLoop(w, v, m, n, p, q + 1, tol, rotated)
+        else {
+          let w1 = updateMany(w, rotateTwoColsWrites(w, m, n, p, q, c, s, 0, []))
+          let v1 = updateMany(v, rotateTwoColsWrites(v, n, n, p, q, c, s, 0, []))
+          svdPairLoop(w1, v1, m, n, p, q + 1, tol, true)
+        }
+      }
     }
   }
 
@@ -281,10 +318,6 @@ pure func svdSweepLoop(
     if !rotated then Ok((w1, v1))
     else svdSweepLoop(w1, v1, m, n, sweep + 1, maxSweeps, tol)
   }
-
-pure func colNormLoop(w: Array[float], cols: int, c: int, r: int, rows: int, acc: float) -> float =
-  if r >= rows then acc
-  else colNormLoop(w, cols, c, r + 1, rows, hypot(acc, arrGet(w, r * cols + c)))
 
 pure func makeSvdPairs(w: Array[float], m: int, n: int, c: int, acc: [(float, int)]) -> [(float, int)] =
   if c < 0 then acc
