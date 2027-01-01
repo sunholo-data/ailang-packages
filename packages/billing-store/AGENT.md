@@ -10,6 +10,7 @@ import pkg/sunholo/billing_store/customers_repo (getCustomer, putCustomer)
 import pkg/sunholo/billing_store/usage_repo (getUsage, putUsage)
 import pkg/sunholo/billing_store/proposals_repo (getProposal, putProposal)
 import pkg/sunholo/billing_store/events_repo (isEventProcessed, recordEvent)
+import pkg/sunholo/billing_store/lookup (isMissing)
 
 -- Read entitlements
 match getEntitlements("uid_123") {
@@ -41,6 +42,7 @@ match isEventProcessed("evt_stripe_123") {
 | `putProposal` | proposals_repo | `Proposal -> Result[(), string] ! {Net, FS, Env}` | Create or update |
 | `isEventProcessed` | events_repo | `string -> Result[bool, string] ! {Net, FS, Env}` | Idempotency check |
 | `recordEvent` | events_repo | `BillingEvent -> Result[(), string] ! {Net, FS, Env}` | Log processed event |
+| `isMissing` | lookup | `string -> bool` | True when a `get*` error means the record does not exist, not that it could not be read |
 
 ## Dependencies
 - `sunholo/firestore` — Firestore REST API client (CRUD, field encoding)
