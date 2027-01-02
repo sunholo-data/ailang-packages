@@ -1,0 +1,184 @@
+-- Pure chart drawing primitives for sunholo/raster: filled rectangles, lines,
+-- and text with a small built-in 5x7 font. Every primitive collects its pixel
+-- writes and applies them with ONE Array.updateMany, so drawing never copies
+-- the picture per pixel (the way setPixel does).
+module sunholo/raster/draw
+
+import std/array as Array
+import std/list (nth)
+import std/map as M
+import std/math (absInt)
+import std/option (Some, None)
+import std/option (getOrElse as optGet)
+import std/string (chars, toUpper, length as strLen)
+import ./types (Image, Pixel, clampByte)
+
+-- One pixel's four channel writes as (index, value) pairs, clipped to bounds.
+pure func pixelWrites(w: int, h: int, x: int, y: int, p: Pixel, acc: [(int, int)]) -> [(int, int)] ! {} =
+  if x < 0 || y < 0 || x >= w || y >= h then acc
+  else {
+    let base = (y * w + x) * 4;
+    (base + 3, clampByte(p.a)) ::
+    (base + 2, clampByte(p.b)) ::
+    (base + 1, clampByte(p.g)) ::
+    (base, clampByte(p.r)) :: acc
+  }
+
+-- Shared shape of every primitive: dimensions and buffer length are preserved.
+export pure func fillRect(img: Image, x: int, y: int, w: int, h: int, color: Pixel) -> Image ! {}
+requires { w >= 0 && h >= 0 }
+ensures {
+  result.width == img.width &&
+  result.height == img.height &&
+  Array.length(result.rgba) == Array.length(img.rgba)
+}
+{
+  if w <= 0 || h <= 0 || img.width <= 0 || img.height <= 0 then img
+  else {
+    let writes = fillRectRows(img.width, img.height, x, y, w, h, 0, color, []);
+    { width: img.width, height: img.height, rgba: Array.updateMany(img.rgba, writes) }
+  }
+}
+
+pure func fillRectRows(w: int, h: int, x: int, y: int, rw: int, rh: int, dy: int, p: Pixel, acc: [(int, int)]) -> [(int, int)] ! {} =
+  if dy >= rh then acc
+  else fillRectRows(w, h, x, y, rw, rh, dy + 1, p, fillRectCols(w, h, x, y + dy, rw, 0, p, acc))
+
+pure func fillRectCols(w: int, h: int, x: int, y: int, rw: int, dx: int, p: Pixel, acc: [(int, int)]) -> [(int, int)] ! {} =
+  if dx >= rw then acc
+  else fillRectCols(w, h, x, y, rw, dx + 1, p, pixelWrites(w, h, x + dx, y, p, acc))
+
+-- Bresenham line. Plots every pixel with the same single updateMany pass.
+export pure func drawLine(img: Image, x0: int, y0: int, x1: int, y1: int, color: Pixel) -> Image ! {}
+ensures {
+  result.width == img.width &&
+  result.height == img.height &&
+  Array.length(result.rgba) == Array.length(img.rgba)
+}
+{
+  let dx = absInt(x1 - x0);
+  let dy = -absInt(y1 - y0);
+  let sx = if x0 < x1 then 1 else -1;
+  let sy = if y0 < y1 then 1 else -1;
+  let writes = lineSteps(img.width, img.height, color, x0, y0, x1, y1, sx, sy, dx, dy, dx + dy, []);
+  { width: img.width, height: img.height, rgba: Array.updateMany(img.rgba, writes) }
+}
+
+pure func lineSteps(w: int, h: int, p: Pixel, x0: int, y0: int, x1: int, y1: int, sx: int, sy: int, dx: int, dy: int, err: int, acc: [(int, int)]) -> [(int, int)] ! {} =
+  if x0 == x1 && y0 == y1 then pixelWrites(w, h, x0, y0, p, acc)
+  else {
+    let acc2 = pixelWrites(w, h, x0, y0, p, acc);
+    let e2 = 2 * err;
+    let (x2, err2) = if e2 >= dy then (x0 + sx, err + dy) else (x0, err);
+    let (y2, err3) = if e2 <= dx then (y0 + sy, err2 + dx) else (y0, err2);
+    lineSteps(w, h, p, x2, y2, x1, y1, sx, sy, dx, dy, err3, acc2)
+  }
+
+-- Small built-in font: 5x7 glyphs, one row of 5 bits per line, bit 4 = leftmost
+-- column. Covers A-Z, 0-9 and chart punctuation. Characters not in the font
+-- (including space) render nothing.
+export pure func font() -> M.Map[string, [int]] ! {}
+{
+  M.fromList([
+    (" ", [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    ("!", [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04]),
+    ("(", [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02]),
+    (")", [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08]),
+    ("+", [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00]),
+    (",", [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08]),
+    ("-", [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00]),
+    (".", [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c]),
+    ("/", [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10]),
+    ("0", [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e]),
+    ("1", [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e]),
+    ("2", [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f]),
+    ("3", [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e]),
+    ("4", [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02]),
+    ("5", [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e]),
+    ("6", [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e]),
+    ("7", [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]),
+    ("8", [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e]),
+    ("9", [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c]),
+    (":", [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00]),
+    ("<", [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02]),
+    (">", [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08]),
+    ("A", [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11]),
+    ("B", [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e]),
+    ("C", [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e]),
+    ("D", [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c]),
+    ("E", [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f]),
+    ("F", [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10]),
+    ("G", [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f]),
+    ("H", [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11]),
+    ("I", [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e]),
+    ("J", [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c]),
+    ("K", [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11]),
+    ("L", [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f]),
+    ("M", [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11]),
+    ("N", [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]),
+    ("O", [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e]),
+    ("P", [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10]),
+    ("Q", [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d]),
+    ("R", [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11]),
+    ("S", [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e]),
+    ("T", [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]),
+    ("U", [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e]),
+    ("V", [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04]),
+    ("W", [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a]),
+    ("X", [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11]),
+    ("Y", [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04]),
+    ("Z", [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f]),
+    ("%", [0x19, 0x1a, 0x02, 0x04, 0x08, 0x0b, 0x13])
+  ])
+}
+
+export pure func glyphWidth() -> int ! {}
+ensures { result == 5 }
+{ 5 }
+
+export pure func glyphHeight() -> int ! {}
+ensures { result == 7 }
+{ 7 }
+
+export pure func glyphAdvance() -> int ! {}
+ensures { result == 6 }
+{ 6 }
+
+export pure func textWidth(text: string) -> int ! {}
+ensures { result >= 0 }
+{
+  if strLen(text) == 0 then 0 else glyphAdvance() * strLen(text) - 1
+}
+
+pure func glyphRowWrites(g: [int], row: int, col: int, w: int, h: int, gx: int, gy: int, p: Pixel, acc: [(int, int)]) -> [(int, int)] ! {} =
+  if row >= 7 then acc
+  else if col >= 5 then glyphRowWrites(g, row + 1, 0, w, h, gx, gy, p, acc)
+  else {
+    let bits = optGet(nth(g, row), 0);
+    let lit = if ((bits >> (4 - col)) & 1) == 1 then pixelWrites(w, h, gx + col, gy + row, p, acc) else acc;
+    glyphRowWrites(g, row, col + 1, w, h, gx, gy, p, lit)
+  }
+
+pure func charWrites(f: M.Map[string, [int]], w: int, h: int, x: int, y: int, ch: string, p: Pixel, acc: [(int, int)]) -> [(int, int)] ! {} =
+  match M.lookup(f, ch) {
+    Some(g) => glyphRowWrites(g, 0, 0, w, h, x, y, p, acc),
+    None => acc
+  }
+
+pure func textWrites(f: M.Map[string, [int]], w: int, h: int, x: int, y: int, cs: [string], p: Pixel, acc: [(int, int)]) -> [(int, int)] ! {} =
+  match cs {
+    [] => acc,
+    ch :: rest => textWrites(f, w, h, x + 6, y, rest, p, charWrites(f, w, h, x, y, ch, p, acc))
+  }
+
+export pure func drawText(img: Image, x: int, y: int, text: string, color: Pixel) -> Image ! {}
+ensures {
+  result.width == img.width &&
+  result.height == img.height &&
+  Array.length(result.rgba) == Array.length(img.rgba)
+}
+{
+  let upper = toUpper(text);
+  let writes = textWrites(font(), img.width, img.height, x, y, chars(upper), color, []);
+  { width: img.width, height: img.height, rgba: Array.updateMany(img.rgba, writes) }
+}

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+- New module `sunholo/raster/draw` (chart drawing primitives, all pure, `[effects] max` unchanged):
+  - `fillRect(img, x, y, w, h, color) -> Image` — filled rectangle, clipped to the image bounds; non-positive sizes return the image unchanged.
+  - `drawLine(img, x0, y0, x1, y1, color) -> Image` — Bresenham line, clipped to bounds, any direction.
+  - `drawText(img, x, y, text, color) -> Image` — text with the small built-in font; input is uppercased; characters not in the font are skipped (nothing drawn) but still advance the cursor.
+  - `font() -> Map[string, [int]]` — the built-in 5x7 font: one 5-bit row per line, bit 4 = leftmost column. Covers `A-Z`, `0-9` and chart punctuation (`space ! ( ) + , - . / 0-9 : < > %`).
+  - `glyphWidth() -> int` (5), `glyphHeight() -> int` (7), `glyphAdvance() -> int` (6), `textWidth(text) -> int` (`6 * len - 1` px, `0` for the empty string).
+  - Every primitive collects its `(index, value)` writes and applies them with one `Array.updateMany`, so drawing costs one array copy per primitive instead of one per pixel (`setPixel` copies the whole picture for every pixel — the motivation came from a 127-line demo canvas built only from `setPixel`).
+  - Contracts on the exported primitives (dimensions and buffer length preserved; `fillRect` requires non-negative sizes) plus unit tests in `raster_test.ail` for rendering, clipping, glyph bitmaps and metrics; the boot smoke check now exercises all three primitives.
+- `ailang.toml`: `sunholo/raster/draw` added to `[exports] modules`; version 0.2.0, `[release] kind = feature`.
+
 ## 0.1.2
 
 - `AGENT.md`: the AILANG version needed is 1.7.0, as `ailang.toml` says, not 1.8.0. No behaviour change.
