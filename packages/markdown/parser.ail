@@ -283,11 +283,18 @@ pure func consumeTableRows(lines: [string], cols: int, acc: [TableRow]) -> ([Tab
 
 -- ---- Block collection helpers ----
 
+-- Every content line keeps its line ending, so code with at least one line ends in "\n".
+pure func fencedText(acc: [string]) -> string =
+  match acc {
+    [] => "",
+    _ => strJoin("\n", reverse("" :: acc))
+  }
+
 pure func consumeFencedCode(lines: [string], fenceCh: string, minLen: int, acc: [string]) -> (string, [string]) =
   match lines {
-    [] => (strJoin("\n", reverse(acc)), []),
+    [] => (fencedText(acc), []),
     l :: rest =>
-      if isFenceClose(l, fenceCh, minLen) then (strJoin("\n", reverse(acc)), rest)
+      if isFenceClose(l, fenceCh, minLen) then (fencedText(acc), rest)
       else consumeFencedCode(rest, fenceCh, minLen, l :: acc)
   }
 
@@ -299,25 +306,39 @@ pure func consumeBlockQuote(lines: [string], acc: [string]) -> ([string], [strin
       else (reverse(acc), lines)
   }
 
+-- Moves the blank lines at the front of lines onto acc.
+pure func takeBlankLines(lines: [string], acc: [string]) -> ([string], [string]) =
+  match lines {
+    l :: rest => if isBlankLine(l) then takeBlankLines(rest, "" :: acc) else (acc, lines),
+    [] => (acc, [])
+  }
+
+pure func skipBlankLines(lines: [string]) -> [string] =
+  match lines {
+    l :: rest => if isBlankLine(l) then skipBlankLines(rest) else lines,
+    [] => []
+  }
+
 pure func consumeItemBody(lines: [string], minIndent: int, acc: [string]) -> ([string], [string]) =
   match lines {
     [] => (reverse(acc), []),
     l :: rest =>
-      if isBlankLine(l) then
-        match rest {
+      if isBlankLine(l) then {
+        let (withBlanks, after) = takeBlankLines(lines, acc)
+        match after {
           nextL :: _ =>
             if countLeadingSpaces(nextL, 0, length(nextL)) >= minIndent then
-              consumeItemBody(rest, minIndent, "" :: acc)
+              consumeItemBody(after, minIndent, withBlanks)
             else (reverse(acc), lines),
           [] => (reverse(acc), lines)
         }
-      else if countLeadingSpaces(l, 0, length(l)) >= minIndent then
+      } else if countLeadingSpaces(l, 0, length(l)) >= minIndent then
         consumeItemBody(rest, minIndent, dropLeadingSpaces(l, minIndent) :: acc)
       else (reverse(acc), lines)
   }
 
 pure func consumeBulletList(lines: [string], marker: string, items: [[Block]]) -> ([[Block]], [string]) =
-  match lines {
+  match skipBlankLines(lines) {
     [] => (reverse(items), []),
     l :: rest =>
       match parseBulletMarker(l) {
@@ -332,7 +353,7 @@ pure func consumeBulletList(lines: [string], marker: string, items: [[Block]]) -
   }
 
 pure func consumeOrderedList(lines: [string], delim: string, items: [[Block]]) -> ([[Block]], [string]) =
-  match lines {
+  match skipBlankLines(lines) {
     [] => (reverse(items), []),
     l :: rest =>
       match parseOrderedMarker(l) {
@@ -353,7 +374,7 @@ pure func isBlockInterrupt(line: string) -> bool =
   || match parseAtxHeading(line) { Some(_) => true, None => false }
   || match parseFenceOpen(line) { Some(_) => true, None => false }
   || match parseBulletMarker(line) { Some(_) => true, None => false }
-  || match parseOrderedMarker(line) { Some(_) => true, None => false }
+  || match parseOrderedMarker(line) { Some((start, _, _, _)) => start == 1, None => false }
 
 pure func consumeParagraph(lines: [string], acc: [string]) -> ([string], [string]) =
   match lines {
@@ -461,15 +482,38 @@ pure func findMatchingParen(s: string, i: int, n: int, depth: int) -> int =
     else findMatchingParen(s, i + 1, n, depth)
   }
 
-pure func parseLinkDest(raw: string) -> string {
+pure func findWhitespaceFrom(s: string, i: int, n: int) -> int =
+  if i >= n then n
+  else {
+    let ch = charAtOr(s, i, "")
+    if isSpaceOrTab(ch) || ch == "\n" then i else findWhitespaceFrom(s, i + 1, n)
+  }
+
+-- True for "", or whitespace and then a title in "...", '...' or (...).
+pure func isLinkTitle(s: string) -> bool {
+  let t = trim(s)
+  let n = length(t)
+  if n == 0 then true
+  else if t == s then false
+  else {
+    let open = charAtOr(t, 0, "")
+    let close = if open == "(" then ")" else open
+    (open == "\"" || open == "'" || open == "(") && n >= 2 && findClosingDelim(t, 1, n, close, 1) == n - 1
+  }
+}
+
+-- The destination of a link or image, or None when the text in the parentheses
+-- is not a destination with an optional title. The title is not kept.
+pure func parseLinkDest(raw: string) -> Option[string] {
   let t = trim(raw)
   let n = length(t)
-  if n >= 2 && charAtOr(t, 0, "") == "<" then {
+  if charAtOr(t, 0, "") == "<" then {
     let close = findCharFrom(t, 1, n, ">")
-    if close > 0 then substring(t, 1, close) else t
+    if close > 0 && (not contains(substring(t, 1, close), "\n")) && isLinkTitle(substring(t, close + 1, n)) then Some(substring(t, 1, close))
+    else None
   } else {
-    let sp = findCharFrom(t, 0, n, " ")
-    if sp > 0 then substring(t, 0, sp) else t
+    let end = findWhitespaceFrom(t, 0, n)
+    if isLinkTitle(substring(t, end, n)) then Some(substring(t, 0, end)) else None
   }
 }
 
@@ -527,11 +571,11 @@ pure func parseInlinesLoop(s: string, i: int, n: int, acc: [Inline]) -> [Inline]
       let closeBr = findMatchingBracket(s, i + 2, n, 0)
       if closeBr >= 0 && closeBr + 1 < n && charAtOr(s, closeBr + 1, "") == "(" then {
         let closePar = findMatchingParen(s, closeBr + 2, n, 0)
-        if closePar >= 0 then {
-          let alt = substring(s, i + 2, closeBr)
-          let url = parseLinkDest(substring(s, closeBr + 2, closePar))
-          parseInlinesLoop(s, closePar + 1, n, Image(url, alt) :: acc)
-        } else parseInlinesLoop(s, i + 1, n, pushText(acc, ch))
+        let dest = if closePar >= 0 then parseLinkDest(substring(s, closeBr + 2, closePar)) else None
+        match dest {
+          Some(url) => parseInlinesLoop(s, closePar + 1, n, Image(url, substring(s, i + 2, closeBr)) :: acc),
+          None => parseInlinesLoop(s, i + 1, n, pushText(acc, ch))
+        }
       } else parseInlinesLoop(s, i + 1, n, pushText(acc, ch))
     }
     -- Link [text](url)
@@ -539,11 +583,11 @@ pure func parseInlinesLoop(s: string, i: int, n: int, acc: [Inline]) -> [Inline]
       let closeBr = findMatchingBracket(s, i + 1, n, 0)
       if closeBr >= 0 && closeBr + 1 < n && charAtOr(s, closeBr + 1, "") == "(" then {
         let closePar = findMatchingParen(s, closeBr + 2, n, 0)
-        if closePar >= 0 then {
-          let label = parseInlines(substring(s, i + 1, closeBr))
-          let url = parseLinkDest(substring(s, closeBr + 2, closePar))
-          parseInlinesLoop(s, closePar + 1, n, Link(url, label) :: acc)
-        } else parseInlinesLoop(s, i + 1, n, pushText(acc, ch))
+        let dest = if closePar >= 0 then parseLinkDest(substring(s, closeBr + 2, closePar)) else None
+        match dest {
+          Some(url) => parseInlinesLoop(s, closePar + 1, n, Link(url, parseInlines(substring(s, i + 1, closeBr))) :: acc),
+          None => parseInlinesLoop(s, i + 1, n, pushText(acc, ch))
+        }
       } else parseInlinesLoop(s, i + 1, n, pushText(acc, ch))
     }
     -- Strong **...** or __...__
@@ -586,6 +630,9 @@ export pure func parse(md: string) -> [Block]
   if md == "" then []
   else {
     let norm = replace(replace(md, "\r\n", "\n"), "\r", "\n")
-    parseLines(split(norm, "\n"), [])
+    -- A final line ending closes the last line; it does not start another one.
+    let n = length(norm)
+    let body = if charAtOr(norm, n - 1, "") == "\n" then substring(norm, 0, n - 1) else norm
+    parseLines(split(body, "\n"), [])
   }
 }
