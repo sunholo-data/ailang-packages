@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix: `oneSampleTTest`, `twoSampleTTest`, `welchTTest`, `pairedTTest`, and `oneWayAnova` now compute shift- and scale-free group summaries (anchoring and normalizing each group by its span, or maximum absolute value when the span overflows) instead of squaring raw values through unscaled sample variance. Parametric tests at extreme scales (`1e200`, `1e-200`, `1e-100`, `1e308`, subnormals), mixed group scales (`1e160` vs `1e200`), and large common offsets (`1e9 + v`) now return accurate finite statistics and p-values instead of overflowing/underflowing to `Err`. Genuinely overflowing statistics still return `Err`.
+- No signature changes. Found by this repo's reference-checks (`reference-checks/RESULTS.md`).
+
 ## 0.3.0
 
 - The t-tests, `oneWayAnova` and the chi-squared tests return `Err` when the calculation leaves the range of a float. Before, `twoSampleTTest` on values near 1e200 returned `Ok` with statistic NaN and p = 0.0, which reads as a certain difference (the true p was 0.17).
