@@ -1,11 +1,12 @@
 module sunholo/fft/fft_test
 
-import std/array (fromList, get, length, sum)
+import std/array (fromList, get, length, mul, sum)
+import std/list (map, range)
 import std/math (PI, absFloat, cos, sin)
 import std/option (None, Some)
 import ./complex (Complex, cAdd, cConj, cFromPolar, cMag, cMagSq, cMul, cPhase, cScale, cSub, cZero)
 import ./window (applyWindow, blackmanWindow, hammingWindow, hannWindow)
-import ./fft (fft, fftFreqs, ifft, isPowerOfTwo, magnitudes, nextPowerOfTwo, powerSpectrum, rfft)
+import ./fft (fft, fftFreqs, ifft, isPowerOfTwo, magnitudes, nextPowerOfTwo, powerSpectrum, rfft, rfftN, spectrogram, stftFrameCount, stftPaddedLength)
 
 pure func near(a: float, b: float, tol: float) -> bool = absFloat(a - b) <= tol
 
@@ -240,4 +241,121 @@ pure func propNextPow2(n: int) -> bool
   properties [forall(n: int) => propNextPow2Check(n)]
 {
   propNextPow2Check(n)
+}
+
+-- Hand-rolled reference frame for spectrogram tests: zero-padded slice of the
+-- signal starting at `start`, multiplied element-wise by the window, then rfft.
+pure func handFrame(x: Array[float], xLen: int, start: int, winLen: int, win: Array[float]) -> Array[Complex] =
+  rfft(mul(fromList(map(\i. if start + i < xLen then get(x, start + i) else 0.0, range(0, winLen))), win))
+
+pure func optSpecNear(spec: Option[Array[Complex]], expected: Array[Complex], tol: float) -> bool =
+  match spec {
+    Some(s) => arraysCNear(s, expected, 0, tol),
+    None => false
+  }
+
+pure func specOrFallback(spec: Option[Array[Complex]], fallback: Array[Complex]) -> Array[Complex] =
+  match spec {
+    Some(s) => s,
+    None => fallback
+  }
+
+pure func isNoneSpec(spec: Option[Array[Complex]]) -> bool =
+  match spec {
+    None => true,
+    Some(_) => false
+  }
+
+pure func framesOrFallback(frames: Option[Array[Array[Complex]]], fallback: Array[Array[Complex]]) -> Array[Array[Complex]] =
+  match frames {
+    Some(fs) => fs,
+    None => fallback
+  }
+
+pure func isNoneFrames(frames: Option[Array[Array[Complex]]]) -> bool =
+  match frames {
+    None => true,
+    Some(_) => false
+  }
+
+test "rfftN pads with zeros and truncates like numpy.fft.rfft(x, n)" {
+  let r = fromList([1.0, 0.0, -1.0, 2.0, 3.0])
+  -- Same length as the input: identical to rfft
+  assert optSpecNear(rfftN(r, 5), rfft(r), 1.0e-15)
+  -- Zero-padded to 8: equals rfft of the manually padded signal
+  let padded8 = rfft(fromList([1.0, 0.0, -1.0, 2.0, 3.0, 0.0, 0.0, 0.0]))
+  assert optSpecNear(rfftN(r, 8), padded8, 1.0e-15)
+  let s8 = specOrFallback(rfftN(r, 8), padded8)
+  assert length(s8) == 5
+  -- Frozen oracle for the zero-padded case (exact arithmetic): with r zero-
+  -- padded to 8 samples, X[0] = 5 and X[2] = 5 + 2i
+  let b0 = get(s8, 0)
+  let b2 = get(s8, 2)
+  assert near(b0.re, 5.0, 1.0e-12) && near(b0.im, 0.0, 1.0e-12)
+  assert near(b2.re, 5.0, 1.0e-12) && near(b2.im, 2.0, 1.0e-12)
+  -- Truncated to 3: equals rfft of the first three samples
+  let trunc3 = rfft(fromList([1.0, 0.0, -1.0]))
+  assert optSpecNear(rfftN(r, 3), trunc3, 1.0e-15)
+  let s3 = specOrFallback(rfftN(r, 3), trunc3)
+  assert length(s3) == 2
+  -- Invalid lengths return None
+  assert isNoneSpec(rfftN(r, 0))
+  assert isNoneSpec(rfftN(r, -4))
+}
+
+test "spectrogram matches hand-rolled windowed frames with zero padding" {
+  let x = fromList([1.0, 2.0, -1.0, 3.0, 0.5, -2.5, 4.0, 1.5])
+  let winLen = 4
+  let win = hannWindow(winLen)
+  -- No padding needed: 8 samples, window 4, hop 2 -> 3 frames, padded length 8
+  assert stftFrameCount(8, 4, 2) == 3
+  assert stftPaddedLength(8, 4, 2) == 8
+  let frames = framesOrFallback(spectrogram(x, winLen, 2), fromList([]))
+  assert length(frames) == 3
+  assert length(get(frames, 0)) == (winLen / 2) + 1
+  assert arraysCNear(get(frames, 0), handFrame(x, 8, 0, winLen, win), 0, 1.0e-12)
+  assert arraysCNear(get(frames, 1), handFrame(x, 8, 2, winLen, win), 0, 1.0e-12)
+  assert arraysCNear(get(frames, 2), handFrame(x, 8, 4, winLen, win), 0, 1.0e-12)
+  -- Padding case: 5 samples, window 4, hop 3 -> 2 frames, padded length 7
+  let y = fromList([1.0, 2.0, 3.0, 4.0, 5.0])
+  assert stftFrameCount(5, 4, 3) == 2
+  assert stftPaddedLength(5, 4, 3) == 7
+  let paddedFrames = framesOrFallback(spectrogram(y, 4, 3), fromList([]))
+  assert length(paddedFrames) == 2
+  assert arraysCNear(get(paddedFrames, 0), handFrame(y, 5, 0, 4, win), 0, 1.0e-12)
+  assert arraysCNear(get(paddedFrames, 1), handFrame(y, 5, 3, 4, win), 0, 1.0e-12)
+  -- Frozen oracle (exact in binary): frame 1 covers samples [4, 5, 0, 0]
+  -- windowed by hann(4) = [0, 0.75, 0.75, 0], i.e. [0, 3.75, 0, 0], whose
+  -- 4-point rfft is [3.75, -3.75i, -3.75]
+  let f1 = get(paddedFrames, 1)
+  let c0 = get(f1, 0)
+  let c1 = get(f1, 1)
+  let c2 = get(f1, 2)
+  assert near(c0.re, 3.75, 1.0e-12) && near(c0.im, 0.0, 1.0e-12)
+  assert near(c1.re, 0.0, 1.0e-12) && near(c1.im, -3.75, 1.0e-12)
+  assert near(c2.re, -3.75, 1.0e-12) && near(c2.im, 0.0, 1.0e-12)
+  -- Empty signal: padded to one full all-zero frame
+  let emptyFrames = framesOrFallback(spectrogram(fromList([]), 4, 2), fromList([]))
+  assert length(emptyFrames) == 1
+  assert near(sum(magnitudes(get(emptyFrames, 0))), 0.0, 1.0e-12)
+  -- Invalid parameters return None
+  assert isNoneFrames(spectrogram(x, 0, 2))
+  assert isNoneFrames(spectrogram(x, 4, 0))
+  assert isNoneFrames(spectrogram(x, -1, 2))
+}
+
+pure func propStftGeometryCheck(k: int) -> bool = {
+  let m = if k < 0 then 0 - k else k
+  let xLen = m % 50
+  let winLen = 1 + (m % 7)
+  let hop = 1 + ((m / 7) % 5)
+  let frames = stftFrameCount(xLen, winLen, hop)
+  let padded = stftPaddedLength(xLen, winLen, hop)
+  frames >= 1 && padded >= xLen && padded >= winLen && ((padded - winLen) % hop) == 0
+}
+
+pure func propStftGeometry(n: int) -> bool
+  properties [forall(n: int) => propStftGeometryCheck(n)]
+{
+  propStftGeometryCheck(n)
 }

@@ -5,11 +5,12 @@
 -- for arbitrary non-power-of-two lengths so every input length works cleanly.
 module sunholo/fft/fft
 
-import std/array (empty, fromList, get, length, updateMany)
+import std/array (empty, fromList, get, length, mul, updateMany)
 import std/list (reverse)
 import std/math (PI, cos, intToFloat, isFinite, sin)
 import std/option (None, Option, Some)
 import ./complex (Complex, cAdd, cConj, cMag, cMagSq, cMul, cScale, cSub, cZero)
+import ./window (hannWindow)
 
 pure func isPow2Loop(n: int) -> bool =
   if n == 1 then true
@@ -171,6 +172,21 @@ export pure func rfft(x: Array[float]) -> Array[Complex]
   }
 }
 
+pure func padOrTruncList(x: Array[float], i: int, n: int, xLen: int, acc: [float]) -> [float] =
+  if i >= n then reverse(acc)
+  else padOrTruncList(x, i + 1, n, xLen, (if i < xLen then get(x, i) else 0.0) :: acc)
+
+-- Real-input FFT with an explicit transform length n, as numpy.fft.rfft(x, n):
+-- the input is truncated to its first n samples when longer than n, and
+-- zero-padded to n samples when shorter. Returns the half-spectrum of length
+-- (n / 2) + 1, or None when n <= 0 (numpy raises ValueError there).
+export pure func rfftN(x: Array[float], n: int) -> Option[Array[Complex]]
+  ensures { match result { Some(spec) => n >= 1 && length(spec) == (n / 2) + 1, None => n <= 0 } }
+{
+  if n <= 0 then None
+  else Some(rfft(fromList(padOrTruncList(x, 0, n, length(x), []))))
+}
+
 pure func magnitudesList(spec: Array[Complex], i: int, n: int, acc: [float]) -> [float] =
   if i >= n then reverse(acc)
   else magnitudesList(spec, i + 1, n, cMag(get(spec, i)) :: acc)
@@ -215,5 +231,63 @@ export pure func fftFreqs(n: int, sampleRate: float) -> Option[Array[float]]
     let split = (n + 1) / 2
     let step = sampleRate / intToFloat(n)
     Some(fromList(freqsList(0, n, split, step, [])))
+  }
+}
+
+-- Number of STFT frames spectrogram produces for a signal of the given length:
+-- frames start at samples 0, hop, 2*hop, ... and the signal is zero-padded so
+-- the final frame is full (stftPaddedLength gives the padded size).
+export pure func stftFrameCount(signalLength: int, windowLength: int, hop: int) -> int
+  requires { windowLength >= 1, hop >= 1 }
+  ensures { result >= 1 }
+{
+  let extra = signalLength - windowLength
+  if extra <= 0 then 1 else 1 + ((extra + hop - 1) / hop)
+}
+
+-- Length of the zero-padded signal the spectrogram frames cover: the smallest
+-- length >= both signalLength and windowLength such that (length -
+-- windowLength) is a multiple of hop.
+export pure func stftPaddedLength(signalLength: int, windowLength: int, hop: int) -> int
+  requires { windowLength >= 1, hop >= 1 }
+  ensures { result >= windowLength, result >= signalLength }
+{
+  let frames = stftFrameCount(signalLength, windowLength, hop)
+  ((frames - 1) * hop) + windowLength
+}
+
+pure func frameSampleList(x: Array[float], xLen: int, start: int, i: int, windowLength: int, acc: [float]) -> [float] =
+  if i >= windowLength then reverse(acc)
+  else frameSampleList(x, xLen, start, i + 1, windowLength, (if start + i < xLen then get(x, start + i) else 0.0) :: acc)
+
+pure func frameSpectrum(x: Array[float], xLen: int, start: int, windowLength: int, win: Array[float]) -> Array[Complex] =
+  rfft(mul(fromList(frameSampleList(x, xLen, start, 0, windowLength, [])), win))
+
+pure func framesList(x: Array[float], xLen: int, f: int, frames: int, windowLength: int, hop: int, win: Array[float], acc: [Array[Complex]]) -> [Array[Complex]] =
+  if f >= frames then reverse(acc)
+  else framesList(x, xLen, f + 1, frames, windowLength, hop, win, frameSpectrum(x, xLen, f * hop, windowLength, win) :: acc)
+
+-- Short-time Fourier transform (spectrogram) of a real signal.
+--
+-- Frames of windowLength samples are taken at offsets 0, hop, 2*hop, ...; the
+-- signal is zero-padded (see stftPaddedLength) so the final frame is full. Each
+-- frame is multiplied by the symmetric hannWindow(windowLength) and transformed
+-- with rfft, giving one half-spectrum of length (windowLength / 2) + 1 per
+-- frame. Frames are not centered (no boundary reflection). Returns None when
+-- windowLength <= 0 or hop <= 0.
+export pure func spectrogram(x: Array[float], windowLength: int, hop: int) -> Option[Array[Array[Complex]]]
+  ensures {
+    match result {
+      Some(frames) => windowLength >= 1 && hop >= 1 && length(frames) == stftFrameCount(length(x), windowLength, hop),
+      None => windowLength <= 0 || hop <= 0
+    }
+  }
+{
+  if windowLength <= 0 || hop <= 0 then None
+  else {
+    let xLen = length(x)
+    let win = hannWindow(windowLength)
+    let frames = stftFrameCount(xLen, windowLength, hop)
+    Some(fromList(framesList(x, xLen, 0, frames, windowLength, hop, win, [])))
   }
 }
