@@ -2,12 +2,12 @@
 
 Layer 2 pure MessagePack binary codec package (`[effects] max = []`, zero external package dependencies).
 
-Requires AILANG >=1.7.0 (`std/bytes`).
+Requires AILANG >=1.9.0 (`std/bytes`, including `toStringChecked`).
 
 ## Import Paths
 
 ```ailang
-import pkg/sunholo/msgpack/types (MsgPackValue, MpNil, MpBool, MpInt, MpFloat, MpStr, MpBin, MpArray, MpMap, MsgPackError, UnexpectedEof, NeverUsedByte, UnsupportedTag, IntegerOverflow, TrailingBytes, InvalidHex, DepthLimitExceeded, errorMessage, valueEquals, typeTag)
+import pkg/sunholo/msgpack/types (MsgPackValue, MpNil, MpBool, MpInt, MpFloat, MpStr, MpBin, MpArray, MpMap, MsgPackError, UnexpectedEof, NeverUsedByte, UnsupportedTag, IntegerOverflow, TrailingBytes, InvalidHex, DepthLimitExceeded, InvalidUtf8, errorMessage, valueEquals, typeTag)
 import pkg/sunholo/msgpack/codec (encode, decode, decodeAt, decodeWithMaxDepth, toHex, fromHex)
 ```
 
@@ -16,10 +16,10 @@ import pkg/sunholo/msgpack/codec (encode, decode, decodeAt, decodeWithMaxDepth, 
 ### `sunholo/msgpack/types`
 
 - `type MsgPackValue = MpNil | MpBool(bool) | MpInt(int) | MpFloat(float) | MpStr(string) | MpBin(bytes) | MpArray([MsgPackValue]) | MpMap([(MsgPackValue, MsgPackValue)])`
-- `type MsgPackError = UnexpectedEof(int) | NeverUsedByte(int) | UnsupportedTag(int) | IntegerOverflow(int) | TrailingBytes(int) | InvalidHex(string) | DepthLimitExceeded(int)`
+- `type MsgPackError = UnexpectedEof(int) | NeverUsedByte(int) | UnsupportedTag(int) | IntegerOverflow(int) | TrailingBytes(int) | InvalidHex(string) | DepthLimitExceeded(int) | InvalidUtf8(int)`
 - `errorMessage(e: MsgPackError) -> string` — human-readable diagnostic string.
 - `typeTag(v: MsgPackValue) -> string` — `"nil"`, `"bool"`, `"int"`, `"float"`, `"str"`, `"bin"`, `"array"`, or `"map"`.
-- `valueEquals(a: MsgPackValue, b: MsgPackValue) -> bool` — structural equality (including `bytes` byte-for-byte via `std/bytes.toInts` and nested arrays/maps).
+- `valueEquals(a: MsgPackValue, b: MsgPackValue) -> bool` — structural equality (including `bytes` byte-for-byte via `std/bytes.toHex` and nested arrays/maps).
 
 ### `sunholo/msgpack/codec`
 
@@ -43,7 +43,7 @@ import pkg/sunholo/msgpack/codec (encode, decode, decodeAt, decodeWithMaxDepth, 
 - `uint64` values with the high bit set (`>= 2^63`) return `Err(IntegerOverflow(offset))` because AILANG `int` is signed 64-bit.
 - `0xc1` returns `Err(NeverUsedByte(offset))`.
 - `float32` (`0xca`) is supported on decode (widened to `float`), and `encode` always emits `float64` (`0xcb`).
-- `decode` does not enforce UTF-8 validity beyond `std/bytes.toString`.
+- `decode` validates UTF-8 (RFC 3629) for all `str` payloads (`fixstr`, `str8`, `str16`, `str32`) via `std/bytes.toStringChecked` and returns `Err(InvalidUtf8(offset))` for invalid byte sequences (arbitrary byte payloads must use `bin`).
 
 ## Validation
 
