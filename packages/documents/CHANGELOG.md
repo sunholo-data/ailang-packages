@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+DOCX images with percentage widths now keep their image path and size when the description contains parentheses.
+
 ## 0.2.2
 
 DOCX reads now show the previous table row as context for empty comment ranges that end in the next row. The comment stays labeled unanchored. Existing DOCX cache entries are refreshed on the next read.
