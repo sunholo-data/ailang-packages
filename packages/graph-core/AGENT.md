@@ -7,12 +7,15 @@ Pure directed and undirected weighted graph ADT (`[effects] max = []`, 0 externa
 ```ailang
 import pkg/sunholo/graph_core/graph (
   empty, addNode, addEdge, hasEdge, neighbors, edges,
-  subgraph, reverseGraph, toDot, toMermaid
+  subgraph, reverseGraph, toDot, toMermaid, toDotWith, toMermaidWith
 )
 
 let g = addEdge(addEdge(empty(true), "a", "b", 1.5), "b", "c", 2.0);
 let dot = toDot(g);
 let mermaid = toMermaid(g);
+-- omit edge weight labels when weights carry no meaning:
+let bareDot = toDotWith(g, {weights: false});
+let bareMermaid = toMermaidWith(g, {weights: false});
 ```
 
 ## Exported types & functions (`sunholo/graph_core/graph`)
@@ -20,7 +23,7 @@ let mermaid = toMermaid(g);
 - Construction: `empty`, `addNode`, `addEdge`, `addUndirectedEdge`, `removeNode`, `removeEdge`.
 - Queries: `hasNode`, `hasEdge`, `edgeWeight`, `nodes`, `edges`, `neighbors`, `inNeighbors`, `outDegree`, `inDegree`, `degree`, `nodeCount`, `edgeCount`.
 - Transforms: `subgraph`, `reverseGraph`.
-- Exporters: `toDot`, `toMermaid`.
+- Exporters: `toDot`, `toMermaid` (every edge labelled with its weight), plus `toDotWith(g, opts)` and `toMermaidWith(g, opts)` where `opts` is `{weights: bool}` — pass `{weights: false}` to leave the labels out.
 
 ## Validation
 ```bash

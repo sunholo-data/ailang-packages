@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2
+
+- New exporters `toDotWith(g, opts)` and `toMermaidWith(g, opts)`: pass
+  `{weights: false}` to omit the edge weight labels (e.g. when weights carry
+  no meaning); `{weights: true}` reproduces the current output exactly.
+- `toDot` and `toMermaid` are unchanged in behaviour — they now delegate to
+  the `With` variants with `{weights: true}`.
+- Native tests pin the exact DOT/Mermaid output of both option values, for
+  directed and undirected graphs, and assert `toDot`/`toMermaid` still equal
+  the weights-on output.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
