@@ -1,152 +1,145 @@
 -- Payment proposal handlers
 --
--- POST /billing/proposals          — Create a payment proposal
--- POST /billing/proposals/:id/approval-link — Generate approval link
--- GET  /billing/proposals/:id      — Get proposal status
+-- POST /billing/proposals                    — Create a payment proposal
+-- POST /billing/proposals/{id}/approval-link — Generate approval link
+-- GET  /billing/proposals/{id}               — Get proposal status
+--
+-- Each needs Authorization: Bearer <Firebase ID token>. A caller sees only
+-- their own proposals: another caller's is reported as not found.
 --
 -- Proposals allow AI agents to prepare billing actions for human approval.
 
 module sunholo/billing_service_api/proposal_handler
 
-import std/json (decode, get, asString, encode, jo, js, kv)
-import std/result (Ok, Err)
+import std/clock (now)
+import std/datetime (formatRFC3339)
+import std/json (decode, jo, js, kv)
+import std/list (nth)
+import std/result (Result, Ok, Err)
 import std/option (getOrElse)
 import std/string (split, find, substring, length as strLength)
 import pkg/sunholo/config/loader (optionalEnv)
 import pkg/sunholo/billing_proposals/proposal (
-  createProposal, canCreateApprovalLink, markAwaitingPayment,
+  Proposal, createProposal, canCreateApprovalLink, markAwaitingPayment,
   statusLabel, Agent, Human
 )
 import pkg/sunholo/billing_store/proposals_repo (getProposal, putProposal)
 import pkg/sunholo/billing_store/customers_repo (getCustomer)
+import pkg/sunholo/billing_store/lookup (isMissing)
 import pkg/sunholo/billing_stripe/stripe_checkout (createCheckoutSession)
+import ./caller (Caller, HttpRequest, HttpResponse, callerId, failure, field, ownedId, requireCaller, safeId, success, upstreamFailure)
+import ./sales_policy (priceForPlan, returnAllowed)
 
--- Create a new payment proposal
---
--- Body: { "targetPlan": "pro_monthly", "reason": "...", "requestedBy": "agent" }
+-- Body: { "targetPlan": "pro_monthly", "reason": "...", "requestedBy": "agent",
+--         "requestedByAgent": "...", "requestId": "..." }
+-- requestId is optional: repeating one returns the same proposalId.
+@raw
 @route("POST", "/billing/proposals")
-export func handleCreateProposal(
-  principalId: string,
-  proposalId: string,
-  createdAt: string,
-  body: string
-) -> Result[string, string] ! {Net, FS, Env}
-  requires { strLength(principalId) > 0 && strLength(proposalId) > 0 && strLength(body) > 0 }
-=
-  match decode(body) {
-    Err(e) => Err("Invalid JSON: ${e}"),
-    Ok(json) =>
-      let targetPlan = match get(json, "targetPlan") {
-        Some(v) => getOrElse(asString(v), ""),
-        None => ""
+export func handleCreateProposal(request: HttpRequest) -> HttpResponse ! {Net, FS, Env, Clock, IO} =
+  match requireCaller(request) {
+    Err(refused) => refused,
+    Ok(caller) =>
+      match decode(request.body) {
+        Err(_) => failure(400, "Invalid JSON"),
+        Ok(json) =>
+          let targetPlan = field(json, "targetPlan")
+          in let agentName = field(json, "requestedByAgent")
+          in let requestedBy = if field(json, "requestedBy") == "agent"
+               then Agent(if agentName == "" then "unknown" else agentName)
+               else Human
+          in let createdMs = now()
+          in let requestId = field(json, "requestId")
+          in let proposalId = ownedId(caller, if requestId == "" then "at:${show(createdMs)}" else "id:${requestId}")
+          in if targetPlan == "" then failure(400, "Missing targetPlan")
+          else
+            match putProposal(createProposal(proposalId, callerId(caller), targetPlan, field(json, "reason"), requestedBy, formatRFC3339(createdMs))) {
+              Err(e) => upstreamFailure("Could not save the proposal", e),
+              Ok(_) => success(jo([
+                kv("proposalId", js(proposalId)),
+                kv("status", js("pending_approval"))
+              ]))
+            }
       }
-      in let reason = match get(json, "reason") {
-        Some(v) => getOrElse(asString(v), ""),
-        None => ""
-      }
-      in let requestedByStr = match get(json, "requestedBy") {
-        Some(v) => getOrElse(asString(v), "human"),
-        None => "human"
-      }
-      in let agentName = match get(json, "requestedByAgent") {
-        Some(v) => getOrElse(asString(v), "unknown"),
-        None => "unknown"
-      }
-      in if targetPlan == "" then Err("Missing targetPlan")
-      else
-        let requestedBy = if requestedByStr == "agent" then Agent(agentName) else Human
-        in let proposal = createProposal(proposalId, principalId, targetPlan, reason, requestedBy, createdAt)
-        in match putProposal(proposal) {
-          Err(e) => Err("Failed to save proposal: ${e}"),
-          Ok(_) =>
-            Ok(encode(jo([
-              kv("proposalId", js(proposalId)),
-              kv("status", js("pending_approval"))
-            ])))
-        }
   }
 
 -- Generate an approval link (Stripe Checkout) for a pending proposal
-@route("POST", "/billing/proposals/:id/approval-link")
-export func handleApprovalLink(
-  principalId: string,
-  email: string,
-  proposalId: string,
-  successUrl: string,
-  cancelUrl: string
-) -> Result[string, string] ! {Net, FS, Env}
-  requires { strLength(principalId) > 0 && strLength(proposalId) > 0 && strLength(successUrl) > 0 && strLength(cancelUrl) > 0 }
-=
-  match getProposal(proposalId) {
-    Err(e) => Err("Proposal not found: ${e}"),
-    Ok(proposal) =>
-      if proposal.principalId != principalId then
-        Err("Proposal does not belong to this user")
-      else if canCreateApprovalLink(proposal) == false then
-        Err("Proposal is not in a state that allows approval link creation")
-      else
-        match getCustomer(principalId) {
-          Err(_) => Err("No billing account found"),
-          Ok(customer) =>
-            -- Look up Stripe price ID from STRIPE_PRICE_MAP (reverse: planKey → priceId)
-            let priceId = proposalReverseLookupPriceId(proposal.targetPlan)
-            in match createCheckoutSession(customer.stripeCustomerId, priceId, successUrl, cancelUrl, principalId) {
-              Err(e) => Err("Checkout creation failed: ${e}"),
-              Ok(session) =>
-                let updated = markAwaitingPayment(proposal, session.url, session.expiresAt)
-                in match putProposal(updated) {
-                  Err(e) => Err("Failed to update proposal: ${e}"),
-                  Ok(_) =>
-                    Ok(encode(jo([
-                      kv("proposalId", js(proposalId)),
-                      kv("approvalUrl", js(session.url)),
-                      kv("expiresAt", js(session.expiresAt))
-                    ])))
-                }
+-- Body: { "successUrl": "...", "cancelUrl": "..." }
+@raw
+@route("POST", "/billing/proposals/{id}/approval-link")
+export func handleApprovalLink(request: HttpRequest) -> HttpResponse ! {Net, FS, Env, Clock, IO} =
+  match requireCaller(request) {
+    Err(refused) => refused,
+    Ok(caller) =>
+      match decode(request.body) {
+        Err(_) => failure(400, "Invalid JSON"),
+        Ok(json) =>
+          let successUrl = field(json, "successUrl")
+          in let cancelUrl = field(json, "cancelUrl")
+          in if successUrl == "" || cancelUrl == "" then failure(400, "Missing successUrl or cancelUrl")
+          else if not(returnAllowed(successUrl)) || not(returnAllowed(cancelUrl)) then failure(400, "successUrl or cancelUrl is not an allowed address")
+          else
+            match ownProposal(caller, request.path) {
+              Err(refused) => refused,
+              Ok(proposal) =>
+                if canCreateApprovalLink(proposal) then approvalLinkFor(caller, proposal, successUrl, cancelUrl)
+                else failure(409, "Proposal is not in a state that allows approval link creation")
             }
-        }
+      }
+  }
+
+func approvalLinkFor(caller: Caller, proposal: Proposal, successUrl: string, cancelUrl: string)
+  -> HttpResponse ! {Net, FS, Env, IO} =
+  match getCustomer(callerId(caller)) {
+    Err(e) =>
+      if isMissing(e) then failure(404, "No billing account found")
+      else upstreamFailure("Could not read the billing account", e),
+    Ok(customer) =>
+      match priceForPlan(proposal.targetPlan) {
+      None => failure(400, "This plan is not on sale"),
+      Some(priceId) => match createCheckoutSession(customer.stripeCustomerId, priceId, successUrl, cancelUrl, callerId(caller)) {
+        Err(e) => upstreamFailure("Could not start checkout", e),
+        Ok(session) =>
+          match putProposal(markAwaitingPayment(proposal, session.url, session.expiresAt)) {
+            Err(e) => upstreamFailure("Could not update the proposal", e),
+            Ok(_) => success(jo([
+              kv("proposalId", js(proposal.proposalId)),
+              kv("approvalUrl", js(session.url)),
+              kv("expiresAt", js(session.expiresAt))
+            ]))
+          }
+      }
+      }
   }
 
 -- Get proposal status (for polling)
-@route("GET", "/billing/proposals/:id")
-export func handleGetProposal(
-  principalId: string,
-  proposalId: string
-) -> Result[string, string] ! {Net, FS, Env}
-  requires { strLength(principalId) > 0 && strLength(proposalId) > 0 }
-=
-  match getProposal(proposalId) {
-    Err(e) => Err("Proposal not found: ${e}"),
-    Ok(proposal) =>
-      if proposal.principalId != principalId then
-        Err("Proposal does not belong to this user")
-      else
-        Ok(encode(jo([
+@raw
+@route("GET", "/billing/proposals/{id}")
+export func handleGetProposal(request: HttpRequest) -> HttpResponse ! {Net, FS, Env, Clock, IO} =
+  match requireCaller(request) {
+    Err(refused) => refused,
+    Ok(caller) =>
+      match ownProposal(caller, request.path) {
+        Err(refused) => refused,
+        Ok(proposal) => success(jo([
           kv("proposalId", js(proposal.proposalId)),
           kv("targetPlan", js(proposal.targetPlan)),
           kv("status", js(statusLabel(proposal.status))),
           kv("reason", js(proposal.reason)),
           kv("approvalUrl", js(proposal.approvalUrl)),
           kv("createdAt", js(proposal.createdAt))
-        ])))
+        ]))
+      }
   }
 
--- Reverse-lookup: given a planKey (e.g. "pro_monthly"), find the Stripe priceId
--- from STRIPE_PRICE_MAP (format: "price_xxx=pro_monthly,price_yyy=business_monthly")
-func proposalReverseLookupPriceId(planKey: string) -> string ! {Env} =
-  let mapStr = optionalEnv("STRIPE_PRICE_MAP", "")
-  in if mapStr == "" then planKey
-  else proposalReverseFindInMap(split(mapStr, ","), planKey)
-
-func proposalReverseFindInMap(entries: [string], planKey: string) -> string =
-  match entries {
-    [] => planKey,
-    entry :: rest =>
-      let idx = find(entry, "=")
-      in if idx < 0 then proposalReverseFindInMap(rest, planKey)
-      else
-        let priceId = substring(entry, 0, idx)
-        in let key = substring(entry, idx + 1, strLength(entry))
-        in if key == planKey then priceId
-        else proposalReverseFindInMap(rest, planKey)
+-- The proposal named by /billing/proposals/{id}[/...], if it is the caller's.
+func ownProposal(caller: Caller, path: string) -> Result[Proposal, HttpResponse] ! {Net, FS, Env, IO} =
+  let id = getOrElse(nth(split(path, "/"), 3), "")
+  in if not(safeId(id)) then Err(failure(404, "Proposal not found"))
+  else match getProposal(id) {
+    Err(e) =>
+      Err(if isMissing(e) then failure(404, "Proposal not found")
+          else upstreamFailure("Could not read the proposal", e)),
+    Ok(proposal) =>
+      if proposal.principalId == callerId(caller) then Ok(proposal)
+      else Err(failure(404, "Proposal not found"))
   }

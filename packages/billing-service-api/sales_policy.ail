@@ -1,0 +1,70 @@
+-- What a customer may buy, and where Stripe may send them afterwards.
+
+module sunholo/billing_service_api/sales_policy
+
+import std/list (any)
+import std/option (Option, Some, None)
+import std/string (find, length, split, startsWith, substring, trim)
+import pkg/sunholo/config/loader (optionalEnv)
+
+-- True when url is on one of the service's own sites (BILLING_CORS_ORIGINS,
+-- space separated). With no sites configured, nothing is allowed.
+@noexpose
+export func returnAllowed(url: string) -> bool ! {Env} =
+  onOneOf(split(optionalEnv("BILLING_CORS_ORIGINS", ""), " "), url)
+
+-- The price on sale for a plan: the first STRIPE_PRICE_MAP entry that names it
+-- ("price_new=business_monthly,price_old=business_monthly"). Later entries are
+-- there so that existing subscribers keep their plan. They are not for sale.
+@noexpose
+export func priceForPlan(planKey: string) -> Option[string] ! {Env} =
+  firstPrice(priceMap(), planKey)
+
+@noexpose
+export func priceOnSale(priceId: string) -> bool ! {Env} = isOnSale(priceMap(), priceId)
+
+func priceMap() -> [string] ! {Env} = split(optionalEnv("STRIPE_PRICE_MAP", ""), ",")
+
+-- The character after the origin must end it, or "https://site.test" would
+-- also admit "https://site.test.evil.test" and "https://site.test@evil.test".
+pure func onOneOf(origins: [string], url: string) -> bool =
+  any(\o. startsWith(o, "http") && (url == o || startsWith(url, "${o}/") || startsWith(url, "${o}?")), origins)
+
+pure func firstPrice(entries: [string], planKey: string) -> Option[string] =
+  match entries {
+    [] => None,
+    entry :: rest =>
+      match splitEntry(entry) {
+        Some(e) => if e.plan == planKey then Some(e.price) else firstPrice(rest, planKey),
+        None => firstPrice(rest, planKey)
+      }
+  }
+
+pure func isOnSale(entries: [string], priceId: string) -> bool =
+  any(\entry. match splitEntry(entry) {
+    Some(e) => e.price == priceId && firstPrice(entries, e.plan) == Some(priceId),
+    None => false
+  }, entries)
+
+-- "price=plan", or None when either side is empty.
+pure func splitEntry(entry: string) -> Option[{price: string, plan: string}] =
+  let idx = find(entry, "=")
+  in if idx < 0 then None
+  else
+    let price = trim(substring(entry, 0, idx))
+    in let plan = trim(substring(entry, idx + 1, length(entry)))
+    in if price == "" || plan == "" then None else Some({price: price, plan: plan})
+
+test "only our own sites are allowed" {
+  let ours = ["https://site.test", "", "*"]
+  in onOneOf(ours, "https://site.test") && onOneOf(ours, "https://site.test/a?b=1") && onOneOf(ours, "https://site.test?b=1") &&
+     not(onOneOf(ours, "https://site.test.evil.test/")) && not(onOneOf(ours, "https://site.test@evil.test/")) &&
+     not(onOneOf(ours, "https://evil.test/")) && not(onOneOf(ours, "*")) && not(onOneOf(ours, "/")) && not(onOneOf([""], ""))
+}
+
+test "only the first price of a plan is on sale" {
+  let m = ["new=biz", "old=biz", " pro = p ", "=x", "y=", "junk"]
+  in isOnSale(m, "new") && not(isOnSale(m, "old")) && isOnSale(m, "pro") &&
+     not(isOnSale(m, "")) && not(isOnSale(m, "y")) && not(isOnSale(m, "junk")) && not(isOnSale([""], "")) &&
+     firstPrice(m, "biz") == Some("new") && firstPrice(m, "old") == None && firstPrice(m, "") == None
+}

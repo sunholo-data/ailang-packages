@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Fix: validate UTF-8 in decoded MessagePack string values (`fixstr`, `str8`, `str16`, `str32`) via `std/bytes.toStringChecked` (AILANG >= 1.9.0), rejecting invalid UTF-8 byte sequences with `Err(InvalidUtf8(offset))` instead of silently substituting U+FFFD. Fixes all 4 remaining non-UTF-8 cases in `reference-checks/RESULTS.md` (2123/2123).
+- Breaking: added `InvalidUtf8(int)` constructor to `MsgPackError` (exhaustive matches on `MsgPackError` must handle `InvalidUtf8`).
+- Fix: `errorMessage(UnsupportedTag(tag))` now formats byte tags in two-digit hexadecimal (e.g. `0xd4`) rather than decimal with a `0x` prefix (e.g. `0x212`).
+
 ## 0.1.2
 
 - `AGENT.md`: the AILANG version needed is 1.7.0, as `ailang.toml` says, not 1.8.0. No behaviour change.

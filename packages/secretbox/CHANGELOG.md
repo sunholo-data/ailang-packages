@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- Fix: `openString` now validates decrypted bytes with `std/bytes.toStringChecked` (AILANG >= 1.9.0) and rejects non-UTF-8 plaintexts with `Err(InvalidFormat(...))`. Fixes all 3 remaining non-UTF-8 cases in `reference-checks/RESULTS.md` (2205/2205).
+
 ## 0.1.2
 
 - `AGENT.md`: the AILANG version needed is 1.7.0, as `ailang.toml` says, not 1.8.0. No behaviour change.

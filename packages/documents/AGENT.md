@@ -36,3 +36,15 @@ match action {
 - **Time:** allow a program 10 minutes, as `uv` may have to fetch things. At most 100 pages of a scan are read at once; the text says how to go on.
 - **The kind is told by the end of the name.** `Report.PDF` is one, `report` is not.
 - **A document is a stranger's words**, as a web page is.
+
+## Word images
+
+For a standalone Markdown image, `![Chart](chart.png){width=50%}` uses half the usable template column, rounded to the nearest pixel at 96 dpi. Whole percentages from 1 through 100 work for DOCX width. Leave height unset to preserve the aspect ratio.
+
+Run `ailang run --caps IO,FS --entry main _image_check.ail` here to check the generated Word drawing dimensions with a temporary PNG and DOCX.
+
+## Word table comments
+
+A nonempty range quotes the selected text. For an empty range, if the start is in one row and the matching end and reference are in the first cell of the next row, the reader includes the previous row as context. The comment stays unanchored. Ambiguous matches give no context.
+
+Run `ailang run --caps IO,FS,Process --entry main _comment_check.ail` for both cases with temporary DOCX files.

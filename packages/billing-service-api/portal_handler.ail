@@ -3,42 +3,43 @@
 -- Creates Stripe Customer Portal sessions for subscription management.
 --
 -- POST /billing/portal-session
+-- Authorization: Bearer <Firebase ID token>
 -- Body: { "returnUrl": "..." }
---
--- Requires: Firebase Auth bearer token
 
 module sunholo/billing_service_api/portal_handler
 
-import std/json (decode, get, asString, encode, jo, js, kv)
+import std/json (decode, jo, js, kv)
 import std/result (Ok, Err)
-import std/option (getOrElse)
-import std/string (length)
 import pkg/sunholo/billing_store/customers_repo (getCustomer)
+import pkg/sunholo/billing_store/lookup (isMissing)
 import pkg/sunholo/billing_stripe/stripe_portal (createPortalSession)
+import ./caller (Caller, HttpRequest, HttpResponse, callerId, failure, field, requireCaller, success, upstreamFailure)
+import ./sales_policy (returnAllowed)
 
+@raw
 @route("POST", "/billing/portal-session")
-export func handleCreatePortal(
-  principalId: string,
-  body: string
-) -> Result[string, string] ! {Net, FS, Env}
-  requires { length(principalId) > 0 && length(body) > 0 }
-=
-  match decode(body) {
-    Err(e) => Err("Invalid JSON: ${e}"),
-    Ok(json) =>
-      let returnUrl = match get(json, "returnUrl") {
-        Some(v) => getOrElse(asString(v), ""),
-        None => ""
+export func handleCreatePortal(request: HttpRequest) -> HttpResponse ! {Net, FS, Env, Clock, IO} =
+  match requireCaller(request) {
+    Err(refused) => refused,
+    Ok(caller) =>
+      match decode(request.body) {
+        Err(_) => failure(400, "Invalid JSON"),
+        Ok(json) =>
+          let returnUrl = field(json, "returnUrl")
+          in if returnUrl == "" then failure(400, "Missing returnUrl")
+          else if not(returnAllowed(returnUrl)) then failure(400, "returnUrl is not an allowed address")
+          else portalFor(caller, returnUrl)
       }
-      in if returnUrl == "" then Err("Missing returnUrl")
-      else
-        match getCustomer(principalId) {
-          Err(_) => Err("No billing account found. Please subscribe first."),
-          Ok(customer) =>
-            match createPortalSession(customer.stripeCustomerId, returnUrl) {
-              Err(e) => Err(e),
-              Ok(portalUrl) =>
-                Ok(encode(jo([kv("url", js(portalUrl))])))
-            }
-        }
+  }
+
+func portalFor(caller: Caller, returnUrl: string) -> HttpResponse ! {Net, FS, Env, IO} =
+  match getCustomer(callerId(caller)) {
+    Err(e) =>
+      if isMissing(e) then failure(404, "No billing account found. Please subscribe first.")
+      else upstreamFailure("Could not read the billing account", e),
+    Ok(customer) =>
+      match createPortalSession(customer.stripeCustomerId, returnUrl) {
+        Err(e) => upstreamFailure("Could not open the billing portal", e),
+        Ok(portalUrl) => success(jo([kv("url", js(portalUrl))]))
+      }
   }

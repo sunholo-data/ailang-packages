@@ -1,0 +1,132 @@
+-- The signed-in caller, and the request and response helpers the handlers share.
+--
+-- Every route that acts on an account starts with requireCaller. The account
+-- is the subject of the verified Firebase ID token in the Authorization
+-- header. No handler reads an account ID from the path, query or body.
+--
+-- MkCaller is for this module only: elsewhere a Caller comes from requireCaller.
+
+module sunholo/billing_service_api/caller
+
+import std/json (Json, decode, encode, getString, jo, js, kv)
+import std/result (Result, Ok, Err)
+import std/option (Some, None, getOrElse)
+import std/string (chars, contains, length, startsWith, substring, trim)
+import std/list (all)
+import std/clock (now)
+import std/io (println)
+import std/crypto (sha256Hex)
+import pkg/sunholo/config/loader (optionalEnv)
+import pkg/sunholo/firebase_auth/firebase_jwt (verifyFirebaseJWTFull)
+
+export type HttpRequest = {body: string, headers: Json, method: string, path: string, query: Json}
+export type HttpResponse = {_body: string, _status: int, _headers: Json}
+
+-- Account ID and email, both from the verified token.
+export type Caller = MkCaller(string, string)
+
+@noexpose
+export pure func callerId(c: Caller) -> string = match c { MkCaller(id, _) => id }
+
+-- For receipts only. It may be unverified, so it must never grant access.
+@noexpose
+export pure func callerEmail(c: Caller) -> string = match c { MkCaller(_, email) => email }
+
+@noexpose
+export func requireCaller(request: HttpRequest) -> Result[Caller, HttpResponse] ! {Net, Env, Clock, IO} =
+  match bearerToken(request.headers) {
+    None => Err(unauthorized()),
+    Some(token) =>
+      let projectId = optionalEnv("GOOGLE_CLOUD_PROJECT", "")
+      in if projectId == "" then {
+        println("billing: GOOGLE_CLOUD_PROJECT is not set, so no caller can be verified");
+        Err(failure(503, "Sign-in is unavailable"))
+      }
+      else match verifyFirebaseJWTFull(token, projectId, now() / 1000) {
+        Err(e) => { println("billing: sign-in refused: ${e}"); Err(unauthorized()) },
+        Ok(user) =>
+          if safeId(user.uid) then Ok(MkCaller(user.uid, user.email))
+          else { println("billing: sign-in refused: unusable account ID"); Err(unauthorized()) }
+      }
+  }
+
+pure func bearerToken(headers: Json) -> Option[string] =
+  let header = match getString(headers, "Authorization") {
+    Some(h) => h,
+    None => getOrElse(getString(headers, "authorization"), "")
+  }
+  in if not(startsWith(header, "Bearer ")) then None
+  else
+    let token = trim(substring(header, 7, length(header)))
+    in if token == "" then None else Some(token)
+
+pure func unauthorized() -> HttpResponse = failure(401, "Sign in first")
+
+-- True for a value that is one plain segment of a document path.
+@noexpose
+export pure func safeId(id: string) -> bool =
+  length(id) > 0 && length(id) <= 128 && id != "." && id != ".." &&
+  all(\c. contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:@", c), chars(id))
+
+-- "2026_12" or "2026-12" as "2026_12"; None for anything else.
+@noexpose
+export pure func usagePeriod(raw: string) -> Option[string] =
+  if length(raw) != 7 then None
+  else
+    let year = substring(raw, 0, 4)
+    in let sep = substring(raw, 4, 5)
+    in let month = substring(raw, 5, 7)
+    in if all(\c. contains("0123456789", c), chars("${year}${month}")) && (sep == "_" || sep == "-")
+       then Some("${year}_${month}")
+       else None
+
+-- A document ID that belongs to one caller. Two callers never share an ID,
+-- and a caller who repeats a request ID gets the same document.
+@noexpose
+export pure func ownedId(c: Caller, requestId: string) -> string =
+  sha256Hex(encode(jo([kv("caller", js(callerId(c))), kv("request", js(requestId))])))
+
+-- A field of a JSON request body; "" when it is absent or not a string.
+@noexpose
+export pure func field(json: Json, name: string) -> string = getOrElse(getString(json, name), "")
+
+@noexpose
+export pure func success(json: Json) -> HttpResponse = respond(200, json)
+
+@noexpose
+export pure func failure(status: int, message: string) -> HttpResponse =
+  respond(status, jo([kv("error", js(message))]))
+
+-- Log the detail and tell the caller only that the operation failed.
+@noexpose
+export func upstreamFailure(message: string, detail: string) -> HttpResponse ! {IO} = {
+  println("billing: ${message}: ${detail}");
+  failure(502, message)
+}
+
+pure func respond(status: int, json: Json) -> HttpResponse =
+  {_body: encode(json), _status: status, _headers: jo([
+    kv("Content-Type", js("application/json")), kv("Cache-Control", js("no-store"))])}
+
+test "only a Bearer header with a token is read" {
+  bearerToken(jo([])) == None &&
+  bearerToken(jo([kv("Authorization", js("Basic abc"))])) == None &&
+  bearerToken(jo([kv("Authorization", js("Bearer  "))])) == None &&
+  bearerToken(jo([kv("Authorization", js("Bearer abc"))])) == Some("abc")
+}
+
+test "an ID that leaves its document path is refused" {
+  safeId("aB3_x-9") && not(safeId("")) && not(safeId("..")) && not(safeId("a/b")) &&
+  not(safeId("a?b")) && not(safeId("a%2Fb")) && not(safeId("a#b"))
+}
+
+test "usage periods are normalised or refused" {
+  usagePeriod("2026_12") == Some("2026_12") && usagePeriod("2026-12") == Some("2026_12") &&
+  usagePeriod("../a_bc") == None && usagePeriod("2026/12") == None && usagePeriod("") == None
+}
+
+test "two callers cannot reach the same document" {
+  ownedId(MkCaller("alice", ""), "p1") != ownedId(MkCaller("bob", ""), "p1") &&
+  ownedId(MkCaller("alice", ""), "p1") == ownedId(MkCaller("alice", "x@example.com"), "p1") &&
+  safeId(ownedId(MkCaller("alice", ""), "../../x"))
+}

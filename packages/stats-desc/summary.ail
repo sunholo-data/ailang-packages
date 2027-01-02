@@ -50,6 +50,45 @@ export pure func clampBinIndex(idx: int, numBins: int) -> int
 -- Internal check for finite floats without std/math.isFinite (IEEE-754: x - x == 0.0).
 pure func isFin(x: float) -> bool = (x - x) == 0.0
 
+pure func anyNaNLoop(xs: Array[float], i: int, n: int) -> bool =
+  if i >= n then false
+  else {
+    let v = get(xs, i)
+    if v != v then true else anyNaNLoop(xs, i + 1, n)
+  }
+
+pure func maxAbsDevLoop(xs: Array[float], i: int, n: int, m: float, best: float) -> float =
+  if i >= n then best
+  else {
+    let d = absFloat(get(xs, i) - m)
+    if d != d then d
+    else maxAbsDevLoop(xs, i + 1, n, m, if d > best then d else best)
+  }
+
+-- Scaled compensated two-pass central moments on u = (x - m) / scale (|u| <= 1),
+-- preventing overflow at 1e200 and underflow at 1e-200.
+pure func scaledMomentsLoop(xs: Array[float], i: int, n: int, m: float, scale: float, s1: float, s2: float, s3: float, s4: float) -> (float, float, float, float) =
+  if i >= n then (s1, s2, s3, s4)
+  else {
+    let u = (get(xs, i) - m) / scale
+    let u2 = u * u
+    scaledMomentsLoop(xs, i + 1, n, m, scale, s1 + u, s2 + u2, s3 + u2 * u, s4 + u2 * u2)
+  }
+
+-- Returns (scale, ssU, s3U, s4U) where deviations are scaled by maxAbsDev.
+pure func scaledStats(xs: Array[float], m: float) -> (float, float, float, float) {
+  let n = length(xs)
+  let scale = maxAbsDevLoop(xs, 0, n, m, 0.0)
+  if !isFin(scale) then (scale, scale, scale, scale)
+  else if scale == 0.0 then (0.0, 0.0, 0.0, 0.0)
+  else {
+    let nf = intToFloat(n)
+    let (s1, s2, s3, s4) = scaledMomentsLoop(xs, 0, n, m, scale, 0.0, 0.0, 0.0, 0.0)
+    let ssU = nonNegVar(s2 - (s1 * s1) / nf)
+    (scale, ssU, s3, s4)
+  }
+}
+
 pure func cmpFloat(a: float, b: float) -> int =
   if a < b then -1 else if a > b then 1 else 0
 
@@ -92,21 +131,6 @@ export pure func weightedMean(xs: Array[float], ws: Array[float]) -> Option[floa
   else weightedLoop(xs, ws, 0, n, 0.0, 0.0)
 }
 
--- Compensated two-pass central moments: returns (m2, m3, m4) divided by n.
-pure func centralMomentsLoop(xs: Array[float], i: int, n: int, m: float, s1: float, s2: float, s3: float, s4: float) -> (float, float, float, float) =
-  if i >= n then (s1, s2, s3, s4)
-  else {
-    let d = get(xs, i) - m
-    let d2 = d * d
-    centralMomentsLoop(xs, i + 1, n, m, s1 + d, s2 + d2, s3 + d2 * d, s4 + d2 * d2)
-  }
-
-pure func compensatedSS(xs: Array[float], m: float) -> float {
-  let n = length(xs)
-  let (s1, s2, _, _) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-  nonNegVar(s2 - (s1 * s1) / intToFloat(n))
-}
-
 -- Population variance (divides by N). Returns None on empty input.
 export pure func variance(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
@@ -115,7 +139,13 @@ export pure func variance(xs: Array[float]) -> Option[float]
   if n == 0 then None
   else {
     let m = sumLoop(xs, 0, n, 0.0) / intToFloat(n)
-    Some(nonNegVar(compensatedSS(xs, m) / intToFloat(n)))
+    let (scale, ssU, _, _) = scaledStats(xs, m)
+    if !isFin(scale) then Some(scale)
+    else if scale == 0.0 then Some(0.0)
+    else {
+      let sd = scale * sqrt(ssU / intToFloat(n))
+      Some(nonNegVar(sd * sd))
+    }
   }
 }
 
@@ -128,7 +158,13 @@ export pure func sampleVariance(xs: Array[float]) -> Option[float]
   if n < 2 then None
   else {
     let m = sumLoop(xs, 0, n, 0.0) / intToFloat(n)
-    Some(nonNegVar(compensatedSS(xs, m) / intToFloat(n - 1)))
+    let (scale, ssU, _, _) = scaledStats(xs, m)
+    if !isFin(scale) then Some(scale)
+    else if scale == 0.0 then Some(0.0)
+    else {
+      let sd = scale * sqrt(ssU / intToFloat(n - 1))
+      Some(nonNegVar(sd * sd))
+    }
   }
 }
 
@@ -136,9 +172,14 @@ export pure func sampleVariance(xs: Array[float]) -> Option[float]
 export pure func stdDev(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
 {
-  match variance(xs) {
-    None => None,
-    Some(v) => Some(sqrt(v))
+  let n = length(xs)
+  if n == 0 then None
+  else {
+    let m = sumLoop(xs, 0, n, 0.0) / intToFloat(n)
+    let (scale, ssU, _, _) = scaledStats(xs, m)
+    if !isFin(scale) then Some(scale)
+    else if scale == 0.0 then Some(0.0)
+    else Some(scale * sqrt(ssU / intToFloat(n)))
   }
 }
 
@@ -146,14 +187,19 @@ export pure func stdDev(xs: Array[float]) -> Option[float]
 export pure func sampleStdDev(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) >= 2, None => length(xs) < 2 } }
 {
-  match sampleVariance(xs) {
-    None => None,
-    Some(v) => Some(sqrt(v))
+  let n = length(xs)
+  if n < 2 then None
+  else {
+    let m = sumLoop(xs, 0, n, 0.0) / intToFloat(n)
+    let (scale, ssU, _, _) = scaledStats(xs, m)
+    if !isFin(scale) then Some(scale)
+    else if scale == 0.0 then Some(0.0)
+    else Some(scale * sqrt(ssU / intToFloat(n - 1)))
   }
 }
 
 -- Population Fisher-Pearson skewness: m3 / m2^(3/2).
--- Returns None on empty input or zero variance.
+-- Returns None on empty input, non-finite values, or zero variance.
 export pure func skewness(xs: Array[float]) -> Option[float]
   ensures { match result { Some(_) => length(xs) > 0, None => true } }
 {
@@ -162,10 +208,13 @@ export pure func skewness(xs: Array[float]) -> Option[float]
   else {
     let nf = intToFloat(n)
     let m = sumLoop(xs, 0, n, 0.0) / nf
-    let (s1, s2, s3, _) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-    let m2 = nonNegVar((s2 - (s1 * s1) / nf) / nf)
-    if m2 <= 0.0 then None
-    else Some((s3 / nf) / (m2 * sqrt(m2)))
+    let (scale, ssU, s3U, _) = scaledStats(xs, m)
+    if !isFin(scale) || scale <= 0.0 then None
+    else {
+      let m2U = ssU / nf
+      if m2U <= 0.0 then None
+      else Some((s3U / nf) / (m2U * sqrt(m2U)))
+    }
   }
 }
 
@@ -186,7 +235,7 @@ export pure func sampleSkewness(xs: Array[float]) -> Option[float]
 }
 
 -- Population excess kurtosis: m4 / m2^2 - 3.0 (normal distribution has excess kurtosis 0.0).
--- Returns None on empty input or zero variance.
+-- Returns None on empty input, non-finite values, or zero variance.
 export pure func kurtosis(xs: Array[float]) -> Option[float]
   ensures { match result { Some(_) => length(xs) > 0, None => true } }
 {
@@ -195,10 +244,13 @@ export pure func kurtosis(xs: Array[float]) -> Option[float]
   else {
     let nf = intToFloat(n)
     let m = sumLoop(xs, 0, n, 0.0) / nf
-    let (s1, s2, _, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-    let m2 = nonNegVar((s2 - (s1 * s1) / nf) / nf)
-    if m2 <= 0.0 then None
-    else Some((s4 / nf) / (m2 * m2) - 3.0)
+    let (scale, ssU, _, s4U) = scaledStats(xs, m)
+    if !isFin(scale) || scale <= 0.0 then None
+    else {
+      let m2U = ssU / nf
+      if m2U <= 0.0 then None
+      else Some((s4U / nf) / (m2U * m2U) - 3.0)
+    }
   }
 }
 
@@ -211,16 +263,24 @@ pure func quantileSorted(sorted: Array[float], q: float) -> float {
     let hi = minInt(lo + 1, n - 1)
     let frac = pos - intToFloat(lo)
     let vlo = get(sorted, lo)
-    vlo + frac * (get(sorted, hi) - vlo)
+    if frac == 0.0 then vlo
+    else {
+      let vhi = get(sorted, hi)
+      if vlo == vhi then vlo
+      else vlo + frac * (vhi - vlo)
+    }
   }
 }
 
 -- Sample quantile using Type 7 linear interpolation (the default definition in NumPy and R, and std/numeric).
 -- Returns None if xs is empty or q is outside [0.0, 1.0] (or NaN).
+-- Propagates NaN (Some(NaN)) when xs contains NaN, matching NumPy.
 export pure func quantile(xs: Array[float], q: float) -> Option[float]
   ensures { match result { Some(_) => length(xs) > 0 && q >= 0.0 && q <= 1.0, None => true } }
 {
-  if length(xs) == 0 || q != q || q < 0.0 || q > 1.0 then None
+  let n = length(xs)
+  if n == 0 || q != q || q < 0.0 || q > 1.0 then None
+  else if anyNaNLoop(xs, 0, n) then Some(0.0 / 0.0)
   else Some(quantileSorted(sortedArray(xs), q))
 }
 
@@ -235,7 +295,9 @@ export pure func median(xs: Array[float]) -> Option[float]
 export pure func iqr(xs: Array[float]) -> Option[float]
   ensures { match result { Some(v) => v >= 0.0 && length(xs) > 0, None => length(xs) == 0 } }
 {
-  if length(xs) == 0 then None
+  let n = length(xs)
+  if n == 0 then None
+  else if anyNaNLoop(xs, 0, n) then Some(0.0 / 0.0)
   else {
     let sorted = sortedArray(xs)
     let q75 = quantileSorted(sorted, 0.75)
@@ -262,27 +324,26 @@ export pure func mad(xs: Array[float]) -> Option[float]
   }
 }
 
--- Assign each element of xs into a bin index in [0, numBins - 1].
--- Builds HistBin counts in O(n) via sorted order (avoiding O(n * bins) or COW O(n^2) updates).
-pure func buildHistBins(sorted: Array[float], lo: float, width: float, binIdx: int, numBins: int, pos: int, n: int, acc: [HistBin]) -> [HistBin] =
+-- Assign each element of xs into equal-width bins [binLo, binHi) (last bin closed on right).
+-- Compares directly against binHi = lo + (binIdx + 1) * width to match numpy.histogram edge semantics.
+pure func buildHistBins(sorted: Array[float], lo: float, hi: float, width: float, binIdx: int, numBins: int, pos: int, n: int, acc: [HistBin]) -> [HistBin] =
   if binIdx >= numBins then reverse(acc)
   else {
+    let isLast = binIdx == numBins - 1
     let binLo = lo + intToFloat(binIdx) * width
-    let binHi = lo + intToFloat(binIdx + 1) * width
-    let nextPos = advanceBinPos(sorted, pos, n, lo, width, binIdx, numBins)
+    let binHi = if isLast then hi else lo + intToFloat(binIdx + 1) * width
+    let nextPos = advanceBinPos(sorted, pos, n, binHi, isLast)
     let bin = { lo: binLo, hi: binHi, count: nextPos - pos }
-    buildHistBins(sorted, lo, width, binIdx + 1, numBins, nextPos, n, bin :: acc)
+    buildHistBins(sorted, lo, hi, width, binIdx + 1, numBins, nextPos, n, bin :: acc)
   }
 
-pure func advanceBinPos(sorted: Array[float], pos: int, n: int, lo: float, width: float, binIdx: int, numBins: int) -> int =
-  if pos >= n then n
-  else {
-    let b = clampBinIndex(floatToInt(floor((get(sorted, pos) - lo) / width)), numBins)
-    if b <= binIdx then advanceBinPos(sorted, pos + 1, n, lo, width, binIdx, numBins)
-    else pos
-  }
+pure func advanceBinPos(sorted: Array[float], pos: int, n: int, binHi: float, isLast: bool) -> int =
+  if isLast then n
+  else if pos >= n then n
+  else if get(sorted, pos) < binHi then advanceBinPos(sorted, pos + 1, n, binHi, false)
+  else pos
 
--- Equal-width histogram bins following the numpy.histogram edge rules (without its correction for rounding at bin edges):
+-- Equal-width histogram bins following the numpy.histogram edge rules:
 -- - If min == max (constant array), expands range to [min - 0.5, max + 0.5].
 -- - Upper endpoint x == max is included in the last bin.
 -- Returns None if xs is empty, numBins <= 0, or input contains non-finite values.
@@ -291,6 +352,7 @@ export pure func histogramBins(xs: Array[float], numBins: int) -> Option[Array[H
 {
   let n = length(xs)
   if n == 0 || numBins <= 0 then None
+  else if anyNaNLoop(xs, 0, n) then None
   else {
     let sorted = sortedArray(xs)
     let rawLo = get(sorted, 0)
@@ -300,7 +362,7 @@ export pure func histogramBins(xs: Array[float], numBins: int) -> Option[Array[H
       let lo = if rawLo == rawHi then rawLo - 0.5 else rawLo
       let hi = if rawLo == rawHi then rawHi + 0.5 else rawHi
       let width = (hi - lo) / intToFloat(numBins)
-      Some(fromList(buildHistBins(sorted, lo, width, 0, numBins, 0, n, [])))
+      Some(fromList(buildHistBins(sorted, lo, hi, width, 0, numBins, 0, n, [])))
     }
   }
 }
@@ -315,30 +377,32 @@ export pure func describe(xs: Array[float]) -> Option[Summary]
   else {
     let nf = intToFloat(n)
     let m = sumLoop(xs, 0, n, 0.0) / nf
-    let (s1, s2, s3, s4) = centralMomentsLoop(xs, 0, n, m, 0.0, 0.0, 0.0, 0.0)
-    let ss = nonNegVar(s2 - (s1 * s1) / nf)
-    let vPop = nonNegVar(ss / nf)
-    let vSamp = if n >= 2 then Some(nonNegVar(ss / intToFloat(n - 1))) else None
-    let sdSamp = match vSamp { Some(v) => Some(sqrt(v)), None => None }
-    let sk = if vPop > 0.0 then Some((s3 / nf) / (vPop * sqrt(vPop))) else None
-    let ku = if vPop > 0.0 then Some((s4 / nf) / (vPop * vPop) - 3.0) else None
+    let (scale, ssU, s3U, s4U) = scaledStats(xs, m)
+    let sdPop = if !isFin(scale) then scale else if scale == 0.0 then 0.0 else scale * sqrt(ssU / nf)
+    let vPop = if !isFin(scale) then scale else nonNegVar(sdPop * sdPop)
+    let sdSamp = if n >= 2 then Some(if !isFin(scale) then scale else if scale == 0.0 then 0.0 else scale * sqrt(ssU / intToFloat(n - 1))) else None
+    let vSamp = match sdSamp { Some(sd) => Some(if !isFin(sd) then sd else nonNegVar(sd * sd)), None => None }
+    let m2U = if isFin(scale) && scale > 0.0 then ssU / nf else 0.0
+    let sk = if m2U > 0.0 then Some((s3U / nf) / (m2U * sqrt(m2U))) else None
+    let ku = if m2U > 0.0 then Some((s4U / nf) / (m2U * m2U) - 3.0) else None
+    let hasNan = anyNaNLoop(xs, 0, n)
     let sorted = sortedArray(xs)
-    let q25 = quantileSorted(sorted, 0.25)
-    let med = quantileSorted(sorted, 0.5)
-    let q75 = quantileSorted(sorted, 0.75)
+    let q25 = if hasNan then 0.0 / 0.0 else quantileSorted(sorted, 0.25)
+    let med = if hasNan then 0.0 / 0.0 else quantileSorted(sorted, 0.5)
+    let q75 = if hasNan then 0.0 / 0.0 else quantileSorted(sorted, 0.75)
     Some({
       count: n,
       mean: m,
       variance: vPop,
-      stdDev: sqrt(vPop),
+      stdDev: sdPop,
       sampleVariance: vSamp,
       sampleStdDev: sdSamp,
-      min: get(sorted, 0),
+      min: if hasNan then 0.0 / 0.0 else get(sorted, 0),
       q25: q25,
       median: med,
       q75: q75,
-      max: get(sorted, n - 1),
-      iqr: nonNegVar(q75 - q25),
+      max: if hasNan then 0.0 / 0.0 else get(sorted, n - 1),
+      iqr: if hasNan then 0.0 / 0.0 else nonNegVar(q75 - q25),
       skewness: sk,
       kurtosis: ku
     })

@@ -1,45 +1,63 @@
 -- Entitlements handler
 --
--- GET /billing/me/entitlements
+-- GET /billing/me/entitlements?period=2026_12
+-- Authorization: Bearer <Firebase ID token>
 --
--- Returns the current effective entitlements for the authenticated user.
--- Requires Firebase Auth bearer token.
+-- Returns the caller's current effective entitlements, or 502 when they
+-- cannot be read.
 
 module sunholo/billing_service_api/entitlements_handler
 
-import std/json (encode, jo, js, kv)
+import std/json (getString, jo, js, kv)
 import std/result (Ok, Err)
-import std/string (intToStr, length)
+import std/option (Some, None, getOrElse)
+import std/string (intToStr)
 import pkg/sunholo/billing_store/entitlements_repo (getEntitlements)
 import pkg/sunholo/billing_store/usage_repo (getUsage)
-import pkg/sunholo/billing_entitlements/entitlement (freeEntitlements)
+import pkg/sunholo/billing_store/lookup (isMissing)
+import pkg/sunholo/billing_entitlements/entitlement (Entitlements, freeEntitlements)
 import pkg/sunholo/billing_entitlements/plan (Plan, parseCatalog)
+import pkg/sunholo/billing_entitlements/usage_policy (Usage)
 import pkg/sunholo/config/loader (optionalEnv)
 import pkg/sunholo/billing_entitlements/quota_policy (remainingRequests, remainingUnits, requestUsagePercent)
+import ./caller (Caller, HttpRequest, HttpResponse, callerId, failure, requireCaller, success, upstreamFailure, usagePeriod)
 
--- Get current entitlements for the authenticated user
+@raw
 @route("GET", "/billing/me/entitlements")
-export func handleGetEntitlements(
-  principalId: string,
-  currentPeriod: string
-) -> Result[string, string] ! {Net, FS, Env}
-  requires { length(principalId) > 0 && length(currentPeriod) > 0 }
-=
-  -- Load entitlements (fall back to free tier from config if not found)
-  let catalog = parseCatalog(optionalEnv("BILLING_PLAN_CATALOG", "[]"))
-  in let ent = match getEntitlements(principalId) {
-    Ok(e) => e,
-    Err(_) => freeEntitlements(principalId, catalog)
+export func handleGetEntitlements(request: HttpRequest) -> HttpResponse ! {Net, FS, Env, Clock, IO} =
+  match requireCaller(request) {
+    Err(refused) => refused,
+    Ok(caller) =>
+      match usagePeriod(getOrElse(getString(request.query, "period"), "")) {
+        None => failure(400, "period must look like 2026_12"),
+        Some(period) => entitlementsFor(caller, period)
+      }
   }
-  in -- Load current usage
-  let usage = match getUsage(principalId, currentPeriod) {
-    Ok(u) => u,
-    Err(_) => { unitsCompleted: 0, requests: 0, bytesProcessed: 0, subUnits: 0 }
+
+func entitlementsFor(caller: Caller, currentPeriod: string) -> HttpResponse ! {Net, FS, Env, IO} =
+  let principalId = callerId(caller)
+  in match planFor(principalId) {
+    Err(e) => upstreamFailure("Could not read your plan", e),
+    Ok(ent) => match getUsage(principalId, currentPeriod) {
+      Err(e) => upstreamFailure("Could not read your usage", e),
+      Ok(usage) => planAndUsage(ent, usage)
+    }
   }
-  in let requestsLeft = remainingRequests(ent, usage.requests)
+
+-- No record means the free plan from the catalog.
+func planFor(principalId: string) -> Result[Entitlements, string] ! {Net, FS, Env} =
+  match getEntitlements(principalId) {
+    Ok(ent) => Ok(ent),
+    Err(e) =>
+      if isMissing(e) then Ok(freeEntitlements(principalId, parseCatalog(optionalEnv("BILLING_PLAN_CATALOG", "[]"))))
+      else Err(e)
+  }
+
+pure func planAndUsage(ent: Entitlements, usage: Usage) -> HttpResponse =
+  let requestsLeft = remainingRequests(ent, usage.requests)
   in let unitsLeft = remainingUnits(ent, usage.unitsCompleted)
   in let usagePct = requestUsagePercent(ent, usage.requests)
-  in Ok(encode(jo([
+  in success(jo([
     kv("plan", js(ent.plan)),
     kv("status", js(ent.status)),
     kv("canOperate", js(if ent.canOperate then "true" else "false")),
@@ -54,4 +72,4 @@ export func handleGetEntitlements(
     kv("usagePercent", js(intToStr(usagePct))),
     kv("maxConcurrentJobs", js(intToStr(ent.maxConcurrentJobs))),
     kv("gracePeriod", js(if ent.gracePeriod then "true" else "false"))
-  ])))
+  ]))

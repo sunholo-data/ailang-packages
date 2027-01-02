@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.6.3
+
+When billing records cannot be read, requests fail with 502 and the webhook asks Stripe to send the event again. Before:
+
+- `GET /billing/me/entitlements` answered a free plan with no usage.
+- Checkout created a second Stripe customer.
+- The portal and proposal routes answered 404.
+
+Checkout also fails if a new customer cannot be saved.
+
+## 0.6.2
+
+Built with billing_stripe 0.1.10, so a saved subscription has its period dates and shows a pending cancellation.
+
+## 0.6.1
+
+Two settings now matter to every deployment:
+
+- `BILLING_CORS_ORIGINS` lists the sites that `successUrl`, `cancelUrl` and `returnUrl` may use, separated by spaces.
+- `STRIPE_PRICE_MAP` sells the first price listed for each plan, the one `GET /billing/config` returns. Keep older prices after it, so existing subscribers keep their plan.
+
+The Stripe webhook checks the event's age, accepts its signature header in any case, and fails when an event cannot be recorded, so Stripe sends it again. `checkout.session.completed` no longer resets the plan that the subscription events set.
+
+## 0.6.0
+
+Requests and replies have a new shape. Update clients together with the service.
+
+- The account and email come from the Firebase ID token in `Authorization: Bearer`. Handlers take no account ID parameter.
+- Request bodies are plain JSON objects, not `args` lists. `GET /billing/me/entitlements` takes `?period=2026_12`.
+- Replies are plain JSON. Errors are `{"error": "..."}` with status 400, 401, 404, 409, 502 or 503.
+- The service chooses `proposalId` and `createdAt`. Send `requestId` to make a repeat return the same proposal.
+- `/billing/proposals/{id}` and `/billing/proposals/{id}/approval-link` now match. The earlier `:id` spelling did not.
+- Serve with `--routes-only` and `--caps Net,FS,Env,IO,Clock`.
+
+The Stripe webhook is unchanged.
+
 ## 0.5.13
 
 `webhook_handler.handleStripeWebhook` no longer carries a `requires { strLength(request.body) > 0 }`

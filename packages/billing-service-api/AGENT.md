@@ -6,12 +6,11 @@ This is the **Cloud Run billing service** — deploy it with `ailang serve-api`.
 ## Quick start
 ```bash
 # Deploy locally
-ailang serve-api --caps Net,FS,Env,IO --port 8080 \
-  packages/billing_service_api/*.ail
+ailang serve-api --routes-only --caps Net,FS,Env,IO,Clock --port 8080 \
+  packages/billing-service-api
 
 # Or on Cloud Run (via Dockerfile)
-ailang serve-api --caps Net,FS,Env,IO --port 8080 \
-  /app/billing_service_api/*.ail
+ailang serve-api --routes-only --caps Net,FS,Env,IO,Clock --port 8080 /app
 ```
 
 ## Endpoints
@@ -21,8 +20,8 @@ ailang serve-api --caps Net,FS,Env,IO --port 8080 \
 | `POST` | `/billing/checkout-session` | checkout_handler | Create Stripe Checkout session |
 | `POST` | `/billing/portal-session` | portal_handler | Create Stripe Customer Portal |
 | `POST` | `/billing/proposals` | proposal_handler | Create payment proposal |
-| `POST` | `/billing/proposals/:id/approval-link` | proposal_handler | Generate approval link |
-| `GET` | `/billing/proposals/:id` | proposal_handler | Get proposal status |
+| `POST` | `/billing/proposals/{id}/approval-link` | proposal_handler | Generate approval link |
+| `GET` | `/billing/proposals/{id}` | proposal_handler | Get proposal status |
 | `POST` | `/billing/webhooks/stripe` | webhook_handler | Receive Stripe webhooks |
 | `GET` | `/billing/me/entitlements` | entitlements_handler | Get current entitlements |
 
@@ -33,7 +32,8 @@ ailang serve-api --caps Net,FS,Env,IO --port 8080 \
 - `STRIPE_WEBHOOK_SECRET` — Stripe webhook signing secret
 
 ## Common patterns
-- All user-facing endpoints require Firebase Auth bearer token
+- Every route except the webhook and `/billing/config` starts with `requireCaller` from
+  `sunholo/billing_service_api/caller`. Take the account from the `Caller` it returns, never from the request
 - Webhook endpoint uses Stripe signature verification (no Firebase Auth)
 - Proposals follow: create → approval-link → human approves → webhook confirms
-- Effects: `--caps Net,FS,Env,IO`
+- Effects: `--caps Net,FS,Env,IO,Clock`

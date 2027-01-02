@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Fix: scaled central moments by `maxAbsDev` so `stdDev`, `sampleStdDev`, `skewness`, `sampleSkewness`, `kurtosis`, and `describe` no longer overflow at `1e200` or underflow at `1e-200`.
+- Fix: `quantileSorted` short-circuits `frac == 0.0` and `vlo == vhi` so `median([1.0, Inf, 3.0])` returns `Some(3.0)` instead of `NaN`; `quantile`/`median`/`iqr` propagate `NaN` cleanly instead of sorting `NaN` arbitrarily.
+- Fix: `histogramBins` compares sorted values directly against each bin's `binHi` edge instead of dividing by `width`, eliminating float-division bin-edge drift against `numpy.histogram`.
+
 ## 0.2.0
 
 - `ranks`, `spearmanCorr` and `kendallTau` gave ordinary-looking numbers when the data held NaN. Now `ranks` gives NaN for every element, and the correlations give `None`. **`pearsonCorr` also gives `None` instead of `Some(NaN)`.**

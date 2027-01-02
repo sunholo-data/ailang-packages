@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- Perf: eliminated per-element `Array.set` copies inside `forwardSubLoop`, `backSubLoop`, and `cholRowLoop` (Cholesky now commits one `updateMany` per row: $O(n^3)$ instead of $O(n^4)$; triangular solves accumulate via lists with zero `Array.set` copies).
+- Fix: `lu`, `det`, `solve`, and `inv` now scale the singularity pivot threshold by `min(rowScale, colScale)` (tracking row scales through elimination) instead of a single matrix-wide `maxAbs`. Badly scaled nonsingular matrices such as `diag(1e-20, 1)` now solve to `(1, 1)` and return `det = 1e-20` instead of `Err(SingularMatrix)` / `0.0`, while badly scaled and numerically singular matrices are still rejected. `det` also rejects matrices containing `NaN` or `Inf` instead of returning `Ok(0.0)`.
+- Fix: `svd` (and consequently `rank` and `cond`) now computes column norms with `hypot`, unit-scaled column cosines, and bounded norm-ratio Jacobi rotations instead of raw `dot(col, col)` squares. Matrices at extreme scales (`1e200`, `1e-200`) and mixed column scales now converge to orthonormal `U`, `Vt` and accurate singular values instead of skipping rotations on overflow/underflow. `eigenSymmetric` also uses `hypot` for Jacobi angle computation.
+- No signature changes. Found by this repo's reference-checks (`reference-checks/RESULTS.md`).
+
 ## 0.1.2
 
 Credits and documentation only; the code is the same as in 0.1.1. Uses `sunholo/ndarray` 0.1.2.
