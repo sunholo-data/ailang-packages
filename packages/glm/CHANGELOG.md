@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Perf: eliminated per-coordinate `Array.set` copy inside `lassoCoordSweep` (accumulates updated coefficients in a list and builds the array once per sweep, $O(p)$ instead of $O(p^2)$ copies per sweep).
+
 ## 0.3.0
 
 - New: `predictOls` predicts new rows, with confidence intervals of the mean and prediction intervals. Checked against statsmodels 0.15.0.
