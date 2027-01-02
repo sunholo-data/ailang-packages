@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-DOCX images with percentage widths now keep their image path and size when the description contains parentheses.
+DOCX images with percentage or absolute widths now keep their image path and size when the description contains parentheses.
 
 ## 0.2.2
 
