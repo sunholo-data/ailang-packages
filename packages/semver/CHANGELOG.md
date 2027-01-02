@@ -1,5 +1,9 @@
 # Changelog — sunholo/semver
 
+## 0.2.0
+
+- New checked range API: `validRange(range) -> Result[(), SemVerError]` reports whether a range expression is well-formed, and `satisfiesChecked(v, range) -> Result[bool, SemVerError]` returns the same answer as `satisfies` or `Err(InvalidRange(msg))` naming the first bad part (e.g. `invalid comparator '>=banana'`), including `empty range` and `empty OR clause '...'` cases. `satisfies` is unchanged: malformed comparators still evaluate to `false` there.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on, with third-party notices.
