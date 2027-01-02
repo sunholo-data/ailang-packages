@@ -10,7 +10,8 @@ Layer 2 pure 1D and multivariate numerical optimization package (`[effects] max 
 import pkg/sunholo/optimize/config (StopReason, OptConfig, OptResult, defaultOptConfig, isValidConfig, isValidBracket, finiteDiffGrad)
 import pkg/sunholo/optimize/opt1d (bisect, brentRoot, newton1d, goldenSection, brentMin)
 import pkg/sunholo/optimize/brent (brentRoot, brentMin)  -- the same two functions
-import pkg/sunholo/optimize/multivar (nelderMead, gradientDescent, bfgs)
+import pkg/sunholo/optimize/multivar (nelderMead, gradientDescent, bfgs, bfgsFull, BfgsResult)
+import pkg/sunholo/optimize/lstsq (curveFit, FitResult)
 ```
 
 ## Options Record Pattern
@@ -31,6 +32,9 @@ let cfg = { defaultOptConfig() | tol: 1e-10, gradTol: 1e-8, maxIter: 1000 }
   - `nelderMead(f, x0, cfg) -> OptResult[Array[float]]` — derivative-free Nelder-Mead simplex minimization.
   - `gradientDescent(f, x0, gradOpt, cfg) -> OptResult[Array[float]]` — Armijo backtracking gradient descent (`None` uses central finite-difference gradient).
   - `bfgs(f, x0, gradOpt, cfg) -> OptResult[Array[float]]` — quasi-Newton BFGS with inverse Hessian approximation and Armijo backtracking line search (`None` uses central finite-difference gradient).
+  - `bfgsFull(f, x0, gradOpt, cfg) -> BfgsResult` — the same search, returning `invHess` too: the final inverse Hessian approximation (flat row-major n x n; the identity if no update was applied). Use it for standard errors at a sum-of-squares optimum, or prefer `curveFit` below.
+- **`lstsq`**:
+  - `curveFit(model, xs, ys, sigmas, p0, cfg) -> FitResult` — Levenberg-Marquardt least-squares fit of `model(x, p)` to the data, interface modelled on SciPy's `curve_fit`. `model` takes one abscissa and the parameter `Array[float]`; `sigmas` is `None` (unit weights) or `Some([sigma])` (one sigma per point, residuals and Jacobian scaled by `1/sigma`). The result carries the fitted parameters `p`, chi-square `fx`, and `covariance` — flat row-major (n x n) `(J^T W J)^-1 * s^2` with `s^2 = fx / (m - n)` (SciPy's `absolute_sigma=False`); standard errors are `sqrt(covariance[j][j])`. `covariance` is `None` when `m <= n` or the normal matrix is singular. Requires `length(xs) == length(ys) >= n` and `sigmas` (if given) of the same length.
 
 ## Validation
 
@@ -51,7 +55,7 @@ This package builds on the work of others, and we are grateful to them. It is no
 | Project | Relationship | What | Authors | Licence |
 |---|---|---|---|---|
 | [SciPy](https://github.com/scipy/scipy) 1.18.1 | ported from | brentRoot from scipy/optimize/Zeros/brentq.c and brentMin from _minimize_scalar_bounded in scipy/optimize/_optimize.py; changes are listed at the top of brent.ail | SciPy Developers; Enthought, Inc.; brentq.c by Charles Harris; optimize.py by Travis E. Oliphant | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
-| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | Scope and result fields of scipy.optimize; Nelder-Mead starting step sizes | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
+| [SciPy](https://github.com/scipy/scipy) 1.18.1 | interface modelled on | Scope and result fields of scipy.optimize; Nelder-Mead starting step sizes; curveFit's model/sigmas/pcov interface (scipy.optimize.curve_fit, absolute_sigma=False covariance scaling) | SciPy Developers; Enthought, Inc. | [BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.18.1/LICENSE.txt) |
 | [R](https://www.r-project.org/) 4.6.2 | interface modelled on | Scope of optim and uniroot | The R Core Team and contributors worldwide | [GPL-2.0-only OR GPL-3.0-only](https://www.r-project.org/Licenses/) |
 
 Publications and standards:
@@ -59,6 +63,7 @@ Publications and standards:
 - Brent, R. P. (1973). Algorithms for Minimization without Derivatives. Prentice-Hall. <https://maths-people.anu.edu.au/~brent/pub/pub011.html> — Root finding and one-dimensional minimisation.
 - Nelder, J. A. and Mead, R. (1965). A simplex method for function minimization. The Computer Journal 7(4), 308-313. <https://doi.org/10.1093/comjnl/7.4.308> — Nelder-Mead simplex.
 - Armijo, L. (1966). Minimization of functions having Lipschitz continuous first partial derivatives. Pacific Journal of Mathematics 16(1), 1-3. <https://doi.org/10.2140/pjm.1966.16.1> — Backtracking line search.
+- Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. Journal of the Society for Industrial and Applied Mathematics 11(2), 431-441. <https://doi.org/10.1137/0111030> — Levenberg-Marquardt damping in curveFit.
 
 Expected values in the tests: SciPy 1.18.1, run for `brent_test.ail`; elsewhere formulas the writing agent coded itself in plain Python.
 

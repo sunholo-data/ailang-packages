@@ -2,14 +2,16 @@
 module sunholo/optimize/optimize_test
 
 import std/array (fromList, get as arrGet, length as arrLen)
+import std/list (map)
 import std/math (absFloat, cos, exp, intToFloat, sin)
 import std/option (None, Some)
 import ./config (
-  InvalidBracket, InvalidConfig, ZeroDerivative,
+  ConvergedTol, InvalidBracket, InvalidConfig, ZeroDerivative,
   defaultOptConfig, finiteDiffGrad, hasOppositeSigns, isValidBracket, isValidConfig, maxFloat, vecDot, vecNorm
 )
 import ./opt1d (bisect, brentMin, brentRoot, goldenSection, newton1d)
-import ./multivar (bfgs, gradientDescent, nelderMead)
+import ./multivar (bfgs, bfgsFull, gradientDescent, nelderMead)
+import ./lstsq (curveFit)
 
 pure func approx(a: float, b: float, tol: float) -> bool =
   absFloat(a - b) <= tol
@@ -68,6 +70,19 @@ pure func quad3d(v: Array[float]) -> float {
   let dy = arrGet(v, 1) + 2.0
   let dz = arrGet(v, 2) - 0.5
   dx * dx + 2.0 * dy * dy + 3.0 * dz * dz
+}
+
+-- Linear model y = p0 + p1 * x for the curveFit tests.
+pure func linModel(x: float, p: Array[float]) -> float = arrGet(p, 0) + arrGet(p, 1) * x
+
+-- Exponential decay model y = p0 * exp(-p1 * x) for the curveFit tests.
+pure func expDecayModel(x: float, p: Array[float]) -> float = arrGet(p, 0) * exp(0.0 - arrGet(p, 1) * x)
+
+-- Separable quadratic 0.5 * (4 x^2 + 9 y^2); Hessian diag(4, 9), inverse diag(1/4, 1/9).
+pure func sepQuad(v: Array[float]) -> float {
+  let x = arrGet(v, 0)
+  let y = arrGet(v, 1)
+  0.5 * (4.0 * x * x + 9.0 * y * y)
 }
 
 test "config validation and scalar helpers" {
@@ -172,4 +187,97 @@ property "brentMin locates vertex of shifted quadratic (x - c)^2" {
     let r = brentMin(\x. (x - c) * (x - c) + 1.0, c - 4.0, c + 6.0, cfg)
     r.converged && approx(r.x, c, 1e-5) && approx(r.fx, 1.0, 1e-8)
   }
+}
+
+-- ---------------------------------------------------------------------------
+-- curveFit (Levenberg-Marquardt least squares) and bfgsFull
+-- ---------------------------------------------------------------------------
+
+-- Oracle: ordinary least squares of y = a + b x on (0,1), (1,3), (2,5), (3,8).
+-- Closed form: a = 0.8, b = 2.3, chi2 = 0.30, dof = 2, s^2 = 0.15,
+-- (J^T J)^-1 = [[14, -6], [-6, 4]] / 20, so cov = [[0.105, -0.045], [-0.045, 0.03]].
+test "curveFit: unweighted linear fit matches closed-form OLS (oracle)" {
+  let cfg = { defaultOptConfig() | tol: 1e-12, gradTol: 1e-10, maxIter: 200 }
+  let r = curveFit(linModel, [0.0, 1.0, 2.0, 3.0], [1.0, 3.0, 5.0, 8.0], None, #[0.0, 0.0], cfg)
+  let cov = match r.covariance { Some(c) => c, None => fromList([0.0, 0.0, 0.0, 0.0]) }
+  r.converged && r.reason == ConvergedTol &&
+  approx(arrGet(r.p, 0), 0.8, 1e-9) && approx(arrGet(r.p, 1), 2.3, 1e-9) &&
+  approx(r.fx, 0.3, 1e-9) &&
+  approx(arrGet(cov, 0), 0.105, 1e-8) && approx(arrGet(cov, 1), -0.045, 1e-8) &&
+  approx(arrGet(cov, 2), -0.045, 1e-8) && approx(arrGet(cov, 3), 0.03, 1e-8)
+}
+
+-- Oracle: weighted least squares, sigmas [1, 1, 1, 2] (w = 1/sigma^2), same data.
+-- Normal equations [[3.25, 3.75], [3.75, 7.25]] [a, b] = [11, 19]:
+-- a = 8.5/9.5, b = 20.5/9.5, chi2 = 3/19, s^2 = 3/38,
+-- cov = [[7.25, -3.75], [-3.75, 3.25]] / 9.5 * 3/38 = [[87, -45], [-45, 39]] / 1444.
+test "curveFit: weighted fit matches closed-form WLS (oracle)" {
+  let cfg = { defaultOptConfig() | tol: 1e-12, gradTol: 1e-10, maxIter: 200 }
+  let r = curveFit(linModel, [0.0, 1.0, 2.0, 3.0], [1.0, 3.0, 5.0, 8.0], Some([1.0, 1.0, 1.0, 2.0]), #[0.0, 0.0], cfg)
+  let cov = match r.covariance { Some(c) => c, None => fromList([0.0, 0.0, 0.0, 0.0]) }
+  r.converged &&
+  approx(arrGet(r.p, 0), 8.5 / 9.5, 1e-9) && approx(arrGet(r.p, 1), 20.5 / 9.5, 1e-9) &&
+  approx(r.fx, 3.0 / 19.0, 1e-9) &&
+  approx(arrGet(cov, 0), 87.0 / 1444.0, 1e-8) && approx(arrGet(cov, 1), -45.0 / 1444.0, 1e-8) &&
+  approx(arrGet(cov, 2), -45.0 / 1444.0, 1e-8) && approx(arrGet(cov, 3), 39.0 / 1444.0, 1e-8)
+}
+
+-- Self-consistency: data generated from y = 2 exp(-0.5 x) with no noise must be
+-- recovered, with a (near-zero) covariance matrix available for error bars.
+test "curveFit: exponential decay recovers generating parameters, covariance present" {
+  let cfg = { defaultOptConfig() | tol: 1e-12, gradTol: 1e-10, maxIter: 200 }
+  let xs = map(\i. intToFloat(i) * 0.5, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+  let ys = map(\x. 2.0 * exp(0.0 - 0.5 * x), xs)
+  let r = curveFit(expDecayModel, xs, ys, None, #[1.0, 1.0], cfg)
+  let hasCov = match r.covariance { Some(_) => true, None => false }
+  r.converged && hasCov &&
+  approx(arrGet(r.p, 0), 2.0, 1e-6) && approx(arrGet(r.p, 1), 0.5, 1e-6) &&
+  r.fx < 1e-18
+}
+
+test "curveFit: error paths (invalid config, too few points, length mismatches)" {
+  let cfg = { defaultOptConfig() | tol: 1e-12, gradTol: 1e-10, maxIter: 200 }
+  let badCfg = { cfg | maxIter: 0 }
+  let rCfg = curveFit(linModel, [0.0, 1.0], [1.0, 2.0], None, #[0.0, 0.0], badCfg)
+  let rFew = curveFit(linModel, [0.0], [1.0], None, #[0.0, 0.0], cfg)
+  let rYs = curveFit(linModel, [0.0, 1.0], [1.0], None, #[0.0, 0.0], cfg)
+  let rSig = curveFit(linModel, [0.0, 1.0], [1.0, 2.0], Some([1.0]), #[0.0, 0.0], cfg)
+  let rEmpty = curveFit(linModel, [0.0, 1.0], [1.0, 2.0], None, #[], cfg)
+  !rCfg.converged && rCfg.reason == InvalidConfig && rCfg.iterations == 0 &&
+  !rFew.converged && rFew.reason == InvalidConfig &&
+  !rYs.converged && rYs.reason == InvalidConfig &&
+  !rSig.converged && rSig.reason == InvalidConfig &&
+  !rEmpty.converged && rEmpty.reason == InvalidConfig
+}
+
+property "curveFit recovers exact straight-line data for any slope/intercept" {
+  forall(k: int) => {
+    let a = intToFloat((k % 5) - 2)
+    let b = intToFloat((k % 7) - 3) * 0.5
+    let xs = [0.0, 1.0, 2.0, 3.0, 4.0]
+    let ys = map(\x. a + b * x, xs)
+    let cfg = { defaultOptConfig() | tol: 1e-11, gradTol: 1e-9, maxIter: 200 }
+    let r = curveFit(linModel, xs, ys, None, #[0.0, 0.0], cfg)
+    r.converged && approx(arrGet(r.p, 0), a, 1e-6) && approx(arrGet(r.p, 1), b, 1e-6)
+  }
+}
+
+-- bfgsFull: on a separable quadratic the inverse Hessian approximation at the
+-- optimum approaches diag(1/4, 1/9) with near-zero off-diagonals.
+test "bfgsFull returns the inverse Hessian of a separable quadratic" {
+  let cfg = { defaultOptConfig() | tol: 1e-10, gradTol: 1e-8, maxIter: 500 }
+  let b = bfgsFull(sepQuad, #[3.0, 2.0], None, cfg)
+  let h = b.invHess
+  b.converged && arrLen(h) == 4 &&
+  approx(arrGet(h, 0), 0.25, 1e-3) && approx(arrGet(h, 3), 1.0 / 9.0, 1e-3) &&
+  absFloat(arrGet(h, 1)) < 1e-3 && absFloat(arrGet(h, 2)) < 1e-3
+}
+
+test "bfgsFull: invalid config and empty start return the identity inverse Hessian" {
+  let bad = bfgsFull(booth, #[0.0, 0.0], Some(boothGrad), { defaultOptConfig() | maxIter: 0 })
+  let empty = bfgsFull(booth, #[], None, defaultOptConfig())
+  !bad.converged && bad.reason == InvalidConfig && arrLen(bad.invHess) == 4 &&
+  approx(arrGet(bad.invHess, 0), 1.0, 1e-12) && approx(arrGet(bad.invHess, 3), 1.0, 1e-12) &&
+  arrGet(bad.invHess, 1) == 0.0 &&
+  !empty.converged && empty.reason == InvalidConfig && arrLen(empty.invHess) == 0
 }
