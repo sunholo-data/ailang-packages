@@ -1,10 +1,12 @@
 -- Pure ODE initial-value problem (IVP) solvers over Array[float]:
 -- forward Euler step, classical RK4 step & fixed-step solver,
--- and adaptive Dormand-Prince 5(4) (DOPRI5) with FSAL reuse.
+-- adaptive Dormand-Prince 5(4) (DOPRI5) with FSAL reuse, and dense output
+-- (rk45DormandPrinceDense: the adaptive solver evaluated at caller-requested
+-- times via cubic Hermite interpolation between accepted steps).
 module sunholo/ode/ivp
 
 import std/array (fromList, get as arrGet, length as arrLen)
-import std/list (reverse)
+import std/list (length as listLength, reverse)
 import std/math (absFloat, intToFloat, isFinite, pow, sqrt)
 import std/result (Err, Ok, Result)
 
@@ -294,6 +296,39 @@ export pure func rk4Solve(
 pure func clampFloat(x: float, lo: float, hi: float) -> float =
   if x < lo then lo else if x > hi then hi else x
 
+-- One DOPRI5 attempt: the six stage derivatives, the fifth-order solution
+-- (`yNew`) and the embedded fourth-order error sum of squares (`errSq`).
+-- `h` is signed (integration direction included); `tNew` is where the step
+-- claims to land (tEnd on the last step).
+type DopriStepOut = { yNew: Array[float], k7: Array[float], errSq: float }
+
+pure func dopriStep(
+  f: (float, Array[float]) -> Array[float],
+  t: float,
+  tNew: float,
+  y: Array[float],
+  k1: Array[float],
+  n: int,
+  h: float,
+  rtol: float,
+  atol: float
+) -> DopriStepOut = {
+  let y2 = addScaled(y, (1.0 / 5.0) * h, k1)
+  let k2 = f(t + (1.0 / 5.0) * h, y2)
+  let y3 = fromList(lc2Loop(y, h, 3.0 / 40.0, k1, 9.0 / 40.0, k2, n - 1, []))
+  let k3 = f(t + (3.0 / 10.0) * h, y3)
+  let y4 = fromList(lc3Loop(y, h, 44.0 / 45.0, k1, -56.0 / 15.0, k2, 32.0 / 9.0, k3, n - 1, []))
+  let k4 = f(t + (4.0 / 5.0) * h, y4)
+  let y5 = fromList(lc4Loop(y, h, 19372.0 / 6561.0, k1, -25360.0 / 2187.0, k2, 64448.0 / 6561.0, k3, -212.0 / 729.0, k4, n - 1, []))
+  let k5 = f(t + (8.0 / 9.0) * h, y5)
+  let y6 = fromList(lc5Loop(y, h, 9017.0 / 3168.0, k1, -355.0 / 33.0, k2, 46732.0 / 5247.0, k3, 49.0 / 176.0, k4, -5103.0 / 18656.0, k5, n - 1, []))
+  let k6 = f(t + h, y6)
+  let yNew = fromList(lc6Loop(y, h, 35.0 / 384.0, k1, 500.0 / 1113.0, k3, 125.0 / 192.0, k4, -2187.0 / 6784.0, k5, 11.0 / 84.0, k6, n - 1, []))
+  let k7 = f(tNew, yNew)
+  let errSq = dopriErrSumSq(y, yNew, h, k1, k3, k4, k5, k6, k7, rtol, atol, 0, n, 0.0)
+  { yNew: yNew, k7: k7, errSq: errSq }
+}
+
 pure func dopriLoop(
   f: (float, Array[float]) -> Array[float],
   t: float,
@@ -332,30 +367,18 @@ pure func dopriLoop(
     let stepMag = if hMag > rem then rem else hMag
     let isLast = stepMag == rem
     let h = dir * stepMag
-    let y2 = addScaled(y, (1.0 / 5.0) * h, k1)
-    let k2 = f(t + (1.0 / 5.0) * h, y2)
-    let y3 = fromList(lc2Loop(y, h, 3.0 / 40.0, k1, 9.0 / 40.0, k2, n - 1, []))
-    let k3 = f(t + (3.0 / 10.0) * h, y3)
-    let y4 = fromList(lc3Loop(y, h, 44.0 / 45.0, k1, -56.0 / 15.0, k2, 32.0 / 9.0, k3, n - 1, []))
-    let k4 = f(t + (4.0 / 5.0) * h, y4)
-    let y5 = fromList(lc4Loop(y, h, 19372.0 / 6561.0, k1, -25360.0 / 2187.0, k2, 64448.0 / 6561.0, k3, -212.0 / 729.0, k4, n - 1, []))
-    let k5 = f(t + (8.0 / 9.0) * h, y5)
-    let y6 = fromList(lc5Loop(y, h, 9017.0 / 3168.0, k1, -355.0 / 33.0, k2, 46732.0 / 5247.0, k3, 49.0 / 176.0, k4, -5103.0 / 18656.0, k5, n - 1, []))
-    let k6 = f(t + h, y6)
-    let yNew = fromList(lc6Loop(y, h, 35.0 / 384.0, k1, 500.0 / 1113.0, k3, 125.0 / 192.0, k4, -2187.0 / 6784.0, k5, 11.0 / 84.0, k6, n - 1, []))
     let tNew = if isLast then tEnd else t + h
-    let k7 = f(tNew, yNew)
-    if !allFinite(yNew) || !allFinite(k7) then
+    let step = dopriStep(f, t, tNew, y, k1, n, h, cfg.rtol, cfg.atol)
+    if !allFinite(step.yNew) || !allFinite(step.k7) then
       Err(NonFiniteState)
     else {
-      let errSq = dopriErrSumSq(y, yNew, h, k1, k3, k4, k5, k6, k7, cfg.rtol, cfg.atol, 0, n, 0.0)
-      let errNorm = sqrt(errSq / intToFloat(n))
+      let errNorm = sqrt(step.errSq / intToFloat(n))
       if !isFinite(errNorm) then
         Err(NonFiniteState)
       else if errNorm <= 1.0 then {
         let factor = if errNorm == 0.0 then 5.0 else clampFloat(0.9 * pow(errNorm, -0.2), 0.2, 5.0)
         let hNext = clampFloat(stepMag * factor, cfg.hMin, cfg.hMax)
-        dopriLoop(f, tNew, tEnd, dir, yNew, k7, hNext, n, cfg, steps + 1, rejected, tNew :: tsRev, yNew :: ysRev)
+        dopriLoop(f, tNew, tEnd, dir, step.yNew, step.k7, hNext, n, cfg, steps + 1, rejected, tNew :: tsRev, step.yNew :: ysRev)
       } else {
         let factor = clampFloat(0.9 * pow(errNorm, -0.25), 0.1, 0.8)
         let hShrink = stepMag * factor
@@ -408,3 +431,264 @@ export pure func rk45DormandPrince(
     }
   }
 }
+
+-- ---------------------------------------------------------------------------
+-- Dense output: the adaptive solver evaluated at caller-requested times
+-- ---------------------------------------------------------------------------
+
+-- Evaluate the cubic Hermite dense output on one accepted step. The state and
+-- its derivative are exact at both ends (theta = 0 returns yPrev, theta = 1
+-- returns yCur); between them the interpolation error is O(h^4) per step, the
+-- classic dense output of odeint/LSODA-style codes.
+export pure func cubicHermiteStep(
+  yPrev: Array[float],
+  fPrev: Array[float],
+  yCur: Array[float],
+  fCur: Array[float],
+  h: float,
+  theta: float
+) -> Array[float]
+  requires { theta >= 0.0 && theta <= 1.0 }
+  ensures { arrLen(result) == arrLen(yPrev) }
+{
+  let t2 = theta * theta
+  let t3 = theta * t2
+  let h00 = 1.0 - 3.0 * t2 + 2.0 * t3
+  let h10 = theta - 2.0 * t2 + t3
+  let h01 = 3.0 * t2 - 2.0 * t3
+  let h11 = t3 - t2
+  fromList(cubicHermiteLoop(yPrev, fPrev, yCur, fCur, h00, h10, h01, h11, h, arrLen(yPrev) - 1, []))
+}
+
+pure func cubicHermiteLoop(
+  yPrev: Array[float],
+  fPrev: Array[float],
+  yCur: Array[float],
+  fCur: Array[float],
+  h00: float,
+  h10: float,
+  h01: float,
+  h11: float,
+  h: float,
+  i: int,
+  acc: [float]
+) -> [float] =
+  if i < 0 then acc
+  else {
+    let v = h00 * arrGet(yPrev, i) + h * h10 * arrGet(fPrev, i) + h01 * arrGet(yCur, i) + h * h11 * arrGet(fCur, i)
+    cubicHermiteLoop(yPrev, fPrev, yCur, fCur, h00, h10, h01, h11, h, i - 1, v :: acc)
+  }
+
+-- Check a requested-time grid for rk45DormandPrinceDense: finite, sorted
+-- ascending, and every time inside [min(t0, tEnd), max(t0, tEnd)].
+pure func evalGridOkLoop(ts: [float], prev: float) -> bool =
+  match ts {
+    [] => true,
+    t :: rest => isFinite(t) && t >= prev && evalGridOkLoop(rest, t)
+  }
+
+pure func evalGridOk(ts: [float]) -> bool =
+  match ts {
+    [] => true,
+    t :: rest => isFinite(t) && evalGridOkLoop(rest, t)
+  }
+
+pure func evalInRangeLoop(ts: [float], lo: float, hi: float) -> bool =
+  match ts {
+    [] => true,
+    t :: rest => t >= lo && t <= hi && evalInRangeLoop(rest, lo, hi)
+  }
+
+-- Check a requested-time grid for rk45DormandPrinceDense: finite, sorted
+-- ascending, and every time inside [min(t0, tEnd), max(t0, tEnd)].
+export pure func isValidEvalTimes(eval: [float], t0: float, tEnd: float) -> bool
+{
+  let lo = if t0 <= tEnd then t0 else tEnd
+  let hi = if t0 <= tEnd then tEnd else t0
+  evalGridOk(eval) && evalInRangeLoop(eval, lo, hi)
+}
+
+-- Dense-output solution: the requested times and the interpolated states.
+-- On success `t` and `y` hold every requested time in input order; when the
+-- underlying solve stops early (MaxStepsReached / StepSizeUnderflow) only the
+-- times reached so far are reported.
+export type OdeDenseSolution = {
+  t: Array[float],
+  y: Array[Array[float]],
+  steps: int,
+  rejectedSteps: int,
+  success: bool,
+  reason: OdeStopReason
+}
+
+-- Consume the requested times that fall on the accepted step from `t` to
+-- `tNew` (h signed), evaluating the Hermite dense output on it. Returns the
+-- remaining pending times and the consumed (time, state) pairs pushed onto
+-- the accumulators.
+pure func hermiteEval(
+  pending: [float],
+  forward: bool,
+  tNew: float,
+  t: float,
+  h: float,
+  yPrev: Array[float],
+  fPrev: Array[float],
+  yCur: Array[float],
+  fCur: Array[float],
+  accT: [float],
+  accY: [Array[float]]
+) -> ([float], [float], [Array[float]]) =
+  match pending {
+    [] => (pending, accT, accY),
+    e :: rest =>
+      if (forward && e <= tNew) || (not forward && e >= tNew) then {
+        let theta = clampFloat((e - t) / h, 0.0, 1.0)
+        let yi = cubicHermiteStep(yPrev, fPrev, yCur, fCur, h, theta)
+        hermiteEval(rest, forward, tNew, t, h, yPrev, fPrev, yCur, fCur, e :: accT, yi :: accY)
+      } else (pending, accT, accY)
+  }
+
+-- On successful completion the last accepted step lands within rounding
+-- distance of the end time; any requested times still pending lie inside that
+-- rounding window, so they report the final accepted state.
+pure func flushPending(
+  pending: [float],
+  accT: [float],
+  accY: [Array[float]],
+  yFinal: Array[float]
+) -> ([float], [Array[float]]) =
+  match pending {
+    [] => (accT, accY),
+    e :: rest => flushPending(rest, e :: accT, yFinal :: accY, yFinal)
+  }
+
+pure func dopriDenseLoop(
+  f: (float, Array[float]) -> Array[float],
+  t: float,
+  tEnd: float,
+  dir: float,
+  y: Array[float],
+  k1: Array[float],
+  hMag: float,
+  n: int,
+  cfg: OdeConfig,
+  accepted: int,
+  rejected: int,
+  pending: [float],
+  accT: [float],
+  accY: [Array[float]]
+) -> Result[OdeDenseSolution, OdeStopReason] = {
+  let rem = dir * (tEnd - t)
+  if rem <= 1e-15 * (1.0 + absFloat(tEnd)) then {
+    let (doneT, doneY) = flushPending(pending, accT, accY, y)
+    Ok({
+      t: fromList(if dir > 0.0 then reverse(doneT) else doneT),
+      y: fromList(if dir > 0.0 then reverse(doneY) else doneY),
+      steps: accepted,
+      rejectedSteps: rejected,
+      success: true,
+      reason: Completed
+    })
+  }
+  else if accepted >= cfg.maxSteps then
+    Ok({
+      t: fromList(if dir > 0.0 then reverse(accT) else accT),
+      y: fromList(if dir > 0.0 then reverse(accY) else accY),
+      steps: accepted,
+      rejectedSteps: rejected,
+      success: false,
+      reason: MaxStepsReached
+    })
+  else {
+    let stepMag = if hMag > rem then rem else hMag
+    let isLast = stepMag == rem
+    let h = dir * stepMag
+    let tNew = if isLast then tEnd else t + h
+    let step = dopriStep(f, t, tNew, y, k1, n, h, cfg.rtol, cfg.atol)
+    if !allFinite(step.yNew) || !allFinite(step.k7) then
+      Err(NonFiniteState)
+    else {
+      let errNorm = sqrt(step.errSq / intToFloat(n))
+      if !isFinite(errNorm) then
+        Err(NonFiniteState)
+      else if errNorm <= 1.0 then {
+        let factor = if errNorm == 0.0 then 5.0 else clampFloat(0.9 * pow(errNorm, -0.2), 0.2, 5.0)
+        let hNext = clampFloat(stepMag * factor, cfg.hMin, cfg.hMax)
+        let (pending2, accT2, accY2) = hermiteEval(pending, dir > 0.0, tNew, t, h, y, k1, step.yNew, step.k7, accT, accY)
+        dopriDenseLoop(f, tNew, tEnd, dir, step.yNew, step.k7, hNext, n, cfg, accepted + 1, rejected, pending2, accT2, accY2)
+      } else {
+        let factor = clampFloat(0.9 * pow(errNorm, -0.25), 0.1, 0.8)
+        let hShrink = stepMag * factor
+        if hShrink < cfg.hMin then
+          Ok({
+            t: fromList(if dir > 0.0 then reverse(accT) else accT),
+            y: fromList(if dir > 0.0 then reverse(accY) else accY),
+            steps: accepted,
+            rejectedSteps: rejected + 1,
+            success: false,
+            reason: StepSizeUnderflow
+          })
+        else
+          dopriDenseLoop(f, t, tEnd, dir, y, k1, hShrink, n, cfg, accepted, rejected + 1, pending, accT, accY)
+      }
+    }
+  }
+}
+
+-- Solve y'(t) = f(t, y), y(t0) = y0 with adaptive DOPRI5 and report the state
+-- at each requested time in `eval` (SciPy solve_ivp's `t_eval`). The
+-- integrator and step control are the same as rk45DormandPrince; requested
+-- times that fall between accepted steps come from the cubic Hermite dense
+-- output, so measurement grids no longer need the fixed-step rk4Solve.
+-- `eval` must be finite, sorted ascending and inside the integration span
+-- (t0 to tEnd, either direction of travel).
+pure func repeatState(n: int, y0: Array[float], acc: [Array[float]]) -> [Array[float]] =
+  if n <= 0 then acc else repeatState(n - 1, y0, y0 :: acc)
+
+export pure func rk45DormandPrinceDense(
+  f: (float, Array[float]) -> Array[float],
+  t0: float,
+  tEnd: float,
+  y0: Array[float],
+  eval: [float],
+  cfg: OdeConfig
+) -> Result[OdeDenseSolution, OdeStopReason]
+  ensures {
+    match result {
+      Ok(sol) => arrLen(sol.t) == arrLen(sol.y),
+      Err(_) => true
+    }
+  }
+{
+  let n = arrLen(y0)
+  if !isValidOdeConfig(cfg) || n == 0 || !isFinite(t0) || !isFinite(tEnd) then
+    Err(InvalidOdeConfig)
+  else if !isValidEvalTimes(eval, t0, tEnd) then
+    Err(InvalidOdeConfig)
+  else if !allFinite(y0) then
+    Err(NonFiniteState)
+  else if t0 == tEnd then
+    Ok({
+      t: fromList(eval),
+      y: fromList(repeatState(listLength(eval), y0, [])),
+      steps: 0,
+      rejectedSteps: 0,
+      success: true,
+      reason: Completed
+    })
+  else {
+    let dir = if tEnd > t0 then 1.0 else -1.0
+    let ordered = if tEnd > t0 then eval else reverse(eval)
+    let k1 = f(t0, y0)
+    if !allFinite(k1) then
+      Err(NonFiniteState)
+    else {
+      let h0 = clampFloat(cfg.hInit, cfg.hMin, cfg.hMax)
+      dopriDenseLoop(f, t0, tEnd, dir, y0, k1, h0, n, cfg, 0, 0, ordered, [], [])
+    }
+  }
+}
+
+
+
+
