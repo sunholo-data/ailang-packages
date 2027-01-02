@@ -23,6 +23,28 @@ import pkg/sunholo/dotenv/dotenv (
 | `formatError` | `(DotenvError) -> string` | `"line N: message"` |
 | `parseDotenv` | `(string) -> Result[[(string, string)], DotenvError]` | Preserves order; supports `export`, `#` comments, `'...'`, `"..."` escapes |
 | `parseDotenvMap` | `(string) -> Result[Map[string, string], DotenvError]` | Last duplicate key wins |
+
+### Key rules (`.env`)
+
+A key must be non-empty and contain only letters, digits, `_`, `.` and `-`.
+A key may start with a digit, as in python-dotenv: `1A=2` gives the key `1A`.
+`sunholo/config` 0.2.2 and later use the same rule. POSIX shells cannot `export`
+such names, nor names with `.` or `-`.
+
+## Choosing between `sunholo/dotenv` and `sunholo/config`
+
+Both packages parse `.env` text and both export a `parseDotenvMap`; they agree on
+the dialect (comments, `export`, quotes, escapes, inline comments) **and** on the
+key rule above. Pick by error shape and scope:
+
+- Use **`sunholo/dotenv`** when you want structured errors and/or ordered output:
+  `parseDotenv` preserves source order as `[(string, string)]` and every failure is
+  a `DotenvError { line, message }` you can pattern-match, format with
+  `formatError`, or compare (it derives `Eq`). Also use it for `formatDotenv`
+  round-tripping and for INI files (`parseIni`), which config does not provide.
+- Use **`sunholo/config`** when you want plain `string` errors (or its broader
+  configuration loading beyond `.env` text) and do not need ordering or the INI
+  parser.
 | `formatDotenv` | `([(string, string)]) -> string` | Quotes values containing spaces, `#`, quotes, backslashes, or control escapes |
 
 ### `sunholo/dotenv/ini`

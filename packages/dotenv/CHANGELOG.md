@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- `AGENT.md` states the key rule and says when to use `sunholo/config` instead. New test for keys that start with a digit. No behaviour change.
+
 ## 0.1.1
 
 - `AGENT.md` and `CREDITS.toml` list the projects, publications, authors and licences this package builds on.
